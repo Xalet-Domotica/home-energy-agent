@@ -8,22 +8,28 @@ All kWh and euro math lives in plain Python (`energy_advisor.engine`). The same 
 
 Secrets (`HA_TOKEN`, LLM API keys) come from environment variables. They are never stored in YAML. Copy `config.example.yaml` to `config.yaml` (gitignored) and point `entities` at your sensors.
 
-`timestamp.hour` on each reading is the local hour used for time-of-use prices. The engine does not convert time zones.
+`timestamp.hour` on each reading is the local hour used for time-of-use prices. The engine does not convert time zones. When `start` is timezone-aware, `HomeAssistantClient` converts Home Assistant timestamps into that zone before it builds hourly points. A naive `start` keeps the wall clock already on those timestamps.
 
-## Milestone 1
+## Milestones 1 and 2
 
-This milestone is the core only:
+Milestone 1 is the calculation core:
 
 - `config.example.yaml` — entity map and a flat or time-of-use tariff
 - `energy_advisor.config` — validation for entities, rates, and hourly windows
 - `energy_advisor.engine.metrics` — `calculate_energy_summary`
 
-There is no Home Assistant client, CLI, or language model yet.
+Milestone 2 is the read-only data layer and the deterministic detectors:
+
+- `energy_advisor.ha_client` — `EnergyDataSource` port and `HomeAssistantClient`, which only sends `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`
+- `energy_advisor.demo_data` — `DemoDataSource`, a fixed 7-day home with solar, a battery, and an EV charger
+- `energy_advisor.engine.detectors` — `detect_findings` for sensor gaps, overnight baseload, and EV charging opportunities
+
+There is no CLI or language model yet. `HomeAssistantClient.from_env()` reads `HA_URL` and `HA_TOKEN` from the environment.
 
 ## Roadmap
 
-1. **Engine** — validated config and deterministic kWh/€ calculations. *(this release)*
-2. **Home Assistant reader** — read-only HTTP client that loads hourly history into `HourlyEnergyPoint`.
+1. **Engine** — validated config and deterministic kWh/€ calculations. *(done)*
+2. **Home Assistant reader** — read-only HTTP client, demo data, and anomaly detectors. *(done)*
 3. **CLI** — load a config, pull a date window, and print the summary.
 4. **LLM advisor** — a Pydantic AI layer that explains the summary and suggests what to look at. No arithmetic in the model.
 5. **Evals and packaging** — Inspect AI checks for the advisor, and a Docker image for reproducible runs.

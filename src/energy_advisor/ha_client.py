@@ -1,0 +1,459 @@
+"""Read-only Home Assistant access and the energy data port.
+
+``EnergyDataSource`` is the port. ``HomeAssistantClient`` is the adapter. It
+issues only ``GET /api/states/{entity_id}`` and
+``GET /api/history/period/{start}``. It never calls ``/api/services`` or any
+other mutating route.
+
+Timezones. Home Assistant timestamps are ISO-8601, usually with an offset.
+Hour buckets follow the clock of ``start``:
+
+- Aware ``start``: every sample is converted to ``start.tzinfo`` before
+  bucketing. Point timestamps are aware, on the hour, in that zone, so
+  ``timestamp.hour`` is the local hour the tariff engine expects.
+- Naive ``start``: offsets are dropped and the wall clock is kept. Pass naive
+  bounds only when the history timestamps are already in local time.
+
+Cumulative kWh sensors (grid import, grid export, solar, EV) become
+non-negative hourly deltas. ``unavailable``, ``unknown``, empty, and
+non-numeric states are missing data (``None``), never zero. A downward step
+is a meter reset and is skipped. ``battery_soc`` is the percent reading in
+effect at the end of the hour, kept only when it falls in ``0..100``.
+"""
+
+from __future__ import annotations
+
+import bisect
+import math
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
+
+import httpx
+from pydantic import BaseModel, ConfigDict
+
+from energy_advisor.config import EntityMapping
+from energy_advisor.engine.metrics import HourlyEnergyPoint
+
+_ENERGY = Decimal("0.000001")
+# 0.000001 kWh of noise is not a meter reset. A larger drop is.
+_STEP_NOISE = Decimal("0.000001")
+_NON_NUMERIC = frozenset({"", "unavailable", "unknown", "none", "null", "nan"})
+_UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
+
+_POINT_FIELD = {
+    "grid_import": "grid_import_kwh",
+    "grid_export": "grid_export_kwh",
+    "solar_production": "solar_production_kwh",
+    "ev_charger": "ev_charge_kwh",
+    "battery_soc": "battery_soc_pct",
+}
+
+
+class HomeAssistantError(RuntimeError):
+    """Home Assistant returned an error, or this client refused the call."""
+
+
+class EntityStatus(BaseModel):
+    """Current Home Assistant state for one configured entity.
+
+    ``available`` is false when ``state`` is ``unavailable``, ``unknown``,
+    or empty. ``state`` keeps the raw string either way. A non-numeric state
+    such as ``on`` is still available; hourly energy code maps it to ``None``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity_id: str
+    state: str
+    available: bool
+    last_updated: datetime | None
+    unit: str | None
+
+
+@runtime_checkable
+class EnergyDataSource(Protocol):
+    """Port for hourly energy readings and current entity status.
+
+    Both adapters in this package (``HomeAssistantClient`` and
+    ``DemoDataSource``) implement it. Detectors consume the results and do
+    not talk to Home Assistant themselves.
+    """
+
+    def fetch_hourly_points(
+        self,
+        start: datetime,
+        end: datetime,
+        entities: EntityMapping,
+    ) -> list[HourlyEnergyPoint]:
+        """Return one point per local hour in ``[start, end)``."""
+
+    def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+        """Return the current status of each configured entity, keyed by id."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Sample:
+    at: datetime
+    value: Decimal | None
+
+
+class HomeAssistantClient:
+    """Read-only ``httpx`` client for Home Assistant states and history.
+
+    ``base_url`` is the Home Assistant root (``http://homeassistant.local:8123``),
+    not a path under ``/api``. ``token`` is sent as a Bearer token. Pass
+    ``transport`` in tests; ``httpx.MockTransport`` keeps the suite offline.
+    Redirects are not followed.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        cleaned_token = token.strip()
+        if not cleaned_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        if not cleaned_token:
+            raise ValueError("token is required")
+        self._http = httpx.Client(
+            base_url=cleaned_url,
+            headers={
+                "Authorization": f"Bearer {cleaned_token}",
+                "Accept": "application/json",
+            },
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> HomeAssistantClient:
+        """Build a client from ``HA_URL`` and ``HA_TOKEN``.
+
+        Raises ``ValueError`` naming every missing variable. Blank values
+        count as missing. These secrets are never read from YAML.
+        """
+        url = os.environ.get("HA_URL", "").strip()
+        token = os.environ.get("HA_TOKEN", "").strip()
+        missing = [name for name, value in (("HA_URL", url), ("HA_TOKEN", token)) if not value]
+        if missing:
+            names = ", ".join(missing)
+            raise ValueError(
+                f"missing Home Assistant environment variable(s): {names}. "
+                "Set HA_URL and HA_TOKEN in the environment; they are not read from config YAML."
+            )
+        return cls(url, token, transport, timeout)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> HomeAssistantClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def fetch_hourly_points(
+        self,
+        start: datetime,
+        end: datetime,
+        entities: EntityMapping,
+    ) -> list[HourlyEnergyPoint]:
+        """Return one point per local hour in ``[start, end)``.
+
+        The first point is labeled with the hour containing ``start`` (floored).
+        ``end`` is exclusive. History is requested for exactly that window.
+        See the module docstring for timezones and meter deltas.
+        """
+        if (start.tzinfo is None) != (end.tzinfo is None):
+            raise ValueError("start and end must both be naive or both be timezone-aware")
+        hours = _hours_between(start, end)
+        if not hours:
+            return []
+
+        roles = _roles(entities)
+        payload = self._get(
+            _history_path(start),
+            {
+                "filter_entity_id": ",".join(entity_id for _, entity_id, _ in roles),
+                "end_time": end.isoformat(),
+            },
+        )
+        grouped = _group_history(payload, start)
+        series = {
+            role: _series_values(kind, grouped.get(entity_id, []), hours)
+            for role, entity_id, kind in roles
+        }
+        return _points_for(hours, series)
+
+    def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+        """GET ``/api/states/{entity_id}`` for each configured entity."""
+        statuses: dict[str, EntityStatus] = {}
+        for _, entity_id, _ in _roles(entities):
+            payload = self._get(_state_path(entity_id))
+            if not isinstance(payload, dict):
+                raise HomeAssistantError(f"state response for {entity_id} must be an object")
+            status = _status_from_payload(entity_id, payload)
+            statuses[status.entity_id] = status
+        return statuses
+
+    def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
+        if not (path.startswith("/api/states/") or path.startswith("/api/history/period/")):
+            raise HomeAssistantError(
+                f"read-only client refused {path}; only GET /api/states/{{entity_id}} "
+                "and GET /api/history/period/{{start}} are allowed"
+            )
+        response = self._http.get(path, params=params)
+        if response.status_code != 200:
+            raise HomeAssistantError(
+                f"Home Assistant returned HTTP {response.status_code} for GET {path}"
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise HomeAssistantError(f"Home Assistant returned non-JSON for GET {path}") from exc
+
+
+def _roles(entities: EntityMapping) -> list[tuple[str, str, str]]:
+    """Configured ``(role, entity_id, kind)`` pairs. Kind is ``counter`` or ``level``."""
+    found: tuple[tuple[str, str | None, str], ...] = (
+        ("grid_import", entities.grid_import, "counter"),
+        ("grid_export", entities.grid_export, "counter"),
+        ("solar_production", entities.solar_production, "counter"),
+        ("ev_charger", entities.ev_charger, "counter"),
+        ("battery_soc", entities.battery_soc, "level"),
+    )
+    return [(role, entity_id, kind) for role, entity_id, kind in found if entity_id]
+
+
+def _state_path(entity_id: str) -> str:
+    return "/api/states/" + quote(entity_id, safe="._")
+
+
+def _history_path(start: datetime) -> str:
+    # HA documents the timestamp as one URL-encoded path segment.
+    # 2021-01-01T00:00:00+00:00 -> 2021-01-01T00%3A00%3A00%2B00%3A00.
+    return "/api/history/period/" + quote(start.isoformat(), safe="")
+
+
+def _hours_between(start: datetime, end: datetime) -> list[datetime]:
+    if end <= start:
+        return []
+    cursor = start.replace(minute=0, second=0, microsecond=0)
+    hours: list[datetime] = []
+    while cursor < end:
+        hours.append(cursor)
+        cursor += timedelta(hours=1)
+    return hours
+
+
+def _group_history(payload: object, start: datetime) -> dict[str, list[_Sample]]:
+    if not isinstance(payload, list):
+        raise HomeAssistantError("history response must be a list")
+    grouped: dict[str, list[_Sample]] = {}
+    for item in payload:
+        states = item if isinstance(item, list) else [item]
+        for state in states:
+            if not isinstance(state, dict):
+                raise HomeAssistantError("history state must be an object")
+            entity_id = state.get("entity_id")
+            if not isinstance(entity_id, str) or not entity_id:
+                raise HomeAssistantError("history state is missing entity_id")
+            grouped.setdefault(entity_id, []).append(_sample_from_state(state, start))
+    return grouped
+
+
+def _sample_from_state(state: dict[str, Any], start: datetime) -> _Sample:
+    raw_time = state.get("last_updated")
+    if not isinstance(raw_time, str) or not raw_time.strip():
+        raw_time = state.get("last_changed")
+    if not isinstance(raw_time, str) or not raw_time.strip():
+        raise HomeAssistantError("history state is missing last_updated")
+    parsed = _to_caller_zone(_parse_timestamp(raw_time), start)
+    return _Sample(parsed, _parse_decimal(state.get("state")))
+
+
+def _parse_timestamp(value: str) -> datetime:
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise HomeAssistantError(f"could not parse Home Assistant timestamp {value!r}") from exc
+
+
+def _to_caller_zone(moment: datetime, start: datetime) -> datetime:
+    """Move ``moment`` onto the clock used to bucket hours.
+
+    See the module docstring. Aware ``start`` converts into ``start.tzinfo``.
+    Naive ``start`` keeps the wall-clock components and drops any offset.
+    """
+    if start.tzinfo is None:
+        return moment.replace(tzinfo=None)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=start.tzinfo)
+    return moment.astimezone(start.tzinfo)
+
+
+def _parse_decimal(raw: object) -> Decimal | None:
+    """Parse a Home Assistant state. Unusable states are ``None``, never zero."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.lower() in _NON_NUMERIC:
+            return None
+    elif isinstance(raw, (int, float)):
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        text = str(raw)
+    else:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    return value
+
+
+def _series_values(
+    kind: str,
+    samples: list[_Sample],
+    hours: Sequence[datetime],
+) -> list[float | None]:
+    ordered = sorted(samples, key=lambda sample: sample.at)
+    if kind == "level":
+        return [_level_at(ordered, hour) for hour in hours]
+    return [_counter_delta(ordered, hour) for hour in hours]
+
+
+def _counter_delta(samples: Sequence[_Sample], hour: datetime) -> float | None:
+    """Non-negative kWh gained during ``[hour, hour + 1h]``.
+
+    The closing reading is the last sample at or before the end of the hour,
+    and the opening reading is the last sample at or before the start. A
+    silent hour whose state is still numeric is a real ``0``, because the
+    meter did not move. ``None`` means the hour had no usable numeric step.
+
+    Steps are summed in order. A downward step is a counter reset and is
+    skipped, so the hour is never negative. A non-numeric sample breaks the
+    chain: energy across ``unavailable`` or ``unknown`` is unknown, not zero.
+    """
+    if not samples:
+        return None
+    times = [sample.at for sample in samples]
+    hour_end = hour + timedelta(hours=1)
+    close_index = bisect.bisect_right(times, hour_end) - 1
+    if close_index < 0:
+        return None
+    open_index = bisect.bisect_right(times, hour) - 1
+    if open_index < 0:
+        first_inside = bisect.bisect_right(times, hour)
+        return _sum_steps(samples[first_inside : close_index + 1])
+    if open_index == close_index:
+        if samples[open_index].value is None:
+            return None
+        return 0.0
+    return _sum_steps(samples[open_index : close_index + 1])
+
+
+def _sum_steps(chain: Sequence[_Sample]) -> float | None:
+    total = Decimal("0")
+    saw_step = False
+    previous: Decimal | None = None
+    for sample in chain:
+        if sample.value is None:
+            previous = None
+            continue
+        if previous is None:
+            previous = sample.value
+            continue
+        step = sample.value - previous
+        previous = sample.value
+        if step < 0:
+            if step >= -_STEP_NOISE:
+                step = Decimal("0")
+            else:
+                continue
+        total += step
+        saw_step = True
+    if not saw_step:
+        return None
+    return _as_energy(total)
+
+
+def _level_at(samples: Sequence[_Sample], hour: datetime) -> float | None:
+    """Percent in effect at the end of the hour, or ``None`` outside ``0..100``."""
+    if not samples:
+        return None
+    times = [sample.at for sample in samples]
+    index = bisect.bisect_right(times, hour + timedelta(hours=1)) - 1
+    if index < 0:
+        return None
+    value = samples[index].value
+    if value is None or value < 0 or value > 100:
+        return None
+    return _as_energy(value)
+
+
+def _points_for(
+    hours: Sequence[datetime],
+    series: dict[str, list[float | None]],
+) -> list[HourlyEnergyPoint]:
+    points: list[HourlyEnergyPoint] = []
+    for index, hour in enumerate(hours):
+        fields: dict[str, float | None] = {}
+        for role, values in series.items():
+            fields[_POINT_FIELD[role]] = values[index]
+        points.append(HourlyEnergyPoint(timestamp=hour, **fields))
+    return points
+
+
+def _status_from_payload(entity_id: str, payload: dict[str, Any]) -> EntityStatus:
+    raw_state = payload.get("state")
+    state = raw_state if isinstance(raw_state, str) else ""
+    reported_id = payload.get("entity_id")
+    if isinstance(reported_id, str) and reported_id.strip():
+        entity_id = reported_id
+    return EntityStatus(
+        entity_id=entity_id,
+        state=state,
+        available=state.strip().lower() not in _UNAVAILABLE,
+        last_updated=_optional_timestamp(payload.get("last_updated")),
+        unit=_unit_of(payload.get("attributes")),
+    )
+
+
+def _optional_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return _parse_timestamp(raw)
+
+
+def _unit_of(attributes: object) -> str | None:
+    if not isinstance(attributes, dict):
+        return None
+    raw = attributes.get("unit_of_measurement")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip()
+
+
+def _as_energy(value: Decimal) -> float:
+    return float(value.quantize(_ENERGY, rounding=ROUND_HALF_UP))

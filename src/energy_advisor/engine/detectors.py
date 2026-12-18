@@ -1,0 +1,322 @@
+"""Deterministic anomaly and opportunity checks.
+
+No I/O and no model calls. The same points, tariff, and statuses always
+produce the same findings, in this order:
+
+1. ``sensor_unavailable`` — one warning per status with ``available`` false.
+2. ``import_data_gaps`` — one high finding when any hour has no grid import,
+   so later totals are known to be partial.
+3. ``high_overnight_baseload`` — one warning per night whose 01:00–05:00
+   average (hours 1, 2, 3, and 4) is at least 40% above the median night and
+   at least 0.3 kWh/h above it. A night counts only when all four hours have
+   an import reading, and only when at least three such nights exist.
+4. ``ev_charging_expensive_hours`` — info, time-of-use tariffs only.
+   Grid-backed EV energy in hours priced above the cheapest rate, when that
+   energy totals at least 1 kWh. Savings are the gap versus the cheapest rate.
+5. ``ev_charging_vs_surplus`` — info. Grid-backed EV energy that could have
+   been covered by exported solar, when export compensation is below the
+   import rate paid and the matched energy totals at least 1 kWh.
+
+Grid-backed EV energy in an hour is ``min(ev_charge_kwh, grid_import_kwh)``.
+Charging that did not coincide with grid import is not counted. The two EV
+findings are different shifts of that energy: one prices a move to the
+cheapest tariff hour, the other a move onto solar that was exported. Both
+can be true.
+
+Euro impacts use ``Decimal`` and are rounded half-up to 0.0001 EUR, matching
+``calculate_energy_summary``. Baseload impact is extra cost. EV impact is
+potential savings. Hours and dates come from ``timestamp`` as stored; this
+module does not convert time zones. ``None`` readings stay missing and are
+never treated as zero.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from energy_advisor.config import TariffConfig
+from energy_advisor.engine.metrics import HourlyEnergyPoint
+from energy_advisor.ha_client import EntityStatus
+
+# 01:00 inclusive, 05:00 exclusive, read from timestamp.hour.
+OVERNIGHT_HOURS: tuple[int, ...] = (1, 2, 3, 4)
+_MIN_BASELINE_NIGHTS = 3
+# Both gates are required. The ratio catches a small meter that jumps; the
+# absolute gate ignores a large percentage on a tiny baseline.
+_SPIKE_RATIO = Decimal("1.4")
+_SPIKE_ABSOLUTE_KWH = Decimal("0.3")
+# Below this, EV movement is a trickle and not worth a finding.
+_SIGNIFICANT_EV_KWH = Decimal("1")
+
+_ENERGY = Decimal("0.000001")
+_MONEY = Decimal("0.0001")
+
+
+class Finding(BaseModel):
+    """One deterministic check result.
+
+    ``estimated_impact_eur`` is extra cost for baseload and potential savings
+    for an EV opportunity. It is ``None`` when the finding is about missing
+    data rather than euros.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str
+    severity: Literal["info", "warning", "high"]
+    title: str
+    evidence: dict[str, float | int | str]
+    estimated_impact_eur: float | None = None
+
+
+def detect_findings(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+    statuses: Mapping[str, EntityStatus] | None = None,
+) -> list[Finding]:
+    """Run every check and return findings in the module's fixed order."""
+    findings: list[Finding] = []
+    findings.extend(_unavailable_sensors(statuses))
+    gap = _import_gaps(points)
+    if gap is not None:
+        findings.append(gap)
+    findings.extend(_overnight_baseload(points, tariff))
+    expensive = _ev_expensive_hours(points, tariff)
+    if expensive is not None:
+        findings.append(expensive)
+    surplus = _ev_versus_surplus(points, tariff)
+    if surplus is not None:
+        findings.append(surplus)
+    return findings
+
+
+def _unavailable_sensors(statuses: Mapping[str, EntityStatus] | None) -> list[Finding]:
+    if not statuses:
+        return []
+    findings: list[Finding] = []
+    for status in sorted(statuses.values(), key=lambda item: item.entity_id):
+        if status.available:
+            continue
+        findings.append(
+            Finding(
+                code="sensor_unavailable",
+                severity="warning",
+                title=f"{status.entity_id} is unavailable",
+                evidence={"entity_id": status.entity_id, "state": status.state},
+            )
+        )
+    return findings
+
+
+def _import_gaps(points: Sequence[HourlyEnergyPoint]) -> Finding | None:
+    missing = sum(point.grid_import_kwh is None for point in points)
+    if missing == 0:
+        return None
+    noun = "hour" if missing == 1 else "hours"
+    return Finding(
+        code="import_data_gaps",
+        severity="high",
+        title=f"Grid import is missing for {missing} {noun}",
+        evidence={"missing_hours": missing, "points_count": len(points)},
+    )
+
+
+def _overnight_baseload(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+) -> list[Finding]:
+    """Flag nights that sit well above the median overnight import.
+
+    Extra cost is the sum of ``(hourly import - median) * that hour's rate``
+    for overnight hours above the median. Hours at or below the median add
+    nothing, so a mixed night is not credited for its quiet hours.
+    """
+    nights = _complete_nights(points)
+    if len(nights) < _MIN_BASELINE_NIGHTS:
+        return []
+
+    averages = {
+        day: _mean([_decimal(hours[hour]) for hour in OVERNIGHT_HOURS])
+        for day, hours in nights.items()
+    }
+    baseline = _median(list(averages.values()))
+    findings: list[Finding] = []
+    for day in sorted(averages):
+        average = averages[day]
+        if average < baseline * _SPIKE_RATIO or average - baseline < _SPIKE_ABSOLUTE_KWH:
+            continue
+        excess_kwh, cost = _excess_cost(nights[day], baseline, tariff)
+        findings.append(
+            Finding(
+                code="high_overnight_baseload",
+                severity="warning",
+                title=f"Overnight baseload spiked on {day.isoformat()}",
+                evidence={
+                    "date": day.isoformat(),
+                    "overnight_avg_kwh": _as_energy(average),
+                    "baseline_median_kwh": _as_energy(baseline),
+                    "excess_kwh": _as_energy(excess_kwh),
+                    "hours_observed": len(OVERNIGHT_HOURS),
+                },
+                estimated_impact_eur=_as_money(cost),
+            )
+        )
+    return findings
+
+
+def _complete_nights(points: Sequence[HourlyEnergyPoint]) -> dict[date, dict[int, float]]:
+    """Per-night overnight readings. A repeated hour keeps the last point."""
+    by_night: dict[date, dict[int, float]] = {}
+    for point in points:
+        hour = point.timestamp.hour
+        if hour not in OVERNIGHT_HOURS or point.grid_import_kwh is None:
+            continue
+        by_night.setdefault(point.timestamp.date(), {})[hour] = point.grid_import_kwh
+    required = set(OVERNIGHT_HOURS)
+    return {day: hours for day, hours in by_night.items() if set(hours) == required}
+
+
+def _excess_cost(
+    hours: Mapping[int, float],
+    baseline: Decimal,
+    tariff: TariffConfig,
+) -> tuple[Decimal, Decimal]:
+    excess_kwh = Decimal("0")
+    cost = Decimal("0")
+    for hour in OVERNIGHT_HOURS:
+        excess = _decimal(hours[hour]) - baseline
+        if excess <= 0:
+            continue
+        excess_kwh += excess
+        cost += excess * _decimal(tariff.import_rate_for_hour(hour))
+    return excess_kwh, cost
+
+
+def _ev_expensive_hours(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+) -> Finding | None:
+    """Savings from moving grid-backed EV charging to the cheapest TOU hour."""
+    if tariff.kind != "tou" or not tariff.periods:
+        return None
+    min_rate = _decimal(min(period.import_rate_eur_per_kwh for period in tariff.periods))
+    total = Decimal("0")
+    savings = Decimal("0")
+    hours = 0
+    for point in points:
+        grid_ev = _grid_backed_ev(point)
+        if grid_ev is None or grid_ev <= 0:
+            continue
+        rate = _decimal(tariff.import_rate_for_hour(point.timestamp.hour))
+        if rate <= min_rate:
+            continue
+        total += grid_ev
+        savings += grid_ev * (rate - min_rate)
+        hours += 1
+    if total < _SIGNIFICANT_EV_KWH:
+        return None
+    return Finding(
+        code="ev_charging_expensive_hours",
+        severity="info",
+        title="EV charged from the grid during expensive hours",
+        evidence={
+            "grid_ev_kwh": _as_energy(total),
+            "min_import_rate_eur_per_kwh": _as_energy(min_rate),
+            "hours": hours,
+        },
+        estimated_impact_eur=_as_money(savings),
+    )
+
+
+def _ev_versus_surplus(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+) -> Finding | None:
+    """Savings from covering grid-backed EV charging with exported solar.
+
+    Export across the whole window is the surplus pool. Grid-backed EV slices
+    whose import rate is above the export compensation are matched to that
+    pool, highest rate first. Matched energy saves ``rate - compensation``
+    per kWh. Unmatched export or charging is left out of the impact.
+    """
+    compensation = _decimal(tariff.export_compensation_eur_per_kwh)
+    export_total = Decimal("0")
+    saw_export = False
+    slices: list[tuple[Decimal, Decimal]] = []
+    for point in points:
+        if point.grid_export_kwh is not None:
+            saw_export = True
+            export_total += _decimal(point.grid_export_kwh)
+        grid_ev = _grid_backed_ev(point)
+        if grid_ev is None or grid_ev <= 0:
+            continue
+        rate = _decimal(tariff.import_rate_for_hour(point.timestamp.hour))
+        if rate > compensation:
+            slices.append((grid_ev, rate))
+    if not saw_export or export_total <= 0 or not slices:
+        return None
+
+    slices.sort(key=lambda item: item[1], reverse=True)
+    remaining = export_total
+    matched = Decimal("0")
+    savings = Decimal("0")
+    highest = Decimal("0")
+    for kwh, rate in slices:
+        take = min(kwh, remaining)
+        if take <= 0:
+            break
+        matched += take
+        savings += take * (rate - compensation)
+        if rate > highest:
+            highest = rate
+        remaining -= take
+    if matched < _SIGNIFICANT_EV_KWH:
+        return None
+    return Finding(
+        code="ev_charging_vs_surplus",
+        severity="info",
+        title="EV charging could have used exported solar",
+        evidence={
+            "matched_kwh": _as_energy(matched),
+            "export_kwh": _as_energy(export_total),
+            "export_compensation_eur_per_kwh": _as_energy(compensation),
+            "highest_import_rate_eur_per_kwh": _as_energy(highest),
+        },
+        estimated_impact_eur=_as_money(savings),
+    )
+
+
+def _grid_backed_ev(point: HourlyEnergyPoint) -> Decimal | None:
+    if point.ev_charge_kwh is None or point.grid_import_kwh is None:
+        return None
+    return min(_decimal(point.ev_charge_kwh), _decimal(point.grid_import_kwh))
+
+
+def _mean(values: Sequence[Decimal]) -> Decimal:
+    return sum(values, Decimal("0")) / Decimal(len(values))
+
+
+def _median(values: Sequence[Decimal]) -> Decimal:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal(2)
+
+
+def _decimal(value: float) -> Decimal:
+    """Match the engine: ``Decimal(str(value))`` avoids binary float residue."""
+    return Decimal(str(value))
+
+
+def _as_energy(value: Decimal) -> float:
+    return float(value.quantize(_ENERGY, rounding=ROUND_HALF_UP))
+
+
+def _as_money(value: Decimal) -> float:
+    return float(value.quantize(_MONEY, rounding=ROUND_HALF_UP))
