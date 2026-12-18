@@ -1,0 +1,149 @@
+"""Config loading and tariff validation."""
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod, load_config
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
+
+
+def test_example_config_loads() -> None:
+    config = load_config(EXAMPLE)
+
+    assert config.entities.grid_import == "sensor.grid_import_kwh"
+    assert config.entities.grid_export == "sensor.grid_export_kwh"
+    assert config.entities.solar_production == "sensor.solar_production_kwh"
+    assert config.entities.battery_soc == "sensor.battery_soc"
+    assert config.entities.ev_charger == "sensor.ev_charger_kwh"
+    assert config.tariff.kind == "flat"
+    assert config.tariff.import_rate_eur_per_kwh == 0.18
+    assert config.tariff.export_compensation_eur_per_kwh == 0.06
+    assert config.tariff.cap_export_credit_at_import_cost is True
+    assert config.tariff.periods is None
+
+
+def test_load_config_reads_a_tou_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """
+entities:
+  grid_import: sensor.grid_import_kwh
+tariff:
+  kind: tou
+  export_compensation_eur_per_kwh: 0.04
+  cap_export_credit_at_import_cost: false
+  periods:
+    - start_hour: 0
+      end_hour: 23
+      import_rate_eur_per_kwh: 0.11
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.entities.grid_export is None
+    assert config.tariff.kind == "tou"
+    assert config.tariff.import_rate_for_hour(0) == 0.11
+    assert config.tariff.import_rate_for_hour(23) == 0.11
+    assert config.tariff.cap_export_credit_at_import_cost is False
+
+
+def test_load_config_rejects_a_non_mapping(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("- just\n- a\n- list\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="YAML mapping"):
+        load_config(path)
+
+
+def test_flat_tariff_requires_an_import_rate() -> None:
+    with pytest.raises(ValidationError, match="flat tariff requires import_rate_eur_per_kwh"):
+        TariffConfig(kind="flat")
+
+
+def test_flat_tariff_rejects_a_negative_rate() -> None:
+    with pytest.raises(ValidationError):
+        TariffConfig(kind="flat", import_rate_eur_per_kwh=-0.01)
+
+
+def test_export_compensation_must_be_non_negative() -> None:
+    with pytest.raises(ValidationError):
+        TariffConfig(
+            kind="flat",
+            import_rate_eur_per_kwh=0.2,
+            export_compensation_eur_per_kwh=-0.01,
+        )
+
+
+def test_flat_tariff_rejects_periods() -> None:
+    with pytest.raises(ValidationError, match="flat tariff does not use periods"):
+        TariffConfig(
+            kind="flat",
+            import_rate_eur_per_kwh=0.1,
+            periods=[TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=0.1)],
+        )
+
+
+def test_tou_tariff_rejects_a_top_level_import_rate() -> None:
+    with pytest.raises(ValidationError, match="not import_rate_eur_per_kwh"):
+        TariffConfig(
+            kind="tou",
+            import_rate_eur_per_kwh=0.1,
+            periods=[TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=0.2)],
+        )
+
+
+def test_tou_tariff_requires_periods() -> None:
+    with pytest.raises(ValidationError, match="tou tariff requires periods"):
+        TariffConfig(kind="tou")
+
+
+def test_tou_tariff_rejects_missing_hours() -> None:
+    with pytest.raises(ValidationError, match="missing hours"):
+        TariffConfig(
+            kind="tou",
+            periods=[TariffPeriod(start_hour=0, end_hour=22, import_rate_eur_per_kwh=0.1)],
+        )
+
+
+def test_tou_tariff_rejects_overlapping_hours() -> None:
+    with pytest.raises(ValidationError, match="overlap"):
+        TariffConfig(
+            kind="tou",
+            periods=[
+                TariffPeriod(start_hour=0, end_hour=12, import_rate_eur_per_kwh=0.1),
+                TariffPeriod(start_hour=12, end_hour=23, import_rate_eur_per_kwh=0.2),
+            ],
+        )
+
+
+@pytest.mark.parametrize("hour", [-1, 24])
+def test_period_hours_must_be_between_0_and_23(hour: int) -> None:
+    with pytest.raises(ValidationError):
+        TariffPeriod(start_hour=hour, end_hour=0, import_rate_eur_per_kwh=0.1)
+    with pytest.raises(ValidationError):
+        TariffPeriod(start_hour=0, end_hour=hour, import_rate_eur_per_kwh=0.1)
+
+
+def test_period_start_must_not_follow_end() -> None:
+    with pytest.raises(ValidationError, match="start_hour must be less than or equal to end_hour"):
+        TariffPeriod(start_hour=18, end_hour=7, import_rate_eur_per_kwh=0.1)
+
+
+def test_period_rejects_a_negative_rate() -> None:
+    with pytest.raises(ValidationError):
+        TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=-0.05)
+
+
+def test_grid_import_entity_is_required() -> None:
+    with pytest.raises(ValidationError):
+        AdvisorConfig.model_validate(
+            {
+                "entities": {},
+                "tariff": {"kind": "flat", "import_rate_eur_per_kwh": 0.1},
+            }
+        )
