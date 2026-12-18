@@ -1,0 +1,55 @@
+# Copy this file to config.yaml and point the entity ids at your Home Assistant
+# sensors. config.yaml is gitignored.
+#
+# Secrets (HA_TOKEN, LLM API keys) are always passed via environment variables,
+# never in this YAML file.
+
+entities:
+  grid_import: sensor.grid_import_kwh  # required, hourly grid import (kWh)
+  grid_export: sensor.grid_export_kwh  # optional
+  solar_production: sensor.solar_production_kwh  # optional
+  battery_soc: sensor.battery_soc  # optional, state of charge in percent
+  ev_charger: sensor.ev_charger_kwh  # optional, energy delivered to the vehicle
+
+tariff:
+  # kind: flat (one import rate) or tou (hourly windows below).
+  kind: flat
+  import_rate_eur_per_kwh: 0.18
+  export_compensation_eur_per_kwh: 0.06
+  # When true, export credit cannot exceed import cost, so net cost stays >= 0.
+  cap_export_credit_at_import_cost: true
+
+  # Time-of-use alternative. Illustrative Spain 2.0TD weekday windows
+  # (peninsula), not a live tariff. Hours are inclusive local hours 0-23.
+  # The engine reads timestamp.hour as already-local and does not convert
+  # time zones. Windows that cross midnight are split. Weekends and holidays,
+  # which are all valle under 2.0TD, are not modeled here.
+  #
+  # To switch: set `kind: tou`, remove `import_rate_eur_per_kwh`, and
+  # uncomment `periods`.
+  #
+  # periods:
+  #   # Valle (off-peak), 00:00-08:00
+  #   - start_hour: 0
+  #     end_hour: 7
+  #     import_rate_eur_per_kwh: 0.08
+  #   # Llano (shoulder), 08:00-10:00
+  #   - start_hour: 8
+  #     end_hour: 9
+  #     import_rate_eur_per_kwh: 0.12
+  #   # Punta (peak), 10:00-14:00
+  #   - start_hour: 10
+  #     end_hour: 13
+  #     import_rate_eur_per_kwh: 0.18
+  #   # Llano (shoulder), 14:00-18:00
+  #   - start_hour: 14
+  #     end_hour: 17
+  #     import_rate_eur_per_kwh: 0.12
+  #   # Punta (peak), 18:00-22:00
+  #   - start_hour: 18
+  #     end_hour: 21
+  #     import_rate_eur_per_kwh: 0.18
+  #   # Llano (shoulder), 22:00-24:00
+  #   - start_hour: 22
+  #     end_hour: 23
+  #     import_rate_eur_per_kwh: 0.12
