@@ -1,0 +1,134 @@
+"""Validated configuration for the energy advisor.
+
+YAML holds entity ids and tariff rules. Secrets (``HA_TOKEN``, LLM API keys)
+are read from the environment by later milestones and never from this file.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class EntityMapping(BaseModel):
+    """Home Assistant entity ids.
+
+    ``grid_import`` is required. Omit an optional id when that sensor does
+    not exist; the engine then reports the series as missing instead of zero.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    grid_import: str = Field(min_length=1)
+    grid_export: str | None = Field(default=None, min_length=1)
+    solar_production: str | None = Field(default=None, min_length=1)
+    battery_soc: str | None = Field(default=None, min_length=1)
+    ev_charger: str | None = Field(default=None, min_length=1)
+
+
+class TariffPeriod(BaseModel):
+    """One inclusive local-time window and its import price.
+
+    ``start_hour`` and ``end_hour`` are hours ``0``–``23``, and the window
+    includes both ends. Split a window that crosses midnight into two periods.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_hour: int = Field(ge=0, le=23)
+    end_hour: int = Field(ge=0, le=23)
+    import_rate_eur_per_kwh: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _hours_in_order(self) -> TariffPeriod:
+        if self.start_hour > self.end_hour:
+            raise ValueError("start_hour must be less than or equal to end_hour")
+        return self
+
+    def contains(self, hour: int) -> bool:
+        return self.start_hour <= hour <= self.end_hour
+
+    def hours(self) -> range:
+        return range(self.start_hour, self.end_hour + 1)
+
+
+def _require_full_coverage(periods: list[TariffPeriod]) -> None:
+    """Require every hour 0–23 exactly once."""
+    counts = [0] * 24
+    for period in periods:
+        for hour in period.hours():
+            counts[hour] += 1
+    missing = [hour for hour, count in enumerate(counts) if count == 0]
+    overlapping = [hour for hour, count in enumerate(counts) if count > 1]
+    if missing:
+        raise ValueError(f"tou periods are missing hours {missing}")
+    if overlapping:
+        raise ValueError(f"tou periods overlap on hours {overlapping}")
+
+
+class TariffConfig(BaseModel):
+    """Import pricing and export compensation.
+
+    ``kind="flat"`` uses one ``import_rate_eur_per_kwh``. ``kind="tou"`` uses
+    ``periods`` that cover every hour ``0``–``23`` exactly once. Rates are
+    euros per kilowatt-hour and cannot be negative.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["flat", "tou"]
+    import_rate_eur_per_kwh: float | None = Field(default=None, ge=0)
+    periods: list[TariffPeriod] | None = None
+    export_compensation_eur_per_kwh: float = Field(default=0, ge=0)
+    cap_export_credit_at_import_cost: bool = True
+
+    @model_validator(mode="after")
+    def _matches_kind(self) -> TariffConfig:
+        if self.kind == "flat":
+            if self.import_rate_eur_per_kwh is None:
+                raise ValueError("flat tariff requires import_rate_eur_per_kwh")
+            if self.periods:
+                raise ValueError("flat tariff does not use periods")
+            return self
+
+        if self.import_rate_eur_per_kwh is not None:
+            raise ValueError("tou tariff sets import rates on periods, not import_rate_eur_per_kwh")
+        if not self.periods:
+            raise ValueError("tou tariff requires periods")
+        _require_full_coverage(self.periods)
+        return self
+
+    def import_rate_for_hour(self, hour: int) -> float:
+        """Return the import price in EUR/kWh for a local hour ``0``–``23``."""
+        if hour < 0 or hour > 23:
+            raise ValueError(f"hour must be 0..23, got {hour}")
+        if self.kind == "flat":
+            rate = self.import_rate_eur_per_kwh
+            if rate is None:
+                raise ValueError("flat tariff requires import_rate_eur_per_kwh")
+            return rate
+
+        for period in self.periods or ():
+            if period.contains(hour):
+                return period.import_rate_eur_per_kwh
+        raise ValueError(f"tou periods do not cover hour {hour}")
+
+
+class AdvisorConfig(BaseModel):
+    """Top-level advisor settings loaded from YAML."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entities: EntityMapping
+    tariff: TariffConfig
+
+
+def load_config(path: Path) -> AdvisorConfig:
+    """Load and validate an advisor config file."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("config file must contain a YAML mapping")
+    return AdvisorConfig.model_validate(raw)
