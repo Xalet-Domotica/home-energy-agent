@@ -9,6 +9,7 @@ the engine.
 from __future__ import annotations
 
 import asyncio
+import re
 from decimal import Decimal
 from typing import Literal
 
@@ -28,6 +29,7 @@ from energy_advisor.config import AdvisorConfig
 from energy_advisor.ha_client import EnergyDataSource
 
 _TOLERANCE = Decimal("0.01")
+_TOKEN_CHAR = r"A-Za-z0-9_.-"
 
 SYSTEM_PROMPT = """\
 You are a strictly read-only home energy advisor.
@@ -211,17 +213,29 @@ def _finding_is_cited(
 ) -> bool:
     date = finding.evidence.get("date")
     if isinstance(date, str) and date:
-        if date not in blob:
+        if not _contains_token(blob, date):
             return False
-        if any(other != date and other in blob for other in dates_for_code):
+        if any(other != date and _contains_token(blob, other) for other in dates_for_code):
             return False
     entity_id = finding.evidence.get("entity_id")
     if isinstance(entity_id, str) and entity_id:
-        if entity_id not in blob:
+        if not _contains_token(blob, entity_id):
             return False
-        if any(other != entity_id and other in blob for other in entities_for_code):
+        if any(
+            other != entity_id and _contains_token(blob, other) for other in entities_for_code
+        ):
             return False
     return True
+
+
+def _contains_token(blob: str, token: str) -> bool:
+    """Return whether ``token`` appears as a whole identifier in ``blob``.
+
+    ``sensor.battery`` is not a citation of ``sensor.battery_soc``, and the
+    longer id is not a citation of the shorter one.
+    """
+    pattern = rf"(?<![{_TOKEN_CHAR}]){re.escape(token)}(?![{_TOKEN_CHAR}])"
+    return re.search(pattern, blob) is not None
 
 
 def _require_matching_impact(recommendation: Recommendation, finding: FindingView) -> None:

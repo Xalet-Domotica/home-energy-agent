@@ -486,6 +486,43 @@ def test_recommendation_must_match_a_finding_even_without_savings() -> None:
         _check_savings(invented, _demo_deps().findings())
 
 
+def _sensor_finding(entity_id: str) -> FindingView:
+    return FindingView(
+        code="sensor_unavailable",
+        severity="warning",
+        title=f"{entity_id} is unavailable",
+        evidence={"entity_id": entity_id, "state": "unavailable"},
+        estimated_impact_eur=None,
+    )
+
+
+def _sensor_recommendation(entity_id: str) -> Recommendation:
+    return Recommendation(
+        finding_type="sensor_unavailable",
+        title=f"{entity_id} is unavailable",
+        action="Restore the sensor.",
+        estimated_savings_eur=None,
+        confidence="medium",
+        evidence=entity_id,
+    )
+
+
+def test_sensor_recommendation_matches_a_complete_entity_id() -> None:
+    honest = _honest_report()
+    both = [_sensor_finding("sensor.battery"), _sensor_finding("sensor.battery_soc")]
+    cited_longer = honest.model_copy(
+        update={"recommendations": [_sensor_recommendation("sensor.battery_soc")]}
+    )
+    _check_savings(cited_longer, both)
+
+    only_short = [_sensor_finding("sensor.battery")]
+    cited_wrong_longer = honest.model_copy(
+        update={"recommendations": [_sensor_recommendation("sensor.battery_soc")]}
+    )
+    with pytest.raises(Exception, match="sensor_unavailable"):
+        _check_savings(cited_wrong_longer, only_short)
+
+
 def test_recommendation_cannot_cite_two_finding_dates() -> None:
     findings = [
         FindingView(
