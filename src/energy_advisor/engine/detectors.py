@@ -36,7 +36,7 @@ never treated as zero.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime, tzinfo
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
@@ -186,22 +186,50 @@ def _complete_nights(
     by_night: dict[date, list[tuple[int, float]]] = {}
     incomplete: set[date] = set()
     hours_seen: dict[date, set[int]] = {}
+    zones: dict[date, tzinfo] = {}
     for point in points:
         hour = point.timestamp.hour
         if hour not in OVERNIGHT_HOURS:
             continue
         day = point.timestamp.date()
+        if point.timestamp.tzinfo is not None:
+            zones.setdefault(day, point.timestamp.tzinfo)
         if point.grid_import_kwh is None:
             incomplete.add(day)
             continue
         by_night.setdefault(day, []).append((hour, point.grid_import_kwh))
         hours_seen.setdefault(day, set()).add(hour)
     required = set(OVERNIGHT_HOURS)
-    return {
-        day: readings
-        for day, readings in by_night.items()
-        if day not in incomplete and hours_seen.get(day) == required
-    }
+    complete: dict[date, list[tuple[int, float]]] = {}
+    for day, readings in by_night.items():
+        if day in incomplete or hours_seen.get(day) != required:
+            continue
+        if len(readings) != _expected_overnight_readings(day, zones.get(day)):
+            continue
+        complete[day] = readings
+    return complete
+
+
+def _expected_overnight_readings(day: date, zone: tzinfo | None) -> int:
+    """Overnight slots on ``day``. A repeated local hour counts twice."""
+    if zone is None:
+        return len(OVERNIGHT_HOURS)
+    expected = 0
+    for hour in OVERNIGHT_HOURS:
+        expected += 2 if _local_hour_repeats(day, hour, zone) else 1
+    return expected
+
+
+def _local_hour_repeats(day: date, hour: int, zone: tzinfo) -> bool:
+    """Return whether ``hour`` occurs twice on ``day`` in ``zone``."""
+    first = datetime(day.year, day.month, day.day, hour, tzinfo=zone, fold=0)
+    second = datetime(day.year, day.month, day.day, hour, tzinfo=zone, fold=1)
+    if first.astimezone(UTC) == second.astimezone(UTC):
+        return False
+    return (
+        first.astimezone(UTC).astimezone(zone).hour == hour
+        and second.astimezone(UTC).astimezone(zone).hour == hour
+    )
 
 
 def _excess_cost(

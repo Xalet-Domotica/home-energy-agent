@@ -272,6 +272,15 @@ def test_fall_back_night_missing_one_repeated_hour_is_incomplete() -> None:
     findings = detect_findings(points, _flat(0.25))
     assert [finding.code for finding in findings] == ["import_data_gaps"]
 
+    absent: list[HourlyEnergyPoint] = []
+    for day_number in (22, 23, 24, 25):
+        for moment in _madrid_hours(date(2026, 10, day_number)):
+            if day_number == 25 and moment.hour == 2 and moment.fold == 0:
+                continue
+            imported = 0.8 if day_number == 25 and moment.hour in (1, 2, 3, 4) else 0.2
+            absent.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=imported))
+    assert detect_findings(absent, _flat(0.25)) == []
+
 
 def test_spring_forward_night_missing_hour_two_is_incomplete() -> None:
     points = _overnight(
