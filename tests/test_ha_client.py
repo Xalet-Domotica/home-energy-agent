@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -229,6 +230,28 @@ def test_aware_window_buckets_in_the_caller_timezone() -> None:
     assert [point.timestamp.hour for point in points] == [0, 1]
     assert all(point.timestamp.utcoffset() == timedelta(hours=2) for point in points)
     assert [point.grid_import_kwh for point in points] == [0.75, 1.25]
+
+
+def test_dst_days_keep_every_real_hour_and_skip_the_missing_one() -> None:
+    madrid = ZoneInfo("Europe/Madrid")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.startswith("/api/history/period/")
+        return httpx.Response(200, json=[])
+
+    fall_start = datetime(2026, 10, 25, tzinfo=madrid)
+    fall_end = datetime(2026, 10, 26, tzinfo=madrid)
+    spring_start = datetime(2026, 3, 29, tzinfo=madrid)
+    spring_end = datetime(2026, 3, 30, tzinfo=madrid)
+    with _client(handler) as client:
+        fall = client.fetch_hourly_points(fall_start, fall_end, _grid())
+        spring = client.fetch_hourly_points(spring_start, spring_end, _grid())
+
+    assert len(fall) == 25
+    assert len({point.timestamp.astimezone(UTC) for point in fall}) == 25
+    assert [point.timestamp.hour for point in fall].count(2) == 2
+    assert len(spring) == 23
+    assert 2 not in [point.timestamp.hour for point in spring]
 
 
 def test_naive_window_keeps_the_timestamp_wall_clock() -> None:

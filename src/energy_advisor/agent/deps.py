@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -20,7 +20,7 @@ from energy_advisor.config import AdvisorConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DemoDataSource
 from energy_advisor.engine.detectors import Finding, detect_findings
 from energy_advisor.engine.metrics import HourlyEnergyPoint, calculate_energy_summary
-from energy_advisor.ha_client import EnergyDataSource, EntityStatus
+from energy_advisor.ha_client import EnergyDataSource, EntityStatus, hour_key, next_hour
 
 _ZERO = Decimal("0")
 
@@ -177,7 +177,10 @@ class AdvisorDeps:
     def window(self) -> tuple[datetime, datetime]:
         """Return ``[start, end)`` for this run."""
         end = self.end if self.end is not None else default_window_end(self.data_source)
-        return end - timedelta(days=self.days), end
+        if end.tzinfo is None:
+            return end - timedelta(days=self.days), end
+        start = (end.astimezone(UTC) - timedelta(days=self.days)).astimezone(end.tzinfo)
+        return start, end
 
     def hourly_points(self) -> list[HourlyEnergyPoint]:
         """Hourly readings for the window. Fetched once per run.
@@ -292,16 +295,16 @@ def _cover_window(
     end: datetime,
 ) -> list[HourlyEnergyPoint]:
     """Return one point per hour in ``[start, end)``, filling omitted hours."""
-    by_timestamp = {point.timestamp: point for point in points}
+    by_instant = {hour_key(point.timestamp): point for point in points}
     covered: list[HourlyEnergyPoint] = []
     cursor = start.replace(minute=0, second=0, microsecond=0)
     while cursor < end:
-        existing = by_timestamp.get(cursor)
+        existing = by_instant.get(hour_key(cursor))
         if existing is None:
             covered.append(HourlyEnergyPoint(timestamp=cursor, grid_import_kwh=None))
         else:
             covered.append(existing)
-        cursor += timedelta(hours=1)
+        cursor = next_hour(cursor)
     return covered
 
 

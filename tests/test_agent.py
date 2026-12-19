@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -21,7 +21,7 @@ from energy_advisor.agent.advisor import (
     run_analysis,
     run_analysis_sync,
 )
-from energy_advisor.agent.deps import AdvisorDeps, FindingView
+from energy_advisor.agent.deps import AdvisorDeps, FindingView, _cover_window
 from energy_advisor.agent.llm import DEFAULT_OLLAMA_BASE_URL, resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
@@ -502,6 +502,26 @@ def test_negative_recommendation_savings_are_rejected() -> None:
             confidence="low",
             evidence="Invented.",
         )
+
+
+def test_coverage_keeps_dst_hours_distinct() -> None:
+    madrid = ZoneInfo("Europe/Madrid")
+    fall = _cover_window(
+        [],
+        datetime(2026, 10, 25, tzinfo=madrid),
+        datetime(2026, 10, 26, tzinfo=madrid),
+    )
+    spring = _cover_window(
+        [],
+        datetime(2026, 3, 29, tzinfo=madrid),
+        datetime(2026, 3, 30, tzinfo=madrid),
+    )
+
+    assert len(fall) == 25
+    assert len({point.timestamp.astimezone(UTC) for point in fall}) == 25
+    assert [point.timestamp.hour for point in fall].count(2) == 2
+    assert len(spring) == 23
+    assert 2 not in [point.timestamp.hour for point in spring]
 
 
 def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> None:

@@ -28,7 +28,7 @@ import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import quote
@@ -249,6 +249,25 @@ def _history_path(start: datetime) -> str:
     return "/api/history/period/" + quote(start.isoformat(), safe="")
 
 
+def next_hour(moment: datetime) -> datetime:
+    """Return the next hourly instant.
+
+    Naive values advance on the wall clock. Aware values advance in UTC so a
+    daylight-saving fold keeps both repeated hours and a spring-forward day
+    does not invent a nonexistent local hour.
+    """
+    if moment.tzinfo is None:
+        return moment + timedelta(hours=1)
+    return (moment.astimezone(UTC) + timedelta(hours=1)).astimezone(moment.tzinfo)
+
+
+def hour_key(moment: datetime) -> datetime:
+    """Stable key for one hourly instant. Aware values compare in UTC."""
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(UTC)
+
+
 def _hours_between(start: datetime, end: datetime) -> list[datetime]:
     if end <= start:
         return []
@@ -256,7 +275,7 @@ def _hours_between(start: datetime, end: datetime) -> list[datetime]:
     hours: list[datetime] = []
     while cursor < end:
         hours.append(cursor)
-        cursor += timedelta(hours=1)
+        cursor = next_hour(cursor)
     return hours
 
 
@@ -358,7 +377,7 @@ def _counter_delta(samples: Sequence[_Sample], hour: datetime) -> float | None:
     if not samples:
         return None
     times = [sample.at for sample in samples]
-    hour_end = hour + timedelta(hours=1)
+    hour_end = next_hour(hour)
     close_index = bisect.bisect_right(times, hour_end) - 1
     if close_index < 0:
         return None
@@ -403,7 +422,7 @@ def _level_at(samples: Sequence[_Sample], hour: datetime) -> float | None:
     if not samples:
         return None
     times = [sample.at for sample in samples]
-    index = bisect.bisect_right(times, hour + timedelta(hours=1)) - 1
+    index = bisect.bisect_right(times, next_hour(hour)) - 1
     if index < 0:
         return None
     value = samples[index].value
