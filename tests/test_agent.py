@@ -522,6 +522,58 @@ def test_sensor_recommendation_matches_a_complete_entity_id() -> None:
     with pytest.raises(Exception, match="sensor_unavailable"):
         _check_savings(cited_wrong_longer, only_short)
 
+    continued = honest.model_copy(
+        update={"recommendations": [_sensor_recommendation("sensor.battery_soc_extra")]}
+    )
+    with pytest.raises(Exception, match="sensor_unavailable"):
+        _check_savings(continued, [_sensor_finding("sensor.battery_soc")])
+
+
+def test_citation_allows_a_sentence_ending_period() -> None:
+    honest = _honest_report()
+    sensor = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="sensor_unavailable",
+                    title="Restore the battery sensor.",
+                    action="Check Home Assistant.",
+                    estimated_savings_eur=None,
+                    confidence="medium",
+                    evidence="Restore sensor.battery_soc.",
+                )
+            ]
+        }
+    )
+    _check_savings(sensor, [_sensor_finding("sensor.battery_soc")])
+
+    dated = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="high_overnight_baseload",
+                    title="Check the overnight load.",
+                    action="Look at the meter.",
+                    estimated_savings_eur=Decimal("0.30"),
+                    confidence="medium",
+                    evidence="The spike was on 2026-06-18.",
+                )
+            ]
+        }
+    )
+    _check_savings(
+        dated,
+        [
+            FindingView(
+                code="high_overnight_baseload",
+                severity="warning",
+                title="Overnight baseload spiked on 2026-06-18",
+                evidence={"date": "2026-06-18"},
+                estimated_impact_eur=Decimal("0.30"),
+            )
+        ],
+    )
+
 
 def test_recommendation_cannot_cite_two_finding_dates() -> None:
     findings = [

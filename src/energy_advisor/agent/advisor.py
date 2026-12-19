@@ -29,7 +29,7 @@ from energy_advisor.config import AdvisorConfig
 from energy_advisor.ha_client import EnergyDataSource
 
 _TOLERANCE = Decimal("0.01")
-_TOKEN_CHAR = r"A-Za-z0-9_.-"
+_IDENT_CHAR = r"A-Za-z0-9_-"
 
 SYSTEM_PROMPT = """\
 You are a strictly read-only home energy advisor.
@@ -232,9 +232,13 @@ def _contains_token(blob: str, token: str) -> bool:
     """Return whether ``token`` appears as a whole identifier in ``blob``.
 
     ``sensor.battery`` is not a citation of ``sensor.battery_soc``, and the
-    longer id is not a citation of the shorter one.
+    longer id is not a citation of the shorter one. A sentence-ending period
+    is punctuation, so ``sensor.battery_soc.`` still cites that entity.
     """
-    pattern = rf"(?<![{_TOKEN_CHAR}]){re.escape(token)}(?![{_TOKEN_CHAR}])"
+    pattern = (
+        rf"(?<![A-Za-z0-9_.-]){re.escape(token)}"
+        rf"(?![{_IDENT_CHAR}])(?!\.[{_IDENT_CHAR}])"
+    )
     return re.search(pattern, blob) is not None
 
 
