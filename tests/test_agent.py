@@ -466,6 +466,62 @@ def test_recommendation_savings_must_match_one_specific_finding() -> None:
     _check_savings(matched, findings)
 
 
+def test_recommendation_must_match_a_finding_even_without_savings() -> None:
+    honest = _honest_report()
+    invented = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="replace_boiler",
+                    title="Replace the boiler",
+                    action="Install a heat pump.",
+                    estimated_savings_eur=None,
+                    confidence="low",
+                    evidence="No detector reported this.",
+                )
+            ]
+        }
+    )
+    with pytest.raises(Exception, match="replace_boiler"):
+        _check_savings(invented, _demo_deps().findings())
+
+
+def test_recommendation_cannot_cite_two_finding_dates() -> None:
+    findings = [
+        FindingView(
+            code="high_overnight_baseload",
+            severity="warning",
+            title="Overnight baseload spiked on 2026-06-18",
+            evidence={"date": "2026-06-18"},
+            estimated_impact_eur=Decimal("0.30"),
+        ),
+        FindingView(
+            code="high_overnight_baseload",
+            severity="warning",
+            title="Overnight baseload spiked on 2026-06-19",
+            evidence={"date": "2026-06-19"},
+            estimated_impact_eur=Decimal("0.80"),
+        ),
+    ]
+    honest = _honest_report()
+    mixed = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="high_overnight_baseload",
+                    title="Spikes on 2026-06-18 and 2026-06-19",
+                    action="Check the overnight load.",
+                    estimated_savings_eur=Decimal("0.80"),
+                    confidence="medium",
+                    evidence="See 2026-06-18 and 2026-06-19.",
+                )
+            ]
+        }
+    )
+    with pytest.raises(Exception, match="high_overnight_baseload"):
+        _check_savings(mixed, findings)
+
+
 def test_output_validator_retries_incomplete_data_gap_coverage() -> None:
     honest = _honest_report()
     battery_only = honest.model_copy(

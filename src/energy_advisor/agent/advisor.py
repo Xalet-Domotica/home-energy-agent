@@ -42,8 +42,10 @@ Rules:
 - Report every unavailable or unknown sensor and the missing import hours in
   data_gaps. Each unavailable sensor needs its own entry, and missing import
   hours need an entry for the grid-import sensor.
-- estimated_savings_eur on a recommendation must equal one specific matching
-  finding's estimated_impact_eur. Do not invent savings, reuse another
+- Every recommendation must name one finding from get_detected_findings.
+  estimated_savings_eur must equal that finding's estimated_impact_eur, or
+  be null when the finding has no euro impact. Include the finding's date
+  or entity id when it has one. Do not invent savings, reuse another
   finding's amount, or report a negative value.
 - period_days, total_cost_eur, total_import_kwh, total_export_kwh, and
   self_consumption_pct must match get_period_metrics.
@@ -139,53 +141,107 @@ def _require_optional_close(
 
 
 def _check_savings(report: EnergyReport, findings: list[FindingView]) -> None:
-    unused: list[FindingView] = [
-        finding for finding in findings if finding.estimated_impact_eur is not None
-    ]
+    unused = list(findings)
+    dates_by_code = _evidence_values(findings, "date")
+    entities_by_code = _evidence_values(findings, "entity_id")
 
     for recommendation in report.recommendations:
         savings = recommendation.estimated_savings_eur
-        if savings is None:
-            continue
-        if savings < 0:
+        if savings is not None and savings < 0:
             raise ModelRetry(
                 f"recommendation {recommendation.title!r} reports negative "
                 f"estimated_savings_eur={savings}. Savings cannot be negative."
             )
-        match_index = _matching_finding_index(unused, recommendation, savings)
+        match_index = _matching_finding_index(
+            unused,
+            recommendation,
+            dates_by_code.get(recommendation.finding_type, set()),
+            entities_by_code.get(recommendation.finding_type, set()),
+        )
         if match_index is None:
             known = [
-                finding.estimated_impact_eur
+                finding.code
                 for finding in unused
                 if finding.code == recommendation.finding_type
             ]
             raise ModelRetry(
-                f"recommendation {recommendation.title!r} reports estimated_savings_eur="
-                f"{savings} for {recommendation.finding_type!r}, but no unused deterministic "
-                f"finding of that type matches that impact ({known or 'none'}). Copy "
-                "estimated_impact_eur from one specific finding, including its date when "
-                "the finding has one; do not reuse another finding's savings."
+                f"recommendation {recommendation.title!r} with finding_type "
+                f"{recommendation.finding_type!r} does not match one unused deterministic "
+                f"finding ({known or 'none'}). Use a finding code from "
+                "get_detected_findings, include that finding's date or entity id when it "
+                "has one, and do not cite another finding of the same type."
             )
-        unused.pop(match_index)
+        finding = unused.pop(match_index)
+        _require_matching_impact(recommendation, finding)
+
+
+def _evidence_values(findings: list[FindingView], key: str) -> dict[str, set[str]]:
+    values: dict[str, set[str]] = {}
+    for finding in findings:
+        raw = finding.evidence.get(key)
+        if isinstance(raw, str) and raw:
+            values.setdefault(finding.code, set()).add(raw)
+    return values
 
 
 def _matching_finding_index(
     findings: list[FindingView],
     recommendation: Recommendation,
-    savings: Decimal,
+    dates_for_code: set[str],
+    entities_for_code: set[str],
 ) -> int | None:
     blob = f"{recommendation.title} {recommendation.evidence}"
+    matches: list[int] = []
     for index, finding in enumerate(findings):
-        impact = finding.estimated_impact_eur
-        if finding.code != recommendation.finding_type or impact is None:
+        if finding.code != recommendation.finding_type:
             continue
-        if abs(savings - impact) > _TOLERANCE:
+        if not _finding_is_cited(finding, blob, dates_for_code, entities_for_code):
             continue
-        date = finding.evidence.get("date")
-        if isinstance(date, str) and date and date not in blob:
-            continue
-        return index
-    return None
+        matches.append(index)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _finding_is_cited(
+    finding: FindingView,
+    blob: str,
+    dates_for_code: set[str],
+    entities_for_code: set[str],
+) -> bool:
+    date = finding.evidence.get("date")
+    if isinstance(date, str) and date:
+        if date not in blob:
+            return False
+        if any(other != date and other in blob for other in dates_for_code):
+            return False
+    entity_id = finding.evidence.get("entity_id")
+    if isinstance(entity_id, str) and entity_id:
+        if entity_id not in blob:
+            return False
+        if any(other != entity_id and other in blob for other in entities_for_code):
+            return False
+    return True
+
+
+def _require_matching_impact(recommendation: Recommendation, finding: FindingView) -> None:
+    savings = recommendation.estimated_savings_eur
+    impact = finding.estimated_impact_eur
+    if impact is None:
+        if savings is None:
+            return
+        raise ModelRetry(
+            f"recommendation {recommendation.title!r} reports estimated_savings_eur="
+            f"{savings}, but finding {finding.code!r} has no euro impact. Leave "
+            "estimated_savings_eur null."
+        )
+    if savings is None or abs(savings - impact) > _TOLERANCE:
+        raise ModelRetry(
+            f"recommendation {recommendation.title!r} reports estimated_savings_eur="
+            f"{savings} for {recommendation.finding_type!r}, but the matched finding's "
+            f"estimated_impact_eur is {impact}. Copy that amount; do not reuse another "
+            "finding's savings."
+        )
 
 
 def _check_data_gaps(report: EnergyReport, health: SensorHealth, grid_import: str) -> None:

@@ -26,8 +26,9 @@ class DataGap(BaseModel):
 class Recommendation(BaseModel):
     """One suggested action grounded in a deterministic finding.
 
-    ``estimated_savings_eur`` is ``None`` when the matching finding has no euro
-    impact. The output validator rejects a value the engine did not compute.
+    ``finding_type`` must be a deterministic finding code. ``estimated_savings_eur``
+    is ``None`` when that finding has no euro impact. The output validator
+    rejects a recommendation the engine did not produce.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)

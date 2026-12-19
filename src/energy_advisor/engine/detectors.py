@@ -9,7 +9,9 @@ produce the same findings, in this order:
 3. ``high_overnight_baseload`` — one warning per night whose 01:00–05:00
    average (hours 1, 2, 3, and 4) is at least 40% above the median night and
    at least 0.3 kWh/h above it. A night counts only when all four hours have
-   an import reading, and only when at least three such nights exist.
+   an import reading, and only when at least three such nights exist. A
+   daylight-saving fall-back keeps both repeated local hours in that average
+   and in the extra-cost total.
 4. ``ev_charging_expensive_hours`` — info, time-of-use tariffs only.
    Grid-backed EV energy in hours priced above the cheapest rate, when that
    energy totals at least 1 kWh. Savings are the gap versus the cheapest rate.
@@ -141,8 +143,8 @@ def _overnight_baseload(
         return []
 
     averages = {
-        day: _mean([_decimal(hours[hour]) for hour in OVERNIGHT_HOURS])
-        for day, hours in nights.items()
+        day: _mean([_decimal(kwh) for _hour, kwh in readings])
+        for day, readings in nights.items()
     }
     baseline = _median(list(averages.values()))
     findings: list[Finding] = []
@@ -161,7 +163,7 @@ def _overnight_baseload(
                     "overnight_avg_kwh": _as_energy(average),
                     "baseline_median_kwh": _as_energy(baseline),
                     "excess_kwh": _as_energy(excess_kwh),
-                    "hours_observed": len(OVERNIGHT_HOURS),
+                    "hours_observed": len(nights[day]),
                 },
                 estimated_impact_eur=_as_money(cost),
             )
@@ -169,27 +171,38 @@ def _overnight_baseload(
     return findings
 
 
-def _complete_nights(points: Sequence[HourlyEnergyPoint]) -> dict[date, dict[int, float]]:
-    """Per-night overnight readings. A repeated hour keeps the last point."""
-    by_night: dict[date, dict[int, float]] = {}
+def _complete_nights(
+    points: Sequence[HourlyEnergyPoint],
+) -> dict[date, list[tuple[int, float]]]:
+    """Per-night overnight readings, including both hours of a fall-back fold.
+
+    A night is complete when every local hour in ``OVERNIGHT_HOURS`` has at
+    least one import reading. Repeated 02:00 readings stay separate so the
+    extra elapsed hour is averaged and priced. A spring-forward night that
+    never reaches hour 2 is incomplete.
+    """
+    by_night: dict[date, list[tuple[int, float]]] = {}
+    hours_seen: dict[date, set[int]] = {}
     for point in points:
         hour = point.timestamp.hour
         if hour not in OVERNIGHT_HOURS or point.grid_import_kwh is None:
             continue
-        by_night.setdefault(point.timestamp.date(), {})[hour] = point.grid_import_kwh
+        day = point.timestamp.date()
+        by_night.setdefault(day, []).append((hour, point.grid_import_kwh))
+        hours_seen.setdefault(day, set()).add(hour)
     required = set(OVERNIGHT_HOURS)
-    return {day: hours for day, hours in by_night.items() if set(hours) == required}
+    return {day: readings for day, readings in by_night.items() if hours_seen.get(day) == required}
 
 
 def _excess_cost(
-    hours: Mapping[int, float],
+    readings: Sequence[tuple[int, float]],
     baseline: Decimal,
     tariff: TariffConfig,
 ) -> tuple[Decimal, Decimal]:
     excess_kwh = Decimal("0")
     cost = Decimal("0")
-    for hour in OVERNIGHT_HOURS:
-        excess = _decimal(hours[hour]) - baseline
+    for hour, kwh in readings:
+        excess = _decimal(kwh) - baseline
         if excess <= 0:
             continue
         excess_kwh += excess
