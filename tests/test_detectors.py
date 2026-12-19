@@ -1,6 +1,7 @@
 """Deterministic gap, baseload, and EV findings."""
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -207,6 +208,94 @@ def test_overnight_baseload_spike_estimates_extra_cost() -> None:
         "hours_observed": 4,
     }
     assert finding.estimated_impact_eur == 0.3
+
+
+def _madrid_hours(day: date) -> list[datetime]:
+    madrid = ZoneInfo("Europe/Madrid")
+    cursor = datetime(day.year, day.month, day.day, tzinfo=madrid)
+    end = cursor + timedelta(days=1)
+    hours: list[datetime] = []
+    while cursor.astimezone(UTC) < end.astimezone(UTC):
+        hours.append(cursor)
+        cursor = (cursor.astimezone(UTC) + timedelta(hours=1)).astimezone(madrid)
+    return hours
+
+
+def test_fall_back_overnight_keeps_both_repeated_hours() -> None:
+    # Madrid repeats 02:00 on 2026-10-25. Keeping only the second reading
+    # would hide a 2.0 kWh first hour and miss the spike.
+    tariff = TariffConfig(
+        kind="tou",
+        periods=[
+            TariffPeriod(start_hour=0, end_hour=1, import_rate_eur_per_kwh=0.10),
+            TariffPeriod(start_hour=2, end_hour=2, import_rate_eur_per_kwh=0.50),
+            TariffPeriod(start_hour=3, end_hour=23, import_rate_eur_per_kwh=0.10),
+        ],
+        export_compensation_eur_per_kwh=0.0,
+    )
+    points: list[HourlyEnergyPoint] = []
+    for day_number in (22, 23, 24, 25):
+        for moment in _madrid_hours(date(2026, 10, day_number)):
+            imported = 0.3
+            if moment.hour in (1, 2, 3, 4):
+                imported = 0.2
+            if day_number == 25 and moment.hour == 2 and moment.fold == 0:
+                imported = 2.0
+            points.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=imported))
+
+    findings = detect_findings(points, tariff)
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.code == "high_overnight_baseload"
+    assert finding.evidence == {
+        "date": "2026-10-25",
+        "overnight_avg_kwh": 0.56,
+        "baseline_median_kwh": 0.2,
+        "excess_kwh": 1.8,
+        "hours_observed": 5,
+    }
+    # Only the first 02:00 is above the 0.2 baseline: 1.8 kWh * 0.50 EUR.
+    assert finding.estimated_impact_eur == 0.9
+
+
+def test_fall_back_night_missing_one_repeated_hour_is_incomplete() -> None:
+    points: list[HourlyEnergyPoint] = []
+    for day_number in (22, 23, 24, 25):
+        for moment in _madrid_hours(date(2026, 10, day_number)):
+            if day_number == 25 and moment.hour == 2 and moment.fold == 0:
+                points.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=None))
+                continue
+            imported = 0.8 if day_number == 25 and moment.hour in (1, 2, 3, 4) else 0.2
+            points.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=imported))
+
+    findings = detect_findings(points, _flat(0.25))
+    assert [finding.code for finding in findings] == ["import_data_gaps"]
+
+    absent: list[HourlyEnergyPoint] = []
+    for day_number in (22, 23, 24, 25):
+        for moment in _madrid_hours(date(2026, 10, day_number)):
+            if day_number == 25 and moment.hour == 2 and moment.fold == 0:
+                continue
+            imported = 0.8 if day_number == 25 and moment.hour in (1, 2, 3, 4) else 0.2
+            absent.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=imported))
+    assert detect_findings(absent, _flat(0.25)) == []
+
+
+def test_spring_forward_night_missing_hour_two_is_incomplete() -> None:
+    points = _overnight(
+        {date(2026, 3, 26): 0.2, date(2026, 3, 27): 0.2, date(2026, 3, 28): 0.2}
+    )
+    madrid = ZoneInfo("Europe/Madrid")
+    for hour in (0, 1, 3, 4, 5):
+        points.append(
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 3, 29, hour, tzinfo=madrid),
+                grid_import_kwh=5.0,
+            )
+        )
+
+    assert detect_findings(points, _flat(0.10)) == []
 
 
 def test_ev_expensive_hours_and_surplus_savings_are_exact() -> None:
