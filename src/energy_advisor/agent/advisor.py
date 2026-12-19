@@ -44,8 +44,8 @@ Rules:
   not be empty.
 - estimated_savings_eur on a recommendation must come from the matching
   deterministic finding. Do not invent savings, and do not exceed the finding.
-- total_cost_eur, total_import_kwh, and total_export_kwh must match
-  get_period_metrics.
+- period_days, total_cost_eur, total_import_kwh, total_export_kwh, and
+  self_consumption_pct must match get_period_metrics.
 - Write the report in English unless an instruction asks for another language.
 """
 
@@ -96,9 +96,19 @@ def get_sensor_health(ctx: RunContext[AdvisorDeps]) -> SensorHealth:
 def validate_energy_report(ctx: RunContext[AdvisorDeps], report: EnergyReport) -> EnergyReport:
     """Reject totals, savings, or omitted data gaps that the engine contradicts."""
     metrics = ctx.deps.period_metrics()
+    if report.period_days != metrics.period_days:
+        raise ModelRetry(
+            f"period_days is {report.period_days}, but the analysis window is "
+            f"{metrics.period_days} day(s). Copy period_days from get_period_metrics."
+        )
     _require_close("total_cost_eur", report.total_cost_eur, metrics.total_cost_eur)
     _require_close("total_import_kwh", report.total_import_kwh, metrics.total_import_kwh)
     _require_close("total_export_kwh", report.total_export_kwh, metrics.total_export_kwh)
+    _require_optional_close(
+        "self_consumption_pct",
+        report.self_consumption_pct,
+        metrics.self_consumption_pct,
+    )
     _check_savings(report, ctx.deps.findings())
     _check_data_gaps(report, ctx.deps.sensor_health())
     return report
@@ -112,19 +122,29 @@ def _require_close(field: str, reported: Decimal, expected: Decimal) -> None:
         )
 
 
+def _require_optional_close(
+    field: str,
+    reported: Decimal | None,
+    expected: Decimal | None,
+) -> None:
+    if reported is None and expected is None:
+        return
+    if reported is None or expected is None:
+        raise ModelRetry(
+            f"{field} is {reported}, but the deterministic engine computed {expected}. "
+            "Copy the tool value, including null when the engine has no percentage."
+        )
+    _require_close(field, reported, expected)
+
+
 def _check_savings(report: EnergyReport, findings: list[FindingView]) -> None:
     savings_by_code: dict[str, Decimal] = {}
-    codes_without_savings: set[str] = set()
-    reported_savings: list[Decimal] = []
     for finding in findings:
         if finding.estimated_impact_eur is None:
-            codes_without_savings.add(finding.code)
             continue
         previous = savings_by_code.get(finding.code)
         if previous is None or finding.estimated_impact_eur > previous:
             savings_by_code[finding.code] = finding.estimated_impact_eur
-        reported_savings.append(finding.estimated_impact_eur)
-    max_savings = max(reported_savings) if reported_savings else None
 
     for recommendation in report.recommendations:
         savings = recommendation.estimated_savings_eur
@@ -133,15 +153,13 @@ def _check_savings(report: EnergyReport, findings: list[FindingView]) -> None:
         finding_type = recommendation.finding_type
         if finding_type in savings_by_code:
             cap = savings_by_code[finding_type]
-        elif finding_type in codes_without_savings or max_savings is None:
+        else:
             raise ModelRetry(
                 f"recommendation {recommendation.title!r} reports estimated_savings_eur="
                 f"{savings}, but no deterministic finding reports savings for "
-                f"{finding_type!r}. Set estimated_savings_eur to null unless a finding "
-                "includes estimated_impact_eur."
+                f"{finding_type!r}. Set estimated_savings_eur to null unless a matching "
+                "finding includes estimated_impact_eur."
             )
-        else:
-            cap = max_savings
         if savings > cap + _TOLERANCE:
             raise ModelRetry(
                 f"recommendation {recommendation.title!r} reports estimated_savings_eur="

@@ -6,6 +6,7 @@ the same run reuse the hourly series, entity statuses, metrics, and findings.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -107,11 +108,13 @@ def default_window_end(data_source: EnergyDataSource) -> datetime:
     """End of the analysis window.
 
     ``DemoDataSource`` only contains the fixed June 2026 week, so its window
-    ends at ``DEMO_END``. Any other source ends at the current local hour.
+    ends at naive ``DEMO_END``. Any other source ends at the current local
+    hour, timezone-aware, so ``HomeAssistantClient`` converts history
+    timestamps into that zone before bucketing.
     """
     if isinstance(data_source, DemoDataSource):
         return DEMO_END
-    return datetime.now().replace(minute=0, second=0, microsecond=0)
+    return datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
 
 
 @dataclass
@@ -132,6 +135,7 @@ class AdvisorDeps:
     _metrics: PeriodMetrics | None = field(default=None, init=False, repr=False)
     _findings: list[FindingView] | None = field(default=None, init=False, repr=False)
     _health: SensorHealth | None = field(default=None, init=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.days < 1:
@@ -145,19 +149,26 @@ class AdvisorDeps:
         return end - timedelta(days=self.days), end
 
     def hourly_points(self) -> list[HourlyEnergyPoint]:
-        """Hourly readings for the window. Fetched once per run."""
-        if self._hourly_points is None:
-            start, end = self.window()
-            self._hourly_points = self.data_source.fetch_hourly_points(
-                start, end, self.config.entities
-            )
-        return self._hourly_points
+        """Hourly readings for the window. Fetched once per run.
+
+        Hours the source omitted are filled with ``grid_import_kwh=None`` so a
+        short series cannot hide missing time.
+        """
+        with self._lock:
+            if self._hourly_points is None:
+                start, end = self.window()
+                fetched = self.data_source.fetch_hourly_points(
+                    start, end, self.config.entities
+                )
+                self._hourly_points = _cover_window(fetched, start, end)
+            return self._hourly_points
 
     def entity_statuses(self) -> dict[str, EntityStatus]:
         """Current status of each configured entity. Fetched once per run."""
-        if self._statuses is None:
-            self._statuses = self.data_source.fetch_entity_statuses(self.config.entities)
-        return self._statuses
+        with self._lock:
+            if self._statuses is None:
+                self._statuses = self.data_source.fetch_entity_statuses(self.config.entities)
+            return self._statuses
 
     def tariff_and_setup(self) -> TariffAndSetup:
         """Tariff type, rates, and sensor roles. Does not query the data source."""
@@ -185,60 +196,82 @@ class AdvisorDeps:
 
     def period_metrics(self) -> PeriodMetrics:
         """Deterministic kWh and euro totals. Computed once per run."""
-        if self._metrics is None:
-            summary = calculate_energy_summary(self.hourly_points(), self.config.tariff)
-            ratio = summary.self_consumption_ratio
-            self._metrics = PeriodMetrics(
-                period_days=self.days,
-                total_cost_eur=decimal_from_engine(summary.net_energy_cost_eur),
-                total_import_kwh=decimal_from_engine(summary.import_kwh),
-                total_export_kwh=(
-                    decimal_from_engine(summary.export_kwh)
-                    if summary.export_kwh is not None
-                    else _ZERO
-                ),
-                self_consumption_pct=(
-                    decimal_from_engine(ratio) * Decimal("100") if ratio is not None else None
-                ),
-                import_cost_eur=decimal_from_engine(summary.import_cost_eur),
-                export_credit_eur=decimal_from_engine(summary.export_credit_eur),
-                missing_import_hours=summary.missing_import_hours,
-                points_count=summary.points_count,
-            )
-        return self._metrics
+        with self._lock:
+            if self._metrics is None:
+                summary = calculate_energy_summary(self.hourly_points(), self.config.tariff)
+                ratio = summary.self_consumption_ratio
+                self._metrics = PeriodMetrics(
+                    period_days=self.days,
+                    total_cost_eur=decimal_from_engine(summary.net_energy_cost_eur),
+                    total_import_kwh=decimal_from_engine(summary.import_kwh),
+                    total_export_kwh=(
+                        decimal_from_engine(summary.export_kwh)
+                        if summary.export_kwh is not None
+                        else _ZERO
+                    ),
+                    self_consumption_pct=(
+                        decimal_from_engine(ratio) * Decimal("100") if ratio is not None else None
+                    ),
+                    import_cost_eur=decimal_from_engine(summary.import_cost_eur),
+                    export_credit_eur=decimal_from_engine(summary.export_credit_eur),
+                    missing_import_hours=summary.missing_import_hours,
+                    points_count=summary.points_count,
+                )
+            return self._metrics
 
     def findings(self) -> list[FindingView]:
         """Deterministic findings for the window. Computed once per run."""
-        if self._findings is None:
-            detected = detect_findings(
-                self.hourly_points(),
-                self.config.tariff,
-                self.entity_statuses(),
-            )
-            self._findings = [_finding_view(finding) for finding in detected]
-        return self._findings
+        with self._lock:
+            if self._findings is None:
+                detected = detect_findings(
+                    self.hourly_points(),
+                    self.config.tariff,
+                    self.entity_statuses(),
+                )
+                self._findings = [_finding_view(finding) for finding in detected]
+            return self._findings
 
     def sensor_health(self) -> SensorHealth:
         """Unavailable sensors and missing import hours. Computed once per run."""
-        if self._health is None:
-            unavailable = [
-                UnavailableSensor(entity_id=status.entity_id, state=status.state)
-                for status in sorted(
-                    self.entity_statuses().values(), key=lambda item: item.entity_id
+        with self._lock:
+            if self._health is None:
+                unavailable = [
+                    UnavailableSensor(entity_id=status.entity_id, state=status.state)
+                    for status in sorted(
+                        self.entity_statuses().values(), key=lambda item: item.entity_id
+                    )
+                    if not status.available
+                ]
+                missing = [
+                    point.timestamp
+                    for point in self.hourly_points()
+                    if point.grid_import_kwh is None
+                ]
+                self._health = SensorHealth(
+                    unavailable_sensors=unavailable,
+                    missing_import_hours=len(missing),
+                    missing_import_timestamps=missing,
                 )
-                if not status.available
-            ]
-            missing = [
-                point.timestamp
-                for point in self.hourly_points()
-                if point.grid_import_kwh is None
-            ]
-            self._health = SensorHealth(
-                unavailable_sensors=unavailable,
-                missing_import_hours=len(missing),
-                missing_import_timestamps=missing,
-            )
-        return self._health
+            return self._health
+
+
+def _cover_window(
+    points: list[HourlyEnergyPoint],
+    start: datetime,
+    end: datetime,
+) -> list[HourlyEnergyPoint]:
+    """Return one point per hour in ``[start, end)``, filling omitted hours."""
+    by_timestamp = {point.timestamp: point for point in points}
+    covered: list[HourlyEnergyPoint] = []
+    cursor = start.replace(minute=0, second=0, microsecond=0)
+    while cursor < end:
+        existing = by_timestamp.get(cursor)
+        if existing is None:
+            covered.append(HourlyEnergyPoint(timestamp=cursor, grid_import_kwh=None))
+        else:
+            covered.append(existing)
+        cursor += timedelta(hours=1)
+    return covered
 
 
 def _period_view(period: TariffPeriod) -> TariffPeriodView:

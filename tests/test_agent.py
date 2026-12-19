@@ -301,3 +301,94 @@ def test_run_analysis_async_entrypoint_uses_the_demo_window() -> None:
 def test_advisor_agent_is_typed_for_deps_and_report() -> None:
     assert energy_advisor_agent.deps_type is AdvisorDeps
     assert energy_advisor_agent.output_type is EnergyReport
+
+
+def test_output_validator_retries_wrong_period_and_invented_self_consumption() -> None:
+    honest = _honest_report()
+    wrong_period = honest.model_copy(update={"period_days": 1})
+    invented_ratio = honest.model_copy(update={"self_consumption_pct": Decimal("100")})
+    attempts = {"count": 0}
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            payload = wrong_period
+        elif attempts["count"] == 2:
+            payload = invented_ratio
+        else:
+            payload = honest
+        tool_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name, payload.model_dump(mode="json"))])
+
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=FunctionModel(script))
+
+    assert attempts["count"] == 3
+    assert report.period_days == 7
+    assert report.self_consumption_pct == honest.self_consumption_pct
+
+
+def test_output_validator_retries_savings_without_a_matching_finding() -> None:
+    honest = _honest_report()
+    invented = honest.model_copy(
+        update={
+            "recommendations": [
+                *honest.recommendations,
+                Recommendation(
+                    finding_type="replace_boiler",
+                    title="Replace the boiler",
+                    action="Install a heat pump.",
+                    estimated_savings_eur=Decimal("1.00"),
+                    confidence="low",
+                    evidence="No detector reported this.",
+                ),
+            ]
+        }
+    )
+    attempts = {"count": 0}
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        attempts["count"] += 1
+        payload = invented if attempts["count"] == 1 else honest
+        tool_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name, payload.model_dump(mode="json"))])
+
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=FunctionModel(script))
+
+    assert attempts["count"] == 2
+    assert all(item.finding_type != "replace_boiler" for item in report.recommendations)
+
+
+def test_live_window_end_is_timezone_aware() -> None:
+    class LiveSource:
+        def fetch_hourly_points(
+            self,
+            start: datetime,
+            end: datetime,
+            entities: EntityMapping,
+        ) -> list[HourlyEnergyPoint]:
+            del start, end, entities
+            return []
+
+        def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+            del entities
+            return {}
+
+    deps = AdvisorDeps(config=_spain_config(), data_source=LiveSource(), days=1)
+    start, end = deps.window()
+    assert start.tzinfo is not None
+    assert end.tzinfo is not None
+    demo_start, demo_end = _demo_deps().window()
+    assert demo_start.tzinfo is None
+    assert demo_end.tzinfo is None
+
+
+def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> None:
+    deps = AdvisorDeps(config=_spain_config(), data_source=DemoDataSource(), days=14)
+    health = deps.sensor_health()
+    metrics = deps.period_metrics()
+
+    # The demo week is 168 hours. A 14-day window has 336 hours, of which the
+    # first 168 are absent and 4 more inside the week have no import reading.
+    assert metrics.points_count == 14 * 24
+    assert health.missing_import_hours == 168 + 4
+    assert metrics.missing_import_hours == 168 + 4
