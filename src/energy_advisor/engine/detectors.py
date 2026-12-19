@@ -11,7 +11,8 @@ produce the same findings, in this order:
    at least 0.3 kWh/h above it. A night counts only when all four hours have
    an import reading, and only when at least three such nights exist. A
    daylight-saving fall-back keeps both repeated local hours in that average
-   and in the extra-cost total.
+   and in the extra-cost total. A missing repeated hour leaves the night
+   incomplete.
 4. ``ev_charging_expensive_hours`` — info, time-of-use tariffs only.
    Grid-backed EV energy in hours priced above the cheapest rate, when that
    energy totals at least 1 kWh. Savings are the gap versus the cheapest rate.
@@ -176,22 +177,31 @@ def _complete_nights(
 ) -> dict[date, list[tuple[int, float]]]:
     """Per-night overnight readings, including both hours of a fall-back fold.
 
-    A night is complete when every local hour in ``OVERNIGHT_HOURS`` has at
-    least one import reading. Repeated 02:00 readings stay separate so the
-    extra elapsed hour is averaged and priced. A spring-forward night that
-    never reaches hour 2 is incomplete.
+    A night is complete when every overnight point has an import reading and
+    every local hour in ``OVERNIGHT_HOURS`` is present. Repeated 02:00
+    readings stay separate so the extra elapsed hour is averaged and priced.
+    A fall-back night missing one of those repeated hours is incomplete, and
+    a spring-forward night that never reaches hour 2 is incomplete.
     """
     by_night: dict[date, list[tuple[int, float]]] = {}
+    incomplete: set[date] = set()
     hours_seen: dict[date, set[int]] = {}
     for point in points:
         hour = point.timestamp.hour
-        if hour not in OVERNIGHT_HOURS or point.grid_import_kwh is None:
+        if hour not in OVERNIGHT_HOURS:
             continue
         day = point.timestamp.date()
+        if point.grid_import_kwh is None:
+            incomplete.add(day)
+            continue
         by_night.setdefault(day, []).append((hour, point.grid_import_kwh))
         hours_seen.setdefault(day, set()).add(hour)
     required = set(OVERNIGHT_HOURS)
-    return {day: readings for day, readings in by_night.items() if hours_seen.get(day) == required}
+    return {
+        day: readings
+        for day, readings in by_night.items()
+        if day not in incomplete and hours_seen.get(day) == required
+    }
 
 
 def _excess_cost(

@@ -259,6 +259,20 @@ def test_fall_back_overnight_keeps_both_repeated_hours() -> None:
     assert finding.estimated_impact_eur == 0.9
 
 
+def test_fall_back_night_missing_one_repeated_hour_is_incomplete() -> None:
+    points: list[HourlyEnergyPoint] = []
+    for day_number in (22, 23, 24, 25):
+        for moment in _madrid_hours(date(2026, 10, day_number)):
+            if day_number == 25 and moment.hour == 2 and moment.fold == 0:
+                points.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=None))
+                continue
+            imported = 0.8 if day_number == 25 and moment.hour in (1, 2, 3, 4) else 0.2
+            points.append(HourlyEnergyPoint(timestamp=moment, grid_import_kwh=imported))
+
+    findings = detect_findings(points, _flat(0.25))
+    assert [finding.code for finding in findings] == ["import_data_gaps"]
+
+
 def test_spring_forward_night_missing_hour_two_is_incomplete() -> None:
     points = _overnight(
         {date(2026, 3, 26): 0.2, date(2026, 3, 27): 0.2, date(2026, 3, 28): 0.2}

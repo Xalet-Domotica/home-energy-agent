@@ -513,6 +513,35 @@ def test_recommendation_savings_must_match_one_specific_finding() -> None:
     _check_savings(matched, findings)
 
 
+def test_recommendation_savings_must_equal_the_matched_finding() -> None:
+    findings = [
+        FindingView(
+            code="ev_charging_vs_surplus",
+            severity="info",
+            title="EV charging could have used exported solar",
+            evidence={"matched_kwh": 9},
+            estimated_impact_eur=Decimal("1.17"),
+        )
+    ]
+    honest = _honest_report()
+    drifted = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="ev_charging_vs_surplus",
+                    title="Shift EV charging onto exported solar",
+                    action="Charge from surplus.",
+                    estimated_savings_eur=Decimal("1.18"),
+                    confidence="medium",
+                    evidence="Matched export.",
+                )
+            ]
+        }
+    )
+    with pytest.raises(Exception, match="1.17"):
+        _check_savings(drifted, findings)
+
+
 def test_recommendation_must_match_a_finding_even_without_savings() -> None:
     honest = _honest_report()
     invented = honest.model_copy(

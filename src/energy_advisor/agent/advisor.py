@@ -253,12 +253,12 @@ def _require_matching_impact(recommendation: Recommendation, finding: FindingVie
             f"{savings}, but finding {finding.code!r} has no euro impact. Leave "
             "estimated_savings_eur null."
         )
-    if savings is None or abs(savings - impact) > _TOLERANCE:
+    if savings is None or savings != impact:
         raise ModelRetry(
             f"recommendation {recommendation.title!r} reports estimated_savings_eur="
             f"{savings} for {recommendation.finding_type!r}, but the matched finding's "
-            f"estimated_impact_eur is {impact}. Copy that amount; do not reuse another "
-            "finding's savings."
+            f"estimated_impact_eur is {impact}. Copy that amount exactly; do not reuse "
+            "another finding's savings."
         )
 
 
