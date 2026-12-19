@@ -28,7 +28,7 @@ import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import quote
@@ -249,14 +249,42 @@ def _history_path(start: datetime) -> str:
     return "/api/history/period/" + quote(start.isoformat(), safe="")
 
 
+def next_hour(moment: datetime) -> datetime:
+    """Return the next hourly instant.
+
+    Naive values advance on the wall clock. Aware values advance in UTC so a
+    daylight-saving fold keeps both repeated hours and a spring-forward day
+    does not invent a nonexistent local hour.
+    """
+    if moment.tzinfo is None:
+        return moment + timedelta(hours=1)
+    return (moment.astimezone(UTC) + timedelta(hours=1)).astimezone(moment.tzinfo)
+
+
+def hour_key(moment: datetime) -> datetime:
+    """Stable key for one hourly instant. Aware values compare in UTC."""
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(UTC)
+
+
+def instant_before(left: datetime, right: datetime) -> bool:
+    """Return whether ``left`` is strictly before ``right``.
+
+    Aware values compare in UTC. Python treats the two local 02:00 folds as
+    equal, so a wall-clock comparison would stop a window too early.
+    """
+    return hour_key(left) < hour_key(right)
+
+
 def _hours_between(start: datetime, end: datetime) -> list[datetime]:
-    if end <= start:
+    if not instant_before(start, end):
         return []
     cursor = start.replace(minute=0, second=0, microsecond=0)
     hours: list[datetime] = []
-    while cursor < end:
+    while instant_before(cursor, end):
         hours.append(cursor)
-        cursor += timedelta(hours=1)
+        cursor = next_hour(cursor)
     return hours
 
 
@@ -337,7 +365,7 @@ def _series_values(
     samples: list[_Sample],
     hours: Sequence[datetime],
 ) -> list[float | None]:
-    ordered = sorted(samples, key=lambda sample: sample.at)
+    ordered = sorted(samples, key=lambda sample: hour_key(sample.at))
     if kind == "level":
         return [_level_at(ordered, hour) for hour in hours]
     return [_counter_delta(ordered, hour) for hour in hours]
@@ -357,14 +385,14 @@ def _counter_delta(samples: Sequence[_Sample], hour: datetime) -> float | None:
     """
     if not samples:
         return None
-    times = [sample.at for sample in samples]
-    hour_end = hour + timedelta(hours=1)
+    times = [hour_key(sample.at) for sample in samples]
+    hour_end = hour_key(next_hour(hour))
     close_index = bisect.bisect_right(times, hour_end) - 1
     if close_index < 0:
         return None
-    open_index = bisect.bisect_right(times, hour) - 1
+    open_index = bisect.bisect_right(times, hour_key(hour)) - 1
     if open_index < 0:
-        first_inside = bisect.bisect_right(times, hour)
+        first_inside = bisect.bisect_right(times, hour_key(hour))
         return _sum_steps(samples[first_inside : close_index + 1])
     if open_index == close_index:
         if samples[open_index].value is None:
@@ -402,8 +430,8 @@ def _level_at(samples: Sequence[_Sample], hour: datetime) -> float | None:
     """Percent in effect at the end of the hour, or ``None`` outside ``0..100``."""
     if not samples:
         return None
-    times = [sample.at for sample in samples]
-    index = bisect.bisect_right(times, hour + timedelta(hours=1)) - 1
+    times = [hour_key(sample.at) for sample in samples]
+    index = bisect.bisect_right(times, hour_key(next_hour(hour))) - 1
     if index < 0:
         return None
     value = samples[index].value
