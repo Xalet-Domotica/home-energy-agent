@@ -523,6 +523,16 @@ def test_coverage_keeps_dst_hours_distinct() -> None:
     assert len(spring) == 23
     assert 2 not in [point.timestamp.hour for point in spring]
 
+    fold_end = _cover_window(
+        [],
+        datetime(2026, 10, 25, 1, tzinfo=madrid),
+        datetime(2026, 10, 25, 2, tzinfo=madrid, fold=1),
+    )
+    assert [point.timestamp.astimezone(UTC).isoformat() for point in fold_end] == [
+        "2026-10-24T23:00:00+00:00",
+        "2026-10-25T00:00:00+00:00",
+    ]
+
 
 def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> None:
     deps = AdvisorDeps(config=_spain_config(), data_source=DemoDataSource(), days=14)

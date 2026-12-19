@@ -20,7 +20,13 @@ from energy_advisor.config import AdvisorConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DemoDataSource
 from energy_advisor.engine.detectors import Finding, detect_findings
 from energy_advisor.engine.metrics import HourlyEnergyPoint, calculate_energy_summary
-from energy_advisor.ha_client import EnergyDataSource, EntityStatus, hour_key, next_hour
+from energy_advisor.ha_client import (
+    EnergyDataSource,
+    EntityStatus,
+    hour_key,
+    instant_before,
+    next_hour,
+)
 
 _ZERO = Decimal("0")
 
@@ -298,7 +304,7 @@ def _cover_window(
     by_instant = {hour_key(point.timestamp): point for point in points}
     covered: list[HourlyEnergyPoint] = []
     cursor = start.replace(minute=0, second=0, microsecond=0)
-    while cursor < end:
+    while instant_before(cursor, end):
         existing = by_instant.get(hour_key(cursor))
         if existing is None:
             covered.append(HourlyEnergyPoint(timestamp=cursor, grid_import_kwh=None))

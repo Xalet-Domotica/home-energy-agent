@@ -293,6 +293,23 @@ def test_fall_back_hours_are_ordered_by_utc_instant() -> None:
     assert [point.battery_soc_pct for point in points] == [40.0, 55.0, 70.0]
 
 
+def test_window_ending_on_the_second_fall_back_hour_keeps_the_first() -> None:
+    madrid = ZoneInfo("Europe/Madrid")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    start = datetime(2026, 10, 25, 1, tzinfo=madrid)
+    end = datetime(2026, 10, 25, 2, tzinfo=madrid, fold=1)
+    with _client(handler) as client:
+        points = client.fetch_hourly_points(start, end, _grid())
+
+    assert [point.timestamp.astimezone(UTC).isoformat() for point in points] == [
+        "2026-10-24T23:00:00+00:00",
+        "2026-10-25T00:00:00+00:00",
+    ]
+
+
 def test_naive_window_keeps_the_timestamp_wall_clock() -> None:
     rows = [
         ("2026-06-15T00:00:00+02:00", "10"),

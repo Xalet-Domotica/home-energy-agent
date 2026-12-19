@@ -268,12 +268,21 @@ def hour_key(moment: datetime) -> datetime:
     return moment.astimezone(UTC)
 
 
+def instant_before(left: datetime, right: datetime) -> bool:
+    """Return whether ``left`` is strictly before ``right``.
+
+    Aware values compare in UTC. Python treats the two local 02:00 folds as
+    equal, so a wall-clock comparison would stop a window too early.
+    """
+    return hour_key(left) < hour_key(right)
+
+
 def _hours_between(start: datetime, end: datetime) -> list[datetime]:
-    if end <= start:
+    if not instant_before(start, end):
         return []
     cursor = start.replace(minute=0, second=0, microsecond=0)
     hours: list[datetime] = []
-    while cursor < end:
+    while instant_before(cursor, end):
         hours.append(cursor)
         cursor = next_hour(cursor)
     return hours
