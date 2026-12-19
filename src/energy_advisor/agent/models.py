@@ -1,0 +1,60 @@
+"""Structured advisor output.
+
+These models are the only shape the language model may return. Currency and
+energy fields are ``Decimal`` so a report can be compared with the
+deterministic engine without binary float drift.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class DataGap(BaseModel):
+    """One missing sensor or incomplete series the report must disclose."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity_id: str | None
+    description: str = Field(min_length=1)
+    impact: str = Field(min_length=1)
+
+
+class Recommendation(BaseModel):
+    """One suggested action grounded in a deterministic finding.
+
+    ``estimated_savings_eur`` is ``None`` when the matching finding has no euro
+    impact. The output validator rejects a value the engine did not compute.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    finding_type: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+    estimated_savings_eur: Decimal | None
+    confidence: Literal["high", "medium", "low"]
+    evidence: str = Field(min_length=1)
+
+
+class EnergyReport(BaseModel):
+    """Advisor report for one analysis window.
+
+    Totals must match ``calculate_energy_summary`` within one euro cent or
+    0.01 kWh. ``self_consumption_pct`` is the engine ratio times 100, or
+    ``None`` when that ratio is undefined.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    summary: str = Field(min_length=1)
+    period_days: int = Field(ge=1)
+    total_cost_eur: Decimal
+    total_import_kwh: Decimal = Field(ge=0)
+    total_export_kwh: Decimal = Field(ge=0)
+    self_consumption_pct: Decimal | None
+    recommendations: list[Recommendation]
+    data_gaps: list[DataGap]

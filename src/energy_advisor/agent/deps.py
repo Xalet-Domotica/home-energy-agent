@@ -1,0 +1,259 @@
+"""Per-run dependencies and cached reads for the advisor agent.
+
+Each accessor talks to ``EnergyDataSource`` at most once. Later tool calls in
+the same run reuse the hourly series, entity statuses, metrics, and findings.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from energy_advisor.config import AdvisorConfig, TariffPeriod
+from energy_advisor.demo_data import DEMO_END, DemoDataSource
+from energy_advisor.engine.detectors import Finding, detect_findings
+from energy_advisor.engine.metrics import HourlyEnergyPoint, calculate_energy_summary
+from energy_advisor.ha_client import EnergyDataSource, EntityStatus
+
+_ZERO = Decimal("0")
+
+
+def decimal_from_engine(value: float) -> Decimal:
+    """Convert an engine float without taking in its binary expansion."""
+    return Decimal(str(value))
+
+
+def optional_decimal(value: float | None) -> Decimal | None:
+    if value is None:
+        return None
+    return decimal_from_engine(value)
+
+
+class TariffPeriodView(BaseModel):
+    """One time-of-use window, with the rate as ``Decimal``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    start_hour: int
+    end_hour: int
+    import_rate_eur_per_kwh: Decimal
+
+
+class TariffAndSetup(BaseModel):
+    """Tariff rules and configured sensor roles. Contains no secrets."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tariff_kind: Literal["flat", "tou"]
+    import_rate_eur_per_kwh: Decimal | None
+    periods: list[TariffPeriodView] | None
+    export_compensation_eur_per_kwh: Decimal
+    cap_export_credit_at_import_cost: bool
+    sensors: dict[str, str | None]
+
+
+class PeriodMetrics(BaseModel):
+    """Deterministic totals for the analysis window."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    period_days: int
+    total_cost_eur: Decimal
+    total_import_kwh: Decimal
+    total_export_kwh: Decimal
+    self_consumption_pct: Decimal | None
+    import_cost_eur: Decimal
+    export_credit_eur: Decimal
+    missing_import_hours: int
+    points_count: int
+
+
+class FindingView(BaseModel):
+    """One detector finding with euro impact as ``Decimal``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str
+    severity: Literal["info", "warning", "high"]
+    title: str
+    evidence: dict[str, float | int | str]
+    estimated_impact_eur: Decimal | None
+
+
+class UnavailableSensor(BaseModel):
+    """A configured sensor whose current state is unavailable or unknown."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity_id: str
+    state: str
+
+
+class SensorHealth(BaseModel):
+    """Unavailable sensors and hours with no grid-import reading."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    unavailable_sensors: list[UnavailableSensor]
+    missing_import_hours: int
+    missing_import_timestamps: list[datetime]
+
+
+def default_window_end(data_source: EnergyDataSource) -> datetime:
+    """End of the analysis window.
+
+    ``DemoDataSource`` only contains the fixed June 2026 week, so its window
+    ends at ``DEMO_END``. Any other source ends at the current local hour.
+    """
+    if isinstance(data_source, DemoDataSource):
+        return DEMO_END
+    return datetime.now().replace(minute=0, second=0, microsecond=0)
+
+
+@dataclass
+class AdvisorDeps:
+    """Runtime inputs for one advisor run.
+
+    ``days`` is the length of the window ending at ``end``. When ``end`` is
+    omitted, ``default_window_end`` chooses it.
+    """
+
+    config: AdvisorConfig
+    data_source: EnergyDataSource
+    days: int = 7
+    language: Literal["en", "es"] = "en"
+    end: datetime | None = None
+    _hourly_points: list[HourlyEnergyPoint] | None = field(default=None, init=False, repr=False)
+    _statuses: dict[str, EntityStatus] | None = field(default=None, init=False, repr=False)
+    _metrics: PeriodMetrics | None = field(default=None, init=False, repr=False)
+    _findings: list[FindingView] | None = field(default=None, init=False, repr=False)
+    _health: SensorHealth | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.days < 1:
+            raise ValueError("days must be at least 1")
+        if self.language not in ("en", "es"):
+            raise ValueError("language must be 'en' or 'es'")
+
+    def window(self) -> tuple[datetime, datetime]:
+        """Return ``[start, end)`` for this run."""
+        end = self.end if self.end is not None else default_window_end(self.data_source)
+        return end - timedelta(days=self.days), end
+
+    def hourly_points(self) -> list[HourlyEnergyPoint]:
+        """Hourly readings for the window. Fetched once per run."""
+        if self._hourly_points is None:
+            start, end = self.window()
+            self._hourly_points = self.data_source.fetch_hourly_points(
+                start, end, self.config.entities
+            )
+        return self._hourly_points
+
+    def entity_statuses(self) -> dict[str, EntityStatus]:
+        """Current status of each configured entity. Fetched once per run."""
+        if self._statuses is None:
+            self._statuses = self.data_source.fetch_entity_statuses(self.config.entities)
+        return self._statuses
+
+    def tariff_and_setup(self) -> TariffAndSetup:
+        """Tariff type, rates, and sensor roles. Does not query the data source."""
+        tariff = self.config.tariff
+        periods = None
+        if tariff.periods is not None:
+            periods = [_period_view(period) for period in tariff.periods]
+        entities = self.config.entities
+        return TariffAndSetup(
+            tariff_kind=tariff.kind,
+            import_rate_eur_per_kwh=optional_decimal(tariff.import_rate_eur_per_kwh),
+            periods=periods,
+            export_compensation_eur_per_kwh=decimal_from_engine(
+                tariff.export_compensation_eur_per_kwh
+            ),
+            cap_export_credit_at_import_cost=tariff.cap_export_credit_at_import_cost,
+            sensors={
+                "grid_import": entities.grid_import,
+                "grid_export": entities.grid_export,
+                "solar_production": entities.solar_production,
+                "battery_soc": entities.battery_soc,
+                "ev_charger": entities.ev_charger,
+            },
+        )
+
+    def period_metrics(self) -> PeriodMetrics:
+        """Deterministic kWh and euro totals. Computed once per run."""
+        if self._metrics is None:
+            summary = calculate_energy_summary(self.hourly_points(), self.config.tariff)
+            ratio = summary.self_consumption_ratio
+            self._metrics = PeriodMetrics(
+                period_days=self.days,
+                total_cost_eur=decimal_from_engine(summary.net_energy_cost_eur),
+                total_import_kwh=decimal_from_engine(summary.import_kwh),
+                total_export_kwh=(
+                    decimal_from_engine(summary.export_kwh)
+                    if summary.export_kwh is not None
+                    else _ZERO
+                ),
+                self_consumption_pct=(
+                    decimal_from_engine(ratio) * Decimal("100") if ratio is not None else None
+                ),
+                import_cost_eur=decimal_from_engine(summary.import_cost_eur),
+                export_credit_eur=decimal_from_engine(summary.export_credit_eur),
+                missing_import_hours=summary.missing_import_hours,
+                points_count=summary.points_count,
+            )
+        return self._metrics
+
+    def findings(self) -> list[FindingView]:
+        """Deterministic findings for the window. Computed once per run."""
+        if self._findings is None:
+            detected = detect_findings(
+                self.hourly_points(),
+                self.config.tariff,
+                self.entity_statuses(),
+            )
+            self._findings = [_finding_view(finding) for finding in detected]
+        return self._findings
+
+    def sensor_health(self) -> SensorHealth:
+        """Unavailable sensors and missing import hours. Computed once per run."""
+        if self._health is None:
+            unavailable = [
+                UnavailableSensor(entity_id=status.entity_id, state=status.state)
+                for status in sorted(
+                    self.entity_statuses().values(), key=lambda item: item.entity_id
+                )
+                if not status.available
+            ]
+            missing = [
+                point.timestamp
+                for point in self.hourly_points()
+                if point.grid_import_kwh is None
+            ]
+            self._health = SensorHealth(
+                unavailable_sensors=unavailable,
+                missing_import_hours=len(missing),
+                missing_import_timestamps=missing,
+            )
+        return self._health
+
+
+def _period_view(period: TariffPeriod) -> TariffPeriodView:
+    return TariffPeriodView(
+        start_hour=period.start_hour,
+        end_hour=period.end_hour,
+        import_rate_eur_per_kwh=decimal_from_engine(period.import_rate_eur_per_kwh),
+    )
+
+
+def _finding_view(finding: Finding) -> FindingView:
+    return FindingView(
+        code=finding.code,
+        severity=finding.severity,
+        title=finding.title,
+        evidence=finding.evidence,
+        estimated_impact_eur=optional_decimal(finding.estimated_impact_eur),
+    )

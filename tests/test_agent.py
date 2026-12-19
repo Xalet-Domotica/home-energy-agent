@@ -1,0 +1,303 @@
+"""Offline advisor tests. TestModel and FunctionModel make no network calls."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from decimal import Decimal
+
+import pydantic_ai.models as pydantic_models
+import pytest
+from pydantic_ai import ModelResponse, ToolCallPart, capture_run_messages
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+
+from energy_advisor.agent.advisor import energy_advisor_agent, run_analysis, run_analysis_sync
+from energy_advisor.agent.deps import AdvisorDeps
+from energy_advisor.agent.llm import DEFAULT_OLLAMA_BASE_URL, resolve_model
+from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
+from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
+from energy_advisor.demo_data import DEMO_END, DEMO_ENTITIES, DEMO_START, DemoDataSource
+from energy_advisor.engine.metrics import HourlyEnergyPoint
+from energy_advisor.ha_client import EntityStatus
+
+pydantic_models.ALLOW_MODEL_REQUESTS = False
+
+
+def _spain_config() -> AdvisorConfig:
+    def period(start: int, end: int, rate: float) -> TariffPeriod:
+        return TariffPeriod(start_hour=start, end_hour=end, import_rate_eur_per_kwh=rate)
+
+    return AdvisorConfig(
+        entities=DEMO_ENTITIES,
+        tariff=TariffConfig(
+            kind="tou",
+            periods=[
+                period(0, 7, 0.08),
+                period(8, 9, 0.12),
+                period(10, 13, 0.18),
+                period(14, 17, 0.12),
+                period(18, 21, 0.18),
+                period(22, 23, 0.12),
+            ],
+            export_compensation_eur_per_kwh=0.05,
+        ),
+    )
+
+
+def _demo_deps() -> AdvisorDeps:
+    return AdvisorDeps(config=_spain_config(), data_source=DemoDataSource(), days=7)
+
+
+def _honest_report(deps: AdvisorDeps | None = None) -> EnergyReport:
+    deps = deps or _demo_deps()
+    metrics = deps.period_metrics()
+    findings = deps.findings()
+    health = deps.sensor_health()
+    recommendations = [
+        Recommendation(
+            finding_type=finding.code,
+            title=finding.title,
+            action="Review this finding against the meter data.",
+            estimated_savings_eur=finding.estimated_impact_eur,
+            confidence="high",
+            evidence=finding.title,
+        )
+        for finding in findings
+        if finding.estimated_impact_eur is not None
+    ]
+    gaps = [
+        DataGap(
+            entity_id=sensor.entity_id,
+            description=f"{sensor.entity_id} is {sensor.state}",
+            impact="Battery advice is incomplete.",
+        )
+        for sensor in health.unavailable_sensors
+    ]
+    if health.missing_import_hours:
+        gaps.append(
+            DataGap(
+                entity_id=deps.config.entities.grid_import,
+                description=f"Grid import is missing for {health.missing_import_hours} hours",
+                impact="Import totals are partial.",
+            )
+        )
+    return EnergyReport(
+        summary="Demo week totals from the deterministic engine.",
+        period_days=metrics.period_days,
+        total_cost_eur=metrics.total_cost_eur,
+        total_import_kwh=metrics.total_import_kwh,
+        total_export_kwh=metrics.total_export_kwh,
+        self_consumption_pct=metrics.self_consumption_pct,
+        recommendations=recommendations,
+        data_gaps=gaps,
+    )
+
+
+def _tool_names(messages: list[ModelMessage]) -> list[str]:
+    names: list[str] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart) and part.tool_name != "final_result":
+                names.append(part.tool_name)
+    return names
+
+
+class CountingSource(DemoDataSource):
+    """Demo source that counts fetches so cache tests can see them."""
+
+    def __init__(self) -> None:
+        self.hourly_calls = 0
+        self.status_calls = 0
+
+    def fetch_hourly_points(
+        self,
+        start: datetime,
+        end: datetime,
+        entities: EntityMapping,
+    ) -> list[HourlyEnergyPoint]:
+        self.hourly_calls += 1
+        return super().fetch_hourly_points(start, end, entities)
+
+    def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+        self.status_calls += 1
+        return super().fetch_entity_statuses(entities)
+
+
+def test_happy_path_on_demo_data_calls_tools_and_returns_a_valid_report() -> None:
+    deps = _demo_deps()
+    expected = _honest_report(deps)
+    model = TestModel(custom_output_args=expected.model_dump(mode="json"))
+
+    with capture_run_messages() as messages:
+        report = run_analysis_sync(_spain_config(), DemoDataSource(), model=model)
+
+    assert isinstance(report, EnergyReport)
+    assert report.period_days == 7
+    assert report.total_cost_eur == Decimal("5.012")
+    assert report.total_import_kwh == Decimal("59.9")
+    assert report.total_export_kwh == Decimal("63.0")
+    assert report.self_consumption_pct == Decimal("65.1163")
+    assert report.data_gaps
+    assert {item.finding_type for item in report.recommendations} >= {
+        "high_overnight_baseload",
+        "ev_charging_expensive_hours",
+        "ev_charging_vs_surplus",
+    }
+    savings = {
+        item.finding_type: item.estimated_savings_eur for item in report.recommendations
+    }
+    assert savings["high_overnight_baseload"] == Decimal("0.192")
+    assert savings["ev_charging_expensive_hours"] == Decimal("0.9")
+    assert savings["ev_charging_vs_surplus"] == Decimal("1.17")
+    assert set(_tool_names(messages)) == {
+        "get_tariff_and_setup",
+        "get_period_metrics",
+        "get_detected_findings",
+        "get_sensor_health",
+    }
+
+
+def test_advisor_deps_queries_the_data_source_once_per_run() -> None:
+    source = CountingSource()
+    expected = _honest_report()
+    model = TestModel(custom_output_args=expected.model_dump(mode="json"))
+
+    report = run_analysis_sync(_spain_config(), source, model=model)
+
+    assert report.total_cost_eur == Decimal("5.012")
+    assert source.hourly_calls == 1
+    assert source.status_calls == 1
+
+
+def test_output_validator_retries_hallucinated_cost_and_inflated_savings() -> None:
+    honest = _honest_report()
+    hallucinated = honest.model_copy(update={"total_cost_eur": Decimal("99.99")})
+    inflated_recs = [
+        recommendation.model_copy(update={"estimated_savings_eur": Decimal("50")})
+        if recommendation.finding_type == "ev_charging_vs_surplus"
+        else recommendation
+        for recommendation in honest.recommendations
+    ]
+    inflated = honest.model_copy(update={"recommendations": inflated_recs})
+    attempts = {"count": 0}
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            payload = hallucinated
+        elif attempts["count"] == 2:
+            payload = inflated
+        else:
+            payload = honest
+        tool_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name, payload.model_dump(mode="json"))])
+
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=FunctionModel(script))
+
+    assert attempts["count"] == 3
+    assert report.total_cost_eur == honest.total_cost_eur
+    surplus = next(
+        item for item in report.recommendations if item.finding_type == "ev_charging_vs_surplus"
+    )
+    assert surplus.estimated_savings_eur == Decimal("1.17")
+
+
+def test_output_validator_retries_empty_data_gaps_when_health_is_incomplete() -> None:
+    honest = _honest_report()
+    empty_gaps = honest.model_copy(update={"data_gaps": []})
+    attempts = {"count": 0}
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        attempts["count"] += 1
+        payload = empty_gaps if attempts["count"] == 1 else honest
+        tool_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name, payload.model_dump(mode="json"))])
+
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=FunctionModel(script))
+
+    assert attempts["count"] == 2
+    assert report.data_gaps
+    entity_ids = {gap.entity_id for gap in report.data_gaps}
+    assert "sensor.battery_soc" in entity_ids
+    assert "sensor.grid_import_kwh" in entity_ids
+
+
+def test_resolve_model_passes_through_a_test_model() -> None:
+    model = TestModel()
+    assert resolve_model(model) is model
+    assert isinstance(resolve_model(model), Model)
+
+
+def test_resolve_model_ollama_uses_default_and_custom_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    default_model = resolve_model("ollama:llama3.2")
+    assert default_model.model_name == "llama3.2"
+    assert str(default_model.base_url).rstrip("/") == DEFAULT_OLLAMA_BASE_URL
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.local:11434/v1")
+    custom_model = resolve_model("ollama:qwen2.5")
+    assert custom_model.model_name == "qwen2.5"
+    assert str(custom_model.base_url).rstrip("/") == "http://ollama.local:11434/v1"
+
+
+def test_resolve_model_openai_requires_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        resolve_model("openai:gpt-4o-mini")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    model = resolve_model("openai:gpt-4o-mini")
+    assert model.model_name == "gpt-4o-mini"
+
+
+def test_resolve_model_anthropic_requires_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        resolve_model("anthropic:claude-sonnet-4-5")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-anthropic")
+    model = resolve_model("anthropic:claude-sonnet-4-5")
+    assert model.model_name == "claude-sonnet-4-5"
+
+
+def test_resolve_model_rejects_an_invalid_prefix_and_a_missing_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ENERGY_ADVISOR_MODEL", raising=False)
+    with pytest.raises(ValueError, match="unsupported provider prefix"):
+        resolve_model("gemini:flash")
+    with pytest.raises(ValueError, match="missing model name"):
+        resolve_model(None)
+    with pytest.raises(ValueError, match="missing model name"):
+        resolve_model("   ")
+
+
+def test_resolve_model_reads_energy_advisor_model_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    model = resolve_model()
+    assert model.model_name == "llama3.2"
+
+
+def test_run_analysis_async_entrypoint_uses_the_demo_window() -> None:
+    expected = _honest_report()
+    model = TestModel(custom_output_args=expected.model_dump(mode="json"))
+    report = asyncio.run(run_analysis(_spain_config(), DemoDataSource(), model=model))
+    start, end = _demo_deps().window()
+    assert start == DEMO_START
+    assert end == DEMO_END
+    assert report.total_import_kwh == Decimal("59.9")
+
+
+def test_advisor_agent_is_typed_for_deps_and_report() -> None:
+    assert energy_advisor_agent.deps_type is AdvisorDeps
+    assert energy_advisor_agent.output_type is EnergyReport
