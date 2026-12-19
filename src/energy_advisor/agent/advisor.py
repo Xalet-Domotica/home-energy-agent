@@ -23,7 +23,7 @@ from energy_advisor.agent.deps import (
     TariffAndSetup,
 )
 from energy_advisor.agent.llm import resolve_model
-from energy_advisor.agent.models import EnergyReport
+from energy_advisor.agent.models import EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig
 from energy_advisor.ha_client import EnergyDataSource
 
@@ -39,11 +39,12 @@ Rules:
   outputs. Copy kilowatt-hour and euro figures from those tools.
 - Call the tools before you write the report. Use get_tariff_and_setup,
   get_period_metrics, get_detected_findings, and get_sensor_health.
-- Report every unavailable or unknown sensor and every missing import hour in
-  data_gaps. If the sensor-health tool reports any of those, data_gaps must
-  not be empty.
-- estimated_savings_eur on a recommendation must come from the matching
-  deterministic finding. Do not invent savings, and do not exceed the finding.
+- Report every unavailable or unknown sensor and the missing import hours in
+  data_gaps. Each unavailable sensor needs its own entry, and missing import
+  hours need an entry for the grid-import sensor.
+- estimated_savings_eur on a recommendation must equal one specific matching
+  finding's estimated_impact_eur. Do not invent savings, reuse another
+  finding's amount, or report a negative value.
 - period_days, total_cost_eur, total_import_kwh, total_export_kwh, and
   self_consumption_pct must match get_period_metrics.
 - Write the report in English unless an instruction asks for another language.
@@ -110,7 +111,7 @@ def validate_energy_report(ctx: RunContext[AdvisorDeps], report: EnergyReport) -
         metrics.self_consumption_pct,
     )
     _check_savings(report, ctx.deps.findings())
-    _check_data_gaps(report, ctx.deps.sensor_health())
+    _check_data_gaps(report, ctx.deps.sensor_health(), ctx.deps.config.entities.grid_import)
     return report
 
 
@@ -138,50 +139,87 @@ def _require_optional_close(
 
 
 def _check_savings(report: EnergyReport, findings: list[FindingView]) -> None:
-    savings_by_code: dict[str, Decimal] = {}
-    for finding in findings:
-        if finding.estimated_impact_eur is None:
-            continue
-        previous = savings_by_code.get(finding.code)
-        if previous is None or finding.estimated_impact_eur > previous:
-            savings_by_code[finding.code] = finding.estimated_impact_eur
+    unused: list[FindingView] = [
+        finding for finding in findings if finding.estimated_impact_eur is not None
+    ]
 
     for recommendation in report.recommendations:
         savings = recommendation.estimated_savings_eur
         if savings is None:
             continue
-        finding_type = recommendation.finding_type
-        if finding_type in savings_by_code:
-            cap = savings_by_code[finding_type]
-        else:
+        if savings < 0:
+            raise ModelRetry(
+                f"recommendation {recommendation.title!r} reports negative "
+                f"estimated_savings_eur={savings}. Savings cannot be negative."
+            )
+        match_index = _matching_finding_index(unused, recommendation, savings)
+        if match_index is None:
+            known = [
+                finding.estimated_impact_eur
+                for finding in unused
+                if finding.code == recommendation.finding_type
+            ]
             raise ModelRetry(
                 f"recommendation {recommendation.title!r} reports estimated_savings_eur="
-                f"{savings}, but no deterministic finding reports savings for "
-                f"{finding_type!r}. Set estimated_savings_eur to null unless a matching "
-                "finding includes estimated_impact_eur."
+                f"{savings} for {recommendation.finding_type!r}, but no unused deterministic "
+                f"finding of that type matches that impact ({known or 'none'}). Copy "
+                "estimated_impact_eur from one specific finding, including its date when "
+                "the finding has one; do not reuse another finding's savings."
             )
-        if savings > cap + _TOLERANCE:
-            raise ModelRetry(
-                f"recommendation {recommendation.title!r} reports estimated_savings_eur="
-                f"{savings}, which exceeds the deterministic finding savings of {cap}. "
-                "Copy estimated_impact_eur from get_detected_findings; do not inflate it."
-            )
+        unused.pop(match_index)
 
 
-def _check_data_gaps(report: EnergyReport, health: SensorHealth) -> None:
-    missing = health.missing_import_hours > 0 or bool(health.unavailable_sensors)
-    if missing and not report.data_gaps:
-        details: list[str] = []
-        if health.unavailable_sensors:
-            ids = ", ".join(sensor.entity_id for sensor in health.unavailable_sensors)
-            details.append(f"unavailable sensors: {ids}")
-        if health.missing_import_hours:
-            details.append(f"missing import hours: {health.missing_import_hours}")
-        raise ModelRetry(
-            "data_gaps is empty, but sensor health reports "
-            + "; ".join(details)
-            + ". Add a data_gaps entry for each unavailable sensor and for the missing hours."
-        )
+def _matching_finding_index(
+    findings: list[FindingView],
+    recommendation: Recommendation,
+    savings: Decimal,
+) -> int | None:
+    blob = f"{recommendation.title} {recommendation.evidence}"
+    for index, finding in enumerate(findings):
+        impact = finding.estimated_impact_eur
+        if finding.code != recommendation.finding_type or impact is None:
+            continue
+        if abs(savings - impact) > _TOLERANCE:
+            continue
+        date = finding.evidence.get("date")
+        if isinstance(date, str) and date and date not in blob:
+            continue
+        return index
+    return None
+
+
+def _check_data_gaps(report: EnergyReport, health: SensorHealth, grid_import: str) -> None:
+    covered_ids = {gap.entity_id for gap in report.data_gaps if gap.entity_id}
+    missing_sensors = [
+        sensor.entity_id
+        for sensor in health.unavailable_sensors
+        if sensor.entity_id not in covered_ids
+    ]
+    missing_import = health.missing_import_hours > 0 and not _covers_missing_import(
+        report, grid_import
+    )
+    if not missing_sensors and not missing_import:
+        return
+    details: list[str] = []
+    if missing_sensors:
+        details.append("unavailable sensors: " + ", ".join(missing_sensors))
+    if missing_import:
+        details.append(f"missing import hours: {health.missing_import_hours}")
+    raise ModelRetry(
+        "data_gaps does not cover "
+        + "; ".join(details)
+        + ". Add a data_gaps entry for each unavailable sensor and for the missing import hours."
+    )
+
+
+def _covers_missing_import(report: EnergyReport, grid_import: str) -> bool:
+    for gap in report.data_gaps:
+        if gap.entity_id == grid_import:
+            return True
+        text = f"{gap.description} {gap.impact}".lower()
+        if gap.entity_id is None and "import" in text and "missing" in text:
+            return True
+    return False
 
 
 async def run_analysis(

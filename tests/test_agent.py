@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pydantic_ai.models as pydantic_models
 import pytest
@@ -14,8 +15,13 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
-from energy_advisor.agent.advisor import energy_advisor_agent, run_analysis, run_analysis_sync
-from energy_advisor.agent.deps import AdvisorDeps
+from energy_advisor.agent.advisor import (
+    _check_savings,
+    energy_advisor_agent,
+    run_analysis,
+    run_analysis_sync,
+)
+from energy_advisor.agent.deps import AdvisorDeps, FindingView
 from energy_advisor.agent.llm import DEFAULT_OLLAMA_BASE_URL, resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
@@ -380,6 +386,122 @@ def test_live_window_end_is_timezone_aware() -> None:
     demo_start, demo_end = _demo_deps().window()
     assert demo_start.tzinfo is None
     assert demo_end.tzinfo is None
+
+
+def test_live_window_timezone_keeps_daylight_saving_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Madrid")
+
+    class LiveSource:
+        def fetch_hourly_points(
+            self,
+            start: datetime,
+            end: datetime,
+            entities: EntityMapping,
+        ) -> list[HourlyEnergyPoint]:
+            del start, end, entities
+            return []
+
+        def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+            del entities
+            return {}
+
+    _start, end = AdvisorDeps(config=_spain_config(), data_source=LiveSource(), days=1).window()
+    assert isinstance(end.tzinfo, ZoneInfo)
+    winter = datetime(2026, 1, 15, 12, tzinfo=end.tzinfo)
+    summer = datetime(2026, 7, 15, 12, tzinfo=end.tzinfo)
+    assert winter.utcoffset() != summer.utcoffset()
+
+
+def test_recommendation_savings_must_match_one_specific_finding() -> None:
+    findings = [
+        FindingView(
+            code="high_overnight_baseload",
+            severity="warning",
+            title="Overnight baseload spiked on 2026-06-18",
+            evidence={"date": "2026-06-18"},
+            estimated_impact_eur=Decimal("0.30"),
+        ),
+        FindingView(
+            code="high_overnight_baseload",
+            severity="warning",
+            title="Overnight baseload spiked on 2026-06-19",
+            evidence={"date": "2026-06-19"},
+            estimated_impact_eur=Decimal("0.80"),
+        ),
+    ]
+    honest = _honest_report()
+    borrowed = honest.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="high_overnight_baseload",
+                    title="Overnight baseload spiked on 2026-06-18",
+                    action="Check the overnight load.",
+                    estimated_savings_eur=Decimal("0.80"),
+                    confidence="medium",
+                    evidence="The 18 June night.",
+                )
+            ]
+        }
+    )
+    with pytest.raises(Exception, match="0.80"):
+        _check_savings(borrowed, findings)
+
+    matched = borrowed.model_copy(
+        update={
+            "recommendations": [
+                Recommendation(
+                    finding_type="high_overnight_baseload",
+                    title="Overnight baseload spiked on 2026-06-18",
+                    action="Check the overnight load.",
+                    estimated_savings_eur=Decimal("0.30"),
+                    confidence="medium",
+                    evidence="The 18 June night.",
+                )
+            ]
+        }
+    )
+    _check_savings(matched, findings)
+
+
+def test_output_validator_retries_incomplete_data_gap_coverage() -> None:
+    honest = _honest_report()
+    battery_only = honest.model_copy(
+        update={
+            "data_gaps": [
+                gap for gap in honest.data_gaps if gap.entity_id == "sensor.battery_soc"
+            ]
+        }
+    )
+    attempts = {"count": 0}
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        attempts["count"] += 1
+        payload = battery_only if attempts["count"] == 1 else honest
+        tool_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(tool_name, payload.model_dump(mode="json"))])
+
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=FunctionModel(script))
+
+    assert attempts["count"] == 2
+    assert {gap.entity_id for gap in report.data_gaps} >= {
+        "sensor.battery_soc",
+        "sensor.grid_import_kwh",
+    }
+
+
+def test_negative_recommendation_savings_are_rejected() -> None:
+    with pytest.raises(Exception, match="greater than or equal to 0"):
+        Recommendation(
+            finding_type="ev_charging_vs_surplus",
+            title="Shift EV charging",
+            action="Charge from surplus solar.",
+            estimated_savings_eur=Decimal("-100"),
+            confidence="low",
+            evidence="Invented.",
+        )
 
 
 def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> None:

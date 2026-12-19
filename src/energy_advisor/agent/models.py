@@ -35,7 +35,7 @@ class Recommendation(BaseModel):
     finding_type: str = Field(min_length=1)
     title: str = Field(min_length=1)
     action: str = Field(min_length=1)
-    estimated_savings_eur: Decimal | None
+    estimated_savings_eur: Decimal | None = Field(default=None, ge=0)
     confidence: Literal["high", "medium", "low"]
     evidence: str = Field(min_length=1)
 

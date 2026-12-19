@@ -6,11 +6,13 @@ the same run reuse the hourly series, entity statuses, metrics, and findings.
 
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
 
@@ -109,12 +111,41 @@ def default_window_end(data_source: EnergyDataSource) -> datetime:
 
     ``DemoDataSource`` only contains the fixed June 2026 week, so its window
     ends at naive ``DEMO_END``. Any other source ends at the current local
-    hour, timezone-aware, so ``HomeAssistantClient`` converts history
-    timestamps into that zone before bucketing.
+    hour in a rule-aware zone, so ``HomeAssistantClient`` converts history
+    timestamps with daylight-saving rules before bucketing.
     """
     if isinstance(data_source, DemoDataSource):
         return DEMO_END
-    return datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+    return datetime.now(local_timezone()).replace(minute=0, second=0, microsecond=0)
+
+
+def local_timezone() -> tzinfo:
+    """Return the local zone with daylight-saving rules when they are known.
+
+    ``datetime.now().astimezone()`` stores only the current fixed offset.
+    Converting an earlier reading with that offset mis-labels hours across a
+    clock change, which then selects the wrong time-of-use rate.
+    """
+    candidates: list[str] = []
+    env_tz = os.environ.get("TZ", "").strip().lstrip(":")
+    if env_tz:
+        candidates.append(env_tz)
+    try:
+        target = os.path.realpath("/etc/localtime")
+    except OSError:
+        target = ""
+    marker = "zoneinfo/"
+    if marker in target:
+        candidates.append(target.split(marker, 1)[1])
+    for name in candidates:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+    fallback = datetime.now().astimezone().tzinfo
+    if fallback is None:
+        return ZoneInfo("UTC")
+    return fallback
 
 
 @dataclass
