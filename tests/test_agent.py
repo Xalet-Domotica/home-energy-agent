@@ -414,6 +414,53 @@ def test_live_window_timezone_keeps_daylight_saving_rules(
     assert winter.utcoffset() != summer.utcoffset()
 
 
+def test_live_window_uses_the_tariff_timezone_not_the_host_zone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.delenv("ENERGY_ADVISOR_TIMEZONE", raising=False)
+
+    class LiveSource:
+        def fetch_hourly_points(
+            self,
+            start: datetime,
+            end: datetime,
+            entities: EntityMapping,
+        ) -> list[HourlyEnergyPoint]:
+            del start, end, entities
+            return []
+
+        def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+            del entities
+            return {}
+
+    _start, end = AdvisorDeps(
+        config=_spain_config(),
+        data_source=LiveSource(),
+        days=1,
+        timezone="Europe/Madrid",
+    ).window()
+    assert isinstance(end.tzinfo, ZoneInfo)
+    assert end.tzinfo.key == "Europe/Madrid"
+    winter = datetime(2026, 1, 15, 12, tzinfo=end.tzinfo)
+    summer = datetime(2026, 7, 15, 12, tzinfo=end.tzinfo)
+    assert winter.utcoffset() != summer.utcoffset()
+
+    monkeypatch.setenv("ENERGY_ADVISOR_TIMEZONE", "Europe/Madrid")
+    _start, env_end = AdvisorDeps(
+        config=_spain_config(), data_source=LiveSource(), days=1
+    ).window()
+    assert isinstance(env_end.tzinfo, ZoneInfo)
+    assert env_end.tzinfo.key == "Europe/Madrid"
+
+    with pytest.raises(ValueError, match="unknown timezone"):
+        AdvisorDeps(
+            config=_spain_config(),
+            data_source=LiveSource(),
+            timezone="Not/AZone",
+        )
+
+
 def test_recommendation_savings_must_match_one_specific_finding() -> None:
     findings = [
         FindingView(

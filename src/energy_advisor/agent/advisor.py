@@ -303,9 +303,16 @@ async def run_analysis(
     days: int = 7,
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
+    timezone: str | None = None,
 ) -> EnergyReport:
     """Run the read-only advisor and return a validated ``EnergyReport``."""
-    deps = AdvisorDeps(config=config, data_source=data_source, days=days, language=language)
+    deps = AdvisorDeps(
+        config=config,
+        data_source=data_source,
+        days=days,
+        language=language,
+        timezone=timezone,
+    )
     resolved = resolve_model(model)
     prompt = (
         f"Analyse the last {days} day(s) of home energy data and return an EnergyReport. "
@@ -322,8 +329,16 @@ def run_analysis_sync(
     days: int = 7,
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
+    timezone: str | None = None,
 ) -> EnergyReport:
     """Synchronous wrapper around ``run_analysis``."""
     return asyncio.run(
-        run_analysis(config, data_source, days=days, model=model, language=language)
+        run_analysis(
+            config,
+            data_source,
+            days=days,
+            model=model,
+            language=language,
+            timezone=timezone,
+        )
     )

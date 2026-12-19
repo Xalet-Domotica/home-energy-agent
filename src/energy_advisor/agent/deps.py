@@ -112,17 +112,50 @@ class SensorHealth(BaseModel):
     missing_import_timestamps: list[datetime]
 
 
-def default_window_end(data_source: EnergyDataSource) -> datetime:
+def default_window_end(
+    data_source: EnergyDataSource,
+    timezone: str | tzinfo | None = None,
+) -> datetime:
     """End of the analysis window.
 
     ``DemoDataSource`` only contains the fixed June 2026 week, so its window
-    ends at naive ``DEMO_END``. Any other source ends at the current local
-    hour in a rule-aware zone, so ``HomeAssistantClient`` converts history
+    ends at naive ``DEMO_END``. Any other source ends at the current hour in
+    the tariff timezone, so ``HomeAssistantClient`` converts history
     timestamps with daylight-saving rules before bucketing.
     """
     if isinstance(data_source, DemoDataSource):
         return DEMO_END
-    return datetime.now(local_timezone()).replace(minute=0, second=0, microsecond=0)
+    return datetime.now(resolve_timezone(timezone)).replace(
+        minute=0, second=0, microsecond=0
+    )
+
+
+def resolve_timezone(timezone: str | tzinfo | None = None) -> tzinfo:
+    """Return the tariff zone for a live analysis window.
+
+    An explicit zone wins. Otherwise ``ENERGY_ADVISOR_TIMEZONE`` is used, then
+    the host zone. The host zone is not necessarily the home's tariff zone: a
+    UTC process analysing a Madrid meter must pass ``Europe/Madrid`` or set
+    ``ENERGY_ADVISOR_TIMEZONE``.
+    """
+    if isinstance(timezone, tzinfo):
+        return timezone
+    if isinstance(timezone, str):
+        return _zone_info(timezone)
+    env_tz = os.environ.get("ENERGY_ADVISOR_TIMEZONE", "").strip()
+    if env_tz:
+        return _zone_info(env_tz)
+    return local_timezone()
+
+
+def _zone_info(name: str) -> ZoneInfo:
+    cleaned = name.strip().lstrip(":")
+    if not cleaned:
+        raise ValueError("timezone must be a non-empty IANA name")
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"unknown timezone {name!r}") from exc
 
 
 def local_timezone() -> tzinfo:
@@ -159,7 +192,9 @@ class AdvisorDeps:
     """Runtime inputs for one advisor run.
 
     ``days`` is the length of the window ending at ``end``. When ``end`` is
-    omitted, ``default_window_end`` chooses it.
+    omitted, ``default_window_end`` chooses it. ``timezone`` is the tariff
+    zone for a live window; ``None`` uses ``ENERGY_ADVISOR_TIMEZONE`` or the
+    host zone.
     """
 
     config: AdvisorConfig
@@ -167,6 +202,7 @@ class AdvisorDeps:
     days: int = 7
     language: Literal["en", "es"] = "en"
     end: datetime | None = None
+    timezone: str | tzinfo | None = None
     _hourly_points: list[HourlyEnergyPoint] | None = field(default=None, init=False, repr=False)
     _statuses: dict[str, EntityStatus] | None = field(default=None, init=False, repr=False)
     _metrics: PeriodMetrics | None = field(default=None, init=False, repr=False)
@@ -179,10 +215,20 @@ class AdvisorDeps:
             raise ValueError("days must be at least 1")
         if self.language not in ("en", "es"):
             raise ValueError("language must be 'en' or 'es'")
+        if self.timezone is not None:
+            resolve_timezone(self.timezone)
 
     def window(self) -> tuple[datetime, datetime]:
         """Return ``[start, end)`` for this run."""
-        end = self.end if self.end is not None else default_window_end(self.data_source)
+        zone = None if isinstance(self.data_source, DemoDataSource) else resolve_timezone(
+            self.timezone
+        )
+        if self.end is None:
+            end = default_window_end(self.data_source, zone)
+        elif self.end.tzinfo is None or zone is None:
+            end = self.end
+        else:
+            end = self.end.astimezone(zone)
         if end.tzinfo is None:
             return end - timedelta(days=self.days), end
         start = (end.astimezone(UTC) - timedelta(days=self.days)).astimezone(end.tzinfo)
