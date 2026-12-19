@@ -254,6 +254,45 @@ def test_dst_days_keep_every_real_hour_and_skip_the_missing_one() -> None:
     assert 2 not in [point.timestamp.hour for point in spring]
 
 
+def test_fall_back_hours_are_ordered_by_utc_instant() -> None:
+    # Madrid repeats 02:00 on 2026-10-25. Wall-clock comparison treats those
+    # two instants as equal, which mis-assigns a steadily rising counter.
+    madrid = ZoneInfo("Europe/Madrid")
+    rows = [
+        ("2026-10-25T01:00:00+02:00", "10"),
+        ("2026-10-25T02:00:00+02:00", "11"),
+        ("2026-10-25T02:00:00+01:00", "12"),
+        ("2026-10-25T03:00:00+01:00", "13"),
+        ("2026-10-25T01:30:00+02:00", "40"),
+        ("2026-10-25T02:30:00+02:00", "55"),
+        ("2026-10-25T02:30:00+01:00", "70"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        battery = [
+            ("2026-10-25T01:30:00+02:00", "40"),
+            ("2026-10-25T02:30:00+02:00", "55"),
+            ("2026-10-25T02:30:00+01:00", "70"),
+        ]
+        return httpx.Response(
+            200,
+            json=_history("sensor.grid_import_kwh", rows[:4])
+            + _history("sensor.battery_soc", battery),
+        )
+
+    entities = EntityMapping(
+        grid_import="sensor.grid_import_kwh",
+        battery_soc="sensor.battery_soc",
+    )
+    start = datetime(2026, 10, 25, 1, tzinfo=madrid)
+    end = datetime(2026, 10, 25, 3, tzinfo=madrid)
+    with _client(handler) as client:
+        points = client.fetch_hourly_points(start, end, entities)
+
+    assert [point.grid_import_kwh for point in points] == [1.0, 1.0, 1.0]
+    assert [point.battery_soc_pct for point in points] == [40.0, 55.0, 70.0]
+
+
 def test_naive_window_keeps_the_timestamp_wall_clock() -> None:
     rows = [
         ("2026-06-15T00:00:00+02:00", "10"),

@@ -356,7 +356,7 @@ def _series_values(
     samples: list[_Sample],
     hours: Sequence[datetime],
 ) -> list[float | None]:
-    ordered = sorted(samples, key=lambda sample: sample.at)
+    ordered = sorted(samples, key=lambda sample: hour_key(sample.at))
     if kind == "level":
         return [_level_at(ordered, hour) for hour in hours]
     return [_counter_delta(ordered, hour) for hour in hours]
@@ -376,14 +376,14 @@ def _counter_delta(samples: Sequence[_Sample], hour: datetime) -> float | None:
     """
     if not samples:
         return None
-    times = [sample.at for sample in samples]
-    hour_end = next_hour(hour)
+    times = [hour_key(sample.at) for sample in samples]
+    hour_end = hour_key(next_hour(hour))
     close_index = bisect.bisect_right(times, hour_end) - 1
     if close_index < 0:
         return None
-    open_index = bisect.bisect_right(times, hour) - 1
+    open_index = bisect.bisect_right(times, hour_key(hour)) - 1
     if open_index < 0:
-        first_inside = bisect.bisect_right(times, hour)
+        first_inside = bisect.bisect_right(times, hour_key(hour))
         return _sum_steps(samples[first_inside : close_index + 1])
     if open_index == close_index:
         if samples[open_index].value is None:
@@ -421,8 +421,8 @@ def _level_at(samples: Sequence[_Sample], hour: datetime) -> float | None:
     """Percent in effect at the end of the hour, or ``None`` outside ``0..100``."""
     if not samples:
         return None
-    times = [sample.at for sample in samples]
-    index = bisect.bisect_right(times, next_hour(hour)) - 1
+    times = [hour_key(sample.at) for sample in samples]
+    index = bisect.bisect_right(times, hour_key(next_hour(hour))) - 1
     if index < 0:
         return None
     value = samples[index].value
