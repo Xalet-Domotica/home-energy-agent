@@ -22,7 +22,11 @@ from energy_advisor.agent.advisor import (
     run_analysis_sync,
 )
 from energy_advisor.agent.deps import AdvisorDeps, FindingView, _cover_window
-from energy_advisor.agent.llm import DEFAULT_OLLAMA_BASE_URL, resolve_model
+from energy_advisor.agent.llm import (
+    DEFAULT_LLM_TIMEOUT_SECONDS,
+    DEFAULT_OLLAMA_BASE_URL,
+    resolve_model,
+)
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DEMO_ENTITIES, DEMO_START, DemoDataSource
@@ -292,6 +296,70 @@ def test_resolve_model_reads_energy_advisor_model_from_the_environment(
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     model = resolve_model()
     assert model.model_name == "llama3.2"
+
+
+def _provider_timeout_seconds(model: Model) -> float:
+    timeout = model.client.timeout
+    read = getattr(timeout, "read", timeout)
+    assert read is not None
+    return float(read)
+
+
+def test_resolve_model_applies_the_default_http_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ENERGY_ADVISOR_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-anthropic")
+
+    for name in ("ollama:llama3.2", "openai:gpt-4o-mini", "anthropic:claude-sonnet-4-5"):
+        model = resolve_model(name)
+        assert _provider_timeout_seconds(model) == DEFAULT_LLM_TIMEOUT_SECONDS
+        assert model.client.max_retries == 2
+
+
+def test_resolve_model_reads_timeout_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENERGY_ADVISOR_TIMEOUT_SECONDS", "15.5")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    model = resolve_model("ollama:llama3.2")
+    assert _provider_timeout_seconds(model) == 15.5
+
+
+def test_resolve_model_timeout_argument_overrides_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENERGY_ADVISOR_TIMEOUT_SECONDS", "15")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    model = resolve_model("openai:gpt-4o-mini", timeout=9)
+    assert _provider_timeout_seconds(model) == 9.0
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    ["abc", "0", "-5", "nan", "inf", 0, -1, True],
+)
+def test_resolve_model_rejects_an_invalid_timeout(
+    timeout: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ENERGY_ADVISOR_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    with pytest.raises(ValueError, match="timeout"):
+        resolve_model("ollama:llama3.2", timeout=timeout)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf"])
+def test_resolve_model_rejects_an_invalid_timeout_environment_value(
+    raw: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENERGY_ADVISOR_TIMEOUT_SECONDS", raw)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    with pytest.raises(ValueError, match="ENERGY_ADVISOR_TIMEOUT_SECONDS"):
+        resolve_model("ollama:llama3.2")
 
 
 def test_run_analysis_async_entrypoint_uses_the_demo_window() -> None:

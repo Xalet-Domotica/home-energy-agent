@@ -27,7 +27,7 @@ Milestone 2 is the read-only data layer and the deterministic detectors:
 Milestone 3 is the read-only language-model advisor:
 
 - `energy_advisor.agent` — a Pydantic AI agent that may only call read-only tools, returns a frozen `EnergyReport`, and retries when totals, savings, or data gaps disagree with the engine
-- `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key
+- `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key. HTTP calls time out after 60 seconds unless `timeout=` or `ENERGY_ADVISOR_TIMEOUT_SECONDS` sets another positive value.
 - Live analysis buckets hours in the tariff timezone. Pass `timezone="Europe/Madrid"` to `run_analysis`, or set `ENERGY_ADVISOR_TIMEZONE`. The host clock is only the fallback.
 
 There is no CLI yet. `HomeAssistantClient.from_env()` reads `HA_URL` and `HA_TOKEN` from the environment.
