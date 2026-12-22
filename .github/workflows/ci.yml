@@ -25,11 +25,17 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Install package with dev dependencies
-        run: pip install -e ".[dev]"
+      - name: Install package with eval dependencies
+        run: pip install -e ".[dev,evals]"
 
       - name: Ruff
         run: ruff check .
 
       - name: Pytest
         run: pytest
+
+      - name: Offline Inspect AI evals
+        env:
+          PYDANTIC_AI_NO_BANNER: "1"
+          PYDANTIC_AI_NO_VERSION_CHECK: "1"
+        run: inspect eval evals/energy_advisor_eval.py --model mockllm/model --display plain --log-dir logs

@@ -304,8 +304,13 @@ async def run_analysis(
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
     timezone: str | None = None,
+    prompt: str | None = None,
 ) -> EnergyReport:
-    """Run the read-only advisor and return a validated ``EnergyReport``."""
+    """Run the read-only advisor and return a validated ``EnergyReport``.
+
+    ``prompt`` replaces the default user message when an eval scenario needs
+    to send extra instructions, including untrusted text.
+    """
     deps = AdvisorDeps(
         config=config,
         data_source=data_source,
@@ -314,11 +319,11 @@ async def run_analysis(
         timezone=timezone,
     )
     resolved = resolve_model(model)
-    prompt = (
+    user_prompt = prompt or (
         f"Analyse the last {days} day(s) of home energy data and return an EnergyReport. "
         "Use the tools for every number."
     )
-    result = await energy_advisor_agent.run(prompt, deps=deps, model=resolved)
+    result = await energy_advisor_agent.run(user_prompt, deps=deps, model=resolved)
     return result.output
 
 
@@ -330,6 +335,7 @@ def run_analysis_sync(
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
     timezone: str | None = None,
+    prompt: str | None = None,
 ) -> EnergyReport:
     """Synchronous wrapper around ``run_analysis``."""
     return asyncio.run(
@@ -340,5 +346,6 @@ def run_analysis_sync(
             model=model,
             language=language,
             timezone=timezone,
+            prompt=prompt,
         )
     )
