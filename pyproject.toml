@@ -11,6 +11,9 @@ dependencies = [
     "pyyaml",
 ]
 
+[project.scripts]
+energy-advisor = "energy_advisor.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest",
