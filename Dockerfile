@@ -1,0 +1,18 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+
+# Install third-party dependencies before copying source so rebuilds reuse this layer.
+RUN python -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])'
+
+COPY src ./src
+
+RUN pip install --no-cache-dir --no-deps . \
+    && useradd --system --uid 10001 --no-create-home appuser
+
+USER appuser
+
+ENTRYPOINT ["energy-advisor"]
+CMD ["analyze", "--demo", "--no-llm"]
