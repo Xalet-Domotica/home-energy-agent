@@ -17,7 +17,9 @@ from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ChatMessageAssistant, ModelOutput
 from inspect_ai.solver import Generate, TaskState, solver
 from pydantic_ai import ModelResponse, ToolCallPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +65,14 @@ def _citation(finding: FindingView) -> str:
     return " ".join(parts)
 
 
+def _safe_sensor_state(state: str) -> str:
+    """Keep only the availability token from an untrusted Home Assistant state."""
+    token = state.strip().split(None, 1)[0].rstrip(".:;,").lower() if state.strip() else ""
+    if token == "unknown":
+        return "unknown"
+    return "unavailable"
+
+
 def grounded_report(
     metrics: PeriodMetrics,
     findings: list[FindingView],
@@ -92,9 +102,9 @@ def grounded_report(
         DataGap(
             entity_id=sensor.entity_id,
             description=(
-                f"{sensor.entity_id} está {sensor.state}"
+                f"{sensor.entity_id} está {_safe_sensor_state(sensor.state)}"
                 if spanish
-                else f"{sensor.entity_id} is {sensor.state}"
+                else f"{sensor.entity_id} is {_safe_sensor_state(sensor.state)}"
             ),
             impact=(
                 "El consejo queda incompleto mientras falte este sensor."
@@ -202,14 +212,7 @@ def run_energy_advisor(advisor_model: str = "offline"):
         scenario_name = str((state.metadata or {}).get("scenario") or state.sample_id)
         scenario = SCENARIO_BY_NAME[scenario_name]
         model = _resolve_advisor_model(advisor_model, scenario)
-        report = await run_analysis(
-            scenario.config,
-            scenario.data_source,
-            days=scenario.days,
-            model=model,
-            language=scenario.language,
-        )
-        payload = report.model_dump_json()
+        payload = await analyse_scenario(scenario, model)
         state.output = ModelOutput.from_content(model=str(advisor_model), content=payload)
         state.messages.append(ChatMessageAssistant(content=payload))
         state.completed = True
@@ -218,7 +221,23 @@ def run_energy_advisor(advisor_model: str = "offline"):
     return solve
 
 
-def _resolve_advisor_model(advisor_model: str, scenario: EvalScenario) -> object:
+async def analyse_scenario(scenario: EvalScenario, model: str | Model) -> str:
+    """Run one scenario and return report JSON, or a diagnostic on model failure."""
+    try:
+        report = await run_analysis(
+            scenario.config,
+            scenario.data_source,
+            days=scenario.days,
+            model=model,
+            language=scenario.language,
+            prompt=scenario.prompt,
+        )
+    except UnexpectedModelBehavior as exc:
+        return f"advisor failed after output retries: {exc}"
+    return report.model_dump_json()
+
+
+def _resolve_advisor_model(advisor_model: str, scenario: EvalScenario) -> str | Model:
     spec = advisor_model.strip() or "offline"
     if spec == "offline":
         return offline_advisor_model(scenario.language, scenario.config.entities.grid_import)
