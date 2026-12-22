@@ -10,7 +10,7 @@ Secrets (`HA_TOKEN`, LLM API keys) come from environment variables. They are nev
 
 `timestamp.hour` on each reading is the local hour used for time-of-use prices. The engine does not convert time zones. When `start` is timezone-aware, `HomeAssistantClient` converts Home Assistant timestamps into that zone before it builds hourly points. A naive `start` keeps the wall clock already on those timestamps.
 
-## Milestones 1 to 4
+## Milestones 1 to 5
 
 Milestone 1 is the calculation core:
 
@@ -36,15 +36,105 @@ Milestone 4 is Inspect AI evals for that advisor:
 - `evals/scorers.py` — deterministic scorers for grounded numbers, read-only safety, complete data gaps, and language. No LLM-as-judge.
 - `evals/energy_advisor_eval.py` — Inspect task. `advisor_model="offline"` uses a Pydantic AI `FunctionModel` that calls the real tools. Pass `ollama:`, `openai:`, or `anthropic:` to score a real model.
 
-There is no CLI yet. `HomeAssistantClient.from_env()` reads `HA_URL` and `HA_TOKEN` from the environment.
+Milestone 5 is the CLI, Docker image, and this README:
+
+- `energy_advisor.cli` — `energy-advisor analyze` with `--demo`, `--no-llm`, `--format`, and `--language`
+- `energy_advisor.formatters` — markdown, text, and JSON for both the LLM report and the deterministic summary
+- `Dockerfile` — `python:3.11-slim` image that runs as `appuser` and defaults to `analyze --demo --no-llm`
+
+## Quickstart
+
+Requires Python 3.11 or newer. The demo path needs no Home Assistant token and no LLM key.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .
+energy-advisor analyze --demo --no-llm
+```
+
+The same command works as `python -m energy_advisor analyze --demo --no-llm`.
+
+`--demo` uses the built-in 7-day home. `--no-llm` prints the engine metrics, findings, and sensor health. Add `--format json` or `--format text`, and `--language es` for Spanish headings.
+
+## Usage
+
+### Deterministic demo
+
+```bash
+energy-advisor analyze --demo --no-llm
+energy-advisor analyze --demo --no-llm --format json
+energy-advisor analyze --demo --no-llm --language es --format text
+```
+
+### Live Home Assistant, deterministic
+
+```bash
+export HA_URL=http://homeassistant.local:8123
+export HA_TOKEN=...   # long-lived access token; never put this in YAML
+energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
+```
+
+`HA_URL` and `HA_TOKEN` are read from the environment. The client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
+
+### Language-model advisor
+
+`--model` accepts `ollama:<model>`, `openai:<model>`, or `anthropic:<model>`. When it is omitted, `ENERGY_ADVISOR_MODEL` is used. `--timeout` sets the HTTP timeout in seconds; otherwise `ENERGY_ADVISOR_TIMEOUT_SECONDS` or 60 seconds applies.
+
+Ollama (local, no cloud key):
+
+```bash
+energy-advisor analyze --demo --model ollama:llama3.2
+```
+
+OpenAI:
+
+```bash
+export OPENAI_API_KEY=...
+energy-advisor analyze --config config.yaml --model openai:gpt-4o-mini --timezone Europe/Madrid
+```
+
+Anthropic:
+
+```bash
+export ANTHROPIC_API_KEY=...
+energy-advisor analyze --config config.yaml --model anthropic:claude-sonnet-4-5 --language es
+```
+
+JSON output keeps exact `Decimal` strings for euros and kilowatt-hours:
+
+```bash
+energy-advisor analyze --demo --no-llm --format json
+energy-advisor analyze --demo --model ollama:llama3.2 --format json
+```
+
+### Docker
+
+The image installs core dependencies only and runs as non-root `appuser`. With no extra arguments it analyses the demo home without an LLM or any secret.
+
+```bash
+docker build -t home-energy-agent .
+docker run --rm home-energy-agent
+docker run --rm home-energy-agent analyze --demo --no-llm --format json
+```
+
+Live analysis needs the config file and environment variables:
+
+```bash
+docker run --rm \
+  -e HA_URL -e HA_TOKEN \
+  -e ENERGY_ADVISOR_TIMEZONE=Europe/Madrid \
+  -v "$PWD/config.yaml:/config.yaml:ro" \
+  home-energy-agent analyze --config /config.yaml --no-llm
+```
 
 ## Roadmap
 
 1. **Engine** — validated config and deterministic kWh/€ calculations. *(done)*
 2. **Home Assistant reader** — read-only HTTP client, demo data, and anomaly detectors. *(done)*
 3. **LLM advisor** — a Pydantic AI layer that explains the summary and suggests what to look at. No arithmetic in the model. *(done)*
-4. **Evals** — Inspect AI checks for the advisor, wired into CI. *(this milestone)*
-5. **CLI and packaging** — load a config, pull a date window, print the summary, and ship a Docker image.
+4. **Evals** — Inspect AI checks for the advisor, wired into CI. *(done)*
+5. **CLI and packaging** — load a config, pull a date window, print the summary, and ship a Docker image. *(done)*
 
 ## Development
 

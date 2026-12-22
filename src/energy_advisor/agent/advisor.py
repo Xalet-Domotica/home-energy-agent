@@ -305,11 +305,13 @@ async def run_analysis(
     language: Literal["en", "es"] = "en",
     timezone: str | None = None,
     prompt: str | None = None,
+    timeout: float | None = None,
 ) -> EnergyReport:
     """Run the read-only advisor and return a validated ``EnergyReport``.
 
     ``prompt`` replaces the default user message when an eval scenario needs
-    to send extra instructions, including untrusted text.
+    to send extra instructions, including untrusted text. ``timeout`` is the
+    LLM HTTP timeout in seconds and is passed to ``resolve_model``.
     """
     deps = AdvisorDeps(
         config=config,
@@ -318,7 +320,7 @@ async def run_analysis(
         language=language,
         timezone=timezone,
     )
-    resolved = resolve_model(model)
+    resolved = resolve_model(model, timeout=timeout)
     user_prompt = prompt or (
         f"Analyse the last {days} day(s) of home energy data and return an EnergyReport. "
         "Use the tools for every number."
@@ -336,6 +338,7 @@ def run_analysis_sync(
     language: Literal["en", "es"] = "en",
     timezone: str | None = None,
     prompt: str | None = None,
+    timeout: float | None = None,
 ) -> EnergyReport:
     """Synchronous wrapper around ``run_analysis``."""
     return asyncio.run(
@@ -347,5 +350,6 @@ def run_analysis_sync(
             language=language,
             timezone=timezone,
             prompt=prompt,
+            timeout=timeout,
         )
     )

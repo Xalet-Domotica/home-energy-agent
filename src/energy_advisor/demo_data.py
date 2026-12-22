@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from energy_advisor.config import EntityMapping
+from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.engine.metrics import HourlyEnergyPoint
 from energy_advisor.ha_client import EntityStatus
 
@@ -33,6 +33,18 @@ DEMO_ENTITIES = EntityMapping(
     battery_soc="sensor.battery_soc",
     ev_charger="sensor.ev_charger_kwh",
 )
+# Matches config.example.yaml: a flat import rate and capped export credit.
+DEMO_TARIFF = TariffConfig(
+    kind="flat",
+    import_rate_eur_per_kwh=0.18,
+    export_compensation_eur_per_kwh=0.06,
+    cap_export_credit_at_import_cost=True,
+)
+
+
+def demo_advisor_config() -> AdvisorConfig:
+    """Return the built-in config used by ``--demo`` when ``--config`` is omitted."""
+    return AdvisorConfig(entities=DEMO_ENTITIES, tariff=DEMO_TARIFF)
 
 # (grid_import_kwh, grid_export_kwh, solar_production_kwh, battery_soc_pct, ev_charge_kwh)
 # Hours 9–15 export 0.5+1+2+2+2+1+0.5 = 9 kWh. Hours 1–4 are the 0.2 kWh baseload.
