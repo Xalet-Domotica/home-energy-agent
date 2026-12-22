@@ -6,9 +6,11 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pydantic_ai.models as pydantic_models
 import pytest
 from pydantic_ai import ModelResponse, ToolCallPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -17,7 +19,8 @@ from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.cli import main
 from energy_advisor.config import AdvisorConfig
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
-from energy_advisor.formatters import format_eur, format_kwh
+from energy_advisor.formatters import format_energy_report, format_eur, format_kwh
+from energy_advisor.ha_client import HomeAssistantClient
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
 
@@ -324,7 +327,6 @@ def test_live_mode_requires_home_assistant_env(
     assert "HA_URL" in captured.err
     assert "HA_TOKEN" in captured.err
     assert "Traceback" not in captured.err
-    assert "secret" not in captured.err.lower()
 
 
 def test_llm_mode_requires_a_model(
@@ -374,3 +376,151 @@ def test_json_preserves_exact_decimal_strings(capsys: pytest.CaptureFixture[str]
     Decimal(cost)
     metrics = _demo_deps().period_metrics()
     assert cost == format(metrics.total_cost_eur, "f")
+
+
+def test_markdown_sensor_health_uses_list_items(capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["analyze", "--demo", "--no-llm", "--format", "markdown"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "- **Missing import hours:** 4" in captured.out
+    assert "- **Unavailable sensors:**" in captured.out
+    assert "  - `sensor.battery_soc` (unavailable)" in captured.out
+    assert "- **Data gaps:**" in captured.out
+
+
+def test_data_gap_without_entity_id_omits_a_fake_entity() -> None:
+    report = _honest_report()
+    report = report.model_copy(
+        update={
+            "data_gaps": [
+                DataGap(
+                    entity_id=None,
+                    description="Import hours are missing",
+                    impact="Totals are partial.",
+                )
+            ]
+        }
+    )
+    markdown = format_energy_report(report, output_format="markdown")
+    text = format_energy_report(report, output_format="text")
+    assert "- Import hours are missing (Totals are partial.)" in markdown
+    assert "`None`" not in markdown
+    assert "- Import hours are missing (Totals are partial.)" in text
+    assert "None:" not in text
+
+
+def test_no_llm_rejects_model_and_timeout(capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["analyze", "--demo", "--no-llm", "--model", "ollama:llama3.2"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "--no-llm" in captured.err
+    assert "--model" in captured.err
+    assert "Traceback" not in captured.err
+
+    code = main(["analyze", "--demo", "--no-llm", "--timeout", "12"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "--timeout" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("timeout", ["0", "nan", "inf", "-1"])
+def test_invalid_timeout_is_rejected(timeout: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["analyze", "--demo", "--model", "ollama:llama3.2", "--timeout", timeout])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "Traceback" not in captured.err
+
+
+def test_invalid_timezone_is_rejected(capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["analyze", "--demo", "--no-llm", "--timezone", "Not/AZone"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "timezone" in captured.err.lower()
+    assert "Traceback" not in captured.err
+
+
+def test_secret_values_are_redacted_from_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    token = "ha-live-token-value"
+    api_key = "sk-openai-secret-value"
+    monkeypatch.setenv("HA_TOKEN", token)
+    monkeypatch.setenv("OPENAI_API_KEY", api_key)
+
+    def boom(*_args: object, **_kwargs: object) -> EnergyReport:
+        raise ValueError(f"provider rejected {token} and {api_key}")
+
+    monkeypatch.setattr("energy_advisor.cli.run_analysis_sync", boom)
+    code = main(["analyze", "--demo", "--model", "openai:gpt-4o-mini"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert token not in captured.err
+    assert api_key not in captured.err
+    assert "[REDACTED]" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_llm_runtime_error_exits_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> EnergyReport:
+        raise UnexpectedModelBehavior("output retries exhausted")
+
+    monkeypatch.setattr("energy_advisor.cli.run_analysis_sync", boom)
+    code = main(["analyze", "--demo", "--model", "ollama:llama3.2"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "output retries exhausted" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_live_home_assistant_path_uses_the_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/states/"):
+            entity_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": entity_id,
+                    "state": "10.0",
+                    "last_updated": "2026-06-22T00:00:00+00:00",
+                    "attributes": {"unit_of_measurement": "kWh"},
+                },
+            )
+        if request.url.path.startswith("/api/history/period/"):
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    client = HomeAssistantClient(
+        "http://ha.local:8123",
+        "test-token",
+        httpx.MockTransport(handler),
+    )
+    monkeypatch.setattr(HomeAssistantClient, "from_env", classmethod(lambda cls: client))
+    code = main(
+        [
+            "analyze",
+            "--config",
+            str(EXAMPLE),
+            "--no-llm",
+            "--days",
+            "1",
+            "--timezone",
+            "Europe/Madrid",
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "deterministic"
+    assert payload["metrics"]["missing_import_hours"] == 24
+    assert "test-token" not in captured.out
+    assert "test-token" not in captured.err

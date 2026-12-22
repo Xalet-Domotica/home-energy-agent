@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2",
     "pydantic-ai-slim[openai,anthropic]>=2.83",
     "pyyaml",
+    "tzdata",
 ]
 
 [project.scripts]

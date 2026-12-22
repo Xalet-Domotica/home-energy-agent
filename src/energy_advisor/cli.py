@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import httpx
+import httpx2
 import yaml
 from pydantic import ValidationError
+from pydantic_ai.exceptions import AgentRunError
 
 from energy_advisor.agent.advisor import run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
@@ -29,6 +33,18 @@ from energy_advisor.formatters import (
     format_energy_report,
 )
 from energy_advisor.ha_client import HomeAssistantClient, HomeAssistantError
+
+_SECRET_ENV_VARS = ("HA_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+_RUNTIME_ERRORS = (
+    HomeAssistantError,
+    AgentRunError,
+    httpx.HTTPError,
+    httpx2.HTTPError,
+    ValueError,
+    ValidationError,
+    yaml.YAMLError,
+    OSError,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -61,9 +77,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         output = run_analyze(args)
     except CliError as exc:
-        print(exc, file=sys.stderr)
+        print(_public_error(exc), file=sys.stderr)
         return exc.exit_code
-    except (HomeAssistantError, ValueError, ValidationError, yaml.YAMLError, OSError) as exc:
+    except _RUNTIME_ERRORS as exc:
+        print(_public_error(exc), file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:
         print(_public_error(exc), file=sys.stderr)
         return EXIT_ERROR
 
@@ -137,6 +156,8 @@ def run_analyze(args: argparse.Namespace) -> str:
     """Execute ``analyze`` and return formatted output."""
     if args.config is None and not args.demo:
         raise CliError("missing --config: pass a YAML path, or use --demo", EXIT_USAGE)
+    if args.no_llm and (args.model is not None or args.timeout is not None):
+        raise CliError("--no-llm cannot be combined with --model or --timeout", EXIT_USAGE)
 
     config = _load_run_config(args)
     language: Language = args.language
@@ -249,6 +270,13 @@ def _positive_float(value: str) -> float:
 def _public_error(exc: BaseException) -> str:
     """Return an error string that does not include environment secrets."""
     message = str(exc).strip() or exc.__class__.__name__
+    secrets = [
+        value
+        for name in _SECRET_ENV_VARS
+        if (value := os.environ.get(name, "").strip())
+    ]
+    for secret in sorted(secrets, key=len, reverse=True):
+        message = message.replace(secret, "[REDACTED]")
     return message
 
 

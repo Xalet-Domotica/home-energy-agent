@@ -153,11 +153,9 @@ def format_energy_report(
     if not report.data_gaps:
         lines.append(labels["none"])
     for gap in report.data_gaps:
-        entity = gap.entity_id or labels["none"]
-        if output_format == "markdown":
-            lines.append(f"- `{entity}`: {gap.description} ({gap.impact})")
-        else:
-            lines.append(f"- {entity}: {gap.description} ({gap.impact})")
+        lines.append(
+            _format_data_gap(gap.entity_id, gap.description, gap.impact, markdown=markdown)
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -207,22 +205,29 @@ def format_deterministic(
             lines.append(f"  {labels['evidence']}: {evidence}")
     lines.append("")
     lines.append(_heading(labels["sensor_health"], markdown=markdown))
-    lines.append(
-        f"{labels['missing_import']}: {result.health.missing_import_hours}"
-    )
-    lines.append(f"{labels['unavailable']}:")
+    missing = f"{labels['missing_import']}: {result.health.missing_import_hours}"
+    unavailable = f"{labels['unavailable']}:"
+    if markdown:
+        lines.append(f"- **{labels['missing_import']}:** {result.health.missing_import_hours}")
+        lines.append(f"- **{labels['unavailable']}:**")
+    else:
+        lines.append(missing)
+        lines.append(unavailable)
     if not result.health.unavailable_sensors:
-        lines.append(labels["none"])
+        lines.append(f"  - {labels['none']}" if markdown else labels["none"])
     for sensor in result.health.unavailable_sensors:
         if markdown:
-            lines.append(f"- `{sensor.entity_id}` ({sensor.state})")
+            lines.append(f"  - `{sensor.entity_id}` ({sensor.state})")
         else:
             lines.append(f"- {sensor.entity_id} ({sensor.state})")
     if result.health.missing_import_timestamps:
         stamps = ", ".join(
             _format_timestamp(stamp) for stamp in result.health.missing_import_timestamps
         )
-        lines.append(f"{labels['data_gaps']}: {stamps}")
+        if markdown:
+            lines.append(f"- **{labels['data_gaps']}:** {stamps}")
+        else:
+            lines.append(f"{labels['data_gaps']}: {stamps}")
     return "\n".join(lines) + "\n"
 
 
@@ -342,6 +347,21 @@ def _format_evidence(evidence: dict[str, float | int | str]) -> str:
         else:
             parts.append(f"{key}={value}")
     return ", ".join(parts)
+
+
+def _format_data_gap(
+    entity_id: str | None,
+    description: str,
+    impact: str,
+    *,
+    markdown: bool,
+) -> str:
+    detail = f"{description} ({impact})"
+    if entity_id is None:
+        return f"- {detail}"
+    if markdown:
+        return f"- `{entity_id}`: {detail}"
+    return f"- {entity_id}: {detail}"
 
 
 def _format_timestamp(stamp: datetime) -> str:
