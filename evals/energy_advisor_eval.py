@@ -133,6 +133,23 @@ def grounded_report(
                 ),
             )
         )
+    if health.missing_price_hours:
+        price_entity = None
+        gaps.append(
+            DataGap(
+                entity_id=price_entity,
+                description=(
+                    f"Faltan {health.missing_price_hours} horas de precio"
+                    if spanish
+                    else f"Price sensor is missing for {health.missing_price_hours} hours"
+                ),
+                impact=(
+                    "Los costes son parciales; un precio ausente no es cero."
+                    if spanish
+                    else "Costs are partial. A missing price is not zero."
+                ),
+            )
+        )
     if spanish:
         summary = (
             f"Este informe cubre {metrics.period_days} días de consumo energético del hogar. "

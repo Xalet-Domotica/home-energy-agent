@@ -12,12 +12,21 @@ entities:
   ev_charger: sensor.ev_charger_kwh  # optional, energy delivered to the vehicle
 
 tariff:
-  # kind: flat (one import rate) or tou (hourly windows below).
+  # kind: flat (one import rate), tou (hourly windows below), or sensor
+  # (dynamic price sensors). kind: sensor needs import_price_entity.
   kind: flat
   import_rate_eur_per_kwh: 0.18
   export_compensation_eur_per_kwh: 0.06
   # When true, export credit cannot exceed import cost, so net cost stays >= 0.
   cap_export_credit_at_import_cost: true
+
+  # Dynamic price alternative. History is read from Home Assistant; a missing
+  # hour is a data gap, never a price of 0. If export_price_entity is omitted,
+  # export credit uses export_compensation_eur_per_kwh.
+  #
+  # kind: sensor
+  # import_price_entity: sensor.electricity_price
+  # export_price_entity: sensor.export_price  # optional
 
   # Time-of-use alternative. Illustrative Spain 2.0TD weekday windows
   # (peninsula), not a live tariff. Hours are inclusive local hours 0-23.

@@ -39,6 +39,7 @@ _LABELS: dict[Language, dict[str, str]] = {
         "net_cost": "Net energy cost",
         "self_consumption": "Self-consumption",
         "missing_import": "Missing import hours",
+        "missing_price": "Missing price hours",
         "points": "Hourly points",
         "summary": "Summary",
         "recommendations": "Recommendations",
@@ -72,6 +73,7 @@ _LABELS: dict[Language, dict[str, str]] = {
         "net_cost": "Coste energético neto",
         "self_consumption": "Autoconsumo",
         "missing_import": "Horas de importación ausentes",
+        "missing_price": "Horas de precio ausentes",
         "points": "Puntos horarios",
         "summary": "Resumen",
         "recommendations": "Recomendaciones",
@@ -228,6 +230,21 @@ def format_deterministic(
             lines.append(f"- **{labels['data_gaps']}:** {stamps}")
         else:
             lines.append(f"{labels['data_gaps']}: {stamps}")
+    if result.health.missing_price_hours:
+        if markdown:
+            lines.append(
+                f"- **{labels['missing_price']}:** {result.health.missing_price_hours}"
+            )
+        else:
+            lines.append(f"{labels['missing_price']}: {result.health.missing_price_hours}")
+        if result.health.missing_price_timestamps:
+            stamps = ", ".join(
+                _format_timestamp(stamp) for stamp in result.health.missing_price_timestamps
+            )
+            if markdown:
+                lines.append(f"- **{labels['missing_price']}:** {stamps}")
+            else:
+                lines.append(f"{labels['missing_price']}: {stamps}")
     return "\n".join(lines) + "\n"
 
 
@@ -315,6 +332,8 @@ def _engine_metrics_block(
         (labels["missing_import"], str(metrics.missing_import_hours)),
         (labels["points"], str(metrics.points_count)),
     ]
+    if metrics.missing_price_hours:
+        rows.insert(-1, (labels["missing_price"], str(metrics.missing_price_hours)))
     return _metric_lines(labels["metrics"], rows, markdown=markdown)
 
 

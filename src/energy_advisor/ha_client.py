@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict
 
 from energy_advisor.config import EntityMapping
 from energy_advisor.engine.metrics import HourlyEnergyPoint
+from energy_advisor.prices import normalize_price
 
 _ENERGY = Decimal("0.000001")
 # 0.000001 kWh of noise is not a meter reset. A larger drop is.
@@ -95,11 +96,34 @@ class EnergyDataSource(Protocol):
     def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
         """Return the current status of each configured entity, keyed by id."""
 
+    def fetch_hourly_prices(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, list[Decimal | None]]:
+        """Return one normalized per-kWh price per hour for each entity.
+
+        ``None`` means that hour had no usable numeric price. It is not zero.
+        """
+        ...
+
+    def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
+        """Return the current status of each entity id."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class _Sample:
     at: datetime
     value: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PriceSample:
+    at: datetime
+    value: Decimal | None
+    unit: str | None
 
 
 class HomeAssistantClient:
@@ -210,6 +234,55 @@ class HomeAssistantClient:
             statuses[status.entity_id] = status
         return statuses
 
+    def fetch_hourly_prices(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, list[Decimal | None]]:
+        """GET history for price sensors and align a per-kWh rate to each hour.
+
+        Each hour is a time-weighted average of the normalized prices in
+        effect during ``[hour, next_hour)``. A sample that arrives within 60
+        seconds after the hour boundary still counts as that hour's opening
+        price, because Home Assistant often records the update a moment late.
+        Unavailable, unknown, non-numeric, and unrecognized units make the
+        hour ``None``. A missing price is never stored as zero. See
+        ``energy_advisor.prices`` for unit assumptions.
+        """
+        if (start.tzinfo is None) != (end.tzinfo is None):
+            raise ValueError("start and end must both be naive or both be timezone-aware")
+        hours = _hours_between(start, end)
+        unique_ids = [entity_id for entity_id in dict.fromkeys(entity_ids) if entity_id]
+        if not hours or not unique_ids:
+            return {entity_id: [None] * len(hours) for entity_id in unique_ids}
+
+        payload = self._get(
+            _history_path(start),
+            {
+                "filter_entity_id": ",".join(unique_ids),
+                "end_time": end.isoformat(),
+            },
+        )
+        grouped = _group_price_history(payload, start)
+        return {
+            entity_id: _hourly_prices(grouped.get(entity_id, []), hours)
+            for entity_id in unique_ids
+        }
+
+    def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
+        """GET ``/api/states/{entity_id}`` for each entity id."""
+        statuses: dict[str, EntityStatus] = {}
+        for entity_id in dict.fromkeys(entity_ids):
+            if not entity_id:
+                continue
+            payload = self._get(_state_path(entity_id))
+            if not isinstance(payload, dict):
+                raise HomeAssistantError(f"state response for {entity_id} must be an object")
+            status = _status_from_payload(entity_id, payload)
+            statuses[status.entity_id] = status
+        return statuses
+
     def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         if not (path.startswith("/api/states/") or path.startswith("/api/history/period/")):
             raise HomeAssistantError(
@@ -305,13 +378,120 @@ def _group_history(payload: object, start: datetime) -> dict[str, list[_Sample]]
 
 
 def _sample_from_state(state: dict[str, Any], start: datetime) -> _Sample:
+    parsed = _state_timestamp(state, start)
+    return _Sample(parsed, _parse_decimal(state.get("state")))
+
+
+def _state_timestamp(state: dict[str, Any], start: datetime) -> datetime:
     raw_time = state.get("last_updated")
     if not isinstance(raw_time, str) or not raw_time.strip():
         raw_time = state.get("last_changed")
     if not isinstance(raw_time, str) or not raw_time.strip():
         raise HomeAssistantError("history state is missing last_updated")
-    parsed = _to_caller_zone(_parse_timestamp(raw_time), start)
-    return _Sample(parsed, _parse_decimal(state.get("state")))
+    return _to_caller_zone(_parse_timestamp(raw_time), start)
+
+
+def _group_price_history(payload: object, start: datetime) -> dict[str, list[_PriceSample]]:
+    if not isinstance(payload, list):
+        raise HomeAssistantError("history response must be a list")
+    grouped: dict[str, list[_PriceSample]] = {}
+    for item in payload:
+        states = item if isinstance(item, list) else [item]
+        for state in states:
+            if not isinstance(state, dict):
+                raise HomeAssistantError("history state must be an object")
+            entity_id = state.get("entity_id")
+            if not isinstance(entity_id, str) or not entity_id:
+                raise HomeAssistantError("history state is missing entity_id")
+            grouped.setdefault(entity_id, []).append(_price_sample_from_state(state, start))
+    return grouped
+
+
+def _price_sample_from_state(state: dict[str, Any], start: datetime) -> _PriceSample:
+    return _PriceSample(
+        _state_timestamp(state, start),
+        _parse_decimal(state.get("state")),
+        _unit_of(state.get("attributes")),
+    )
+
+
+def _hourly_prices(
+    samples: list[_PriceSample],
+    hours: Sequence[datetime],
+) -> list[Decimal | None]:
+    ordered = sorted(samples, key=lambda sample: hour_key(sample.at))
+    fallback_unit = next((sample.unit for sample in ordered if sample.unit), None)
+    return [_price_at(ordered, hour, fallback_unit) for hour in hours]
+
+
+_PRICE_START_GRACE = timedelta(seconds=60)
+
+
+def _normalized_price(sample: _PriceSample, fallback_unit: str | None) -> Decimal | None:
+    if sample.value is None:
+        return None
+    unit = sample.unit if sample.unit is not None else fallback_unit
+    return normalize_price(sample.value, unit)
+
+
+def _price_at(
+    samples: Sequence[_PriceSample],
+    hour: datetime,
+    fallback_unit: str | None,
+) -> Decimal | None:
+    """Time-weighted average price for ``[hour, next_hour)``, or ``None``."""
+    if not samples:
+        return None
+    start = hour_key(hour)
+    end = hour_key(next_hour(hour))
+    times = [hour_key(sample.at) for sample in samples]
+    index = bisect.bisect_right(times, start) - 1
+    current = _normalized_price(samples[index], fallback_unit) if index >= 0 else None
+    if index < 0:
+        current = _grace_opening_price(samples, start, end, fallback_unit)
+    cursor = start
+    weighted = Decimal("0")
+    missing = False
+    for sample in samples:
+        at = hour_key(sample.at)
+        if at <= start or at >= end:
+            continue
+        elapsed = Decimal(str((at - cursor).total_seconds()))
+        if elapsed > 0:
+            if current is None:
+                missing = True
+            else:
+                weighted += current * elapsed
+        current = _normalized_price(sample, fallback_unit)
+        cursor = at
+    elapsed = Decimal(str((end - cursor).total_seconds()))
+    if elapsed > 0:
+        if current is None:
+            missing = True
+        else:
+            weighted += current * elapsed
+    duration = Decimal(str((end - start).total_seconds()))
+    if missing or duration <= 0:
+        return None
+    return weighted / duration
+
+
+def _grace_opening_price(
+    samples: Sequence[_PriceSample],
+    start: datetime,
+    end: datetime,
+    fallback_unit: str | None,
+) -> Decimal | None:
+    """First usable price shortly after the hour, when nothing was in effect yet."""
+    grace_end = start + _PRICE_START_GRACE
+    for sample in samples:
+        at = hour_key(sample.at)
+        if at <= start:
+            continue
+        if at > grace_end or at >= end:
+            return None
+        return _normalized_price(sample, fallback_unit)
+    return None
 
 
 def _parse_timestamp(value: str) -> datetime:
