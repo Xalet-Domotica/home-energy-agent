@@ -15,7 +15,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
-from energy_advisor.cli import main
+from energy_advisor.cli import build_parser, main
 from energy_advisor.config import AdvisorConfig
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
 from energy_advisor.formatters import format_energy_report, format_eur, format_kwh
@@ -657,3 +657,145 @@ def test_auto_discover_rejects_demo(capsys: pytest.CaptureFixture[str]) -> None:
     assert code != 0
     assert "--auto-discover" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_analyze_parser_defaults_and_overrides() -> None:
+    parser = build_parser()
+    defaults = parser.parse_args(["analyze", "--demo"])
+    assert defaults.config is None
+    assert defaults.demo is True
+    assert defaults.auto_discover is False
+    assert defaults.days == 7
+    assert defaults.no_llm is False
+    assert defaults.model is None
+    assert defaults.language == "en"
+    assert defaults.timezone is None
+    assert defaults.timeout is None
+    assert defaults.output_format == "markdown"
+
+    custom = parser.parse_args(
+        [
+            "analyze",
+            "--config",
+            str(EXAMPLE),
+            "--days",
+            "3",
+            "--no-llm",
+            "--language",
+            "es",
+            "--timezone",
+            "Europe/Madrid",
+            "--format",
+            "json",
+        ]
+    )
+    assert custom.config == EXAMPLE
+    assert custom.demo is False
+    assert custom.days == 3
+    assert custom.no_llm is True
+    assert custom.language == "es"
+    assert custom.timezone == "Europe/Madrid"
+    assert custom.output_format == "json"
+
+
+@pytest.mark.parametrize("command", ["analyze", "serve"])
+def test_shared_run_flags_parse_on_analyze_and_serve(command: str) -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            command,
+            "--auto-discover",
+            "--model",
+            "ollama:llama3.2",
+            "--language",
+            "es",
+            "--timezone",
+            "Europe/Madrid",
+            "--timeout",
+            "12.5",
+        ]
+    )
+    assert args.config is None
+    assert args.demo is False
+    assert args.auto_discover is True
+    assert args.model == "ollama:llama3.2"
+    assert args.language == "es"
+    assert args.timezone == "Europe/Madrid"
+    assert args.timeout == 12.5
+    assert args.no_llm is False
+
+
+def test_analyze_and_serve_help_keep_distinct_no_llm_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["analyze", "--help"]) == 0
+    analyze_help = capsys.readouterr().out
+    assert "Print engine metrics, findings, and sensor health. No" in analyze_help
+    assert "model or API key." in analyze_help
+    assert "Start in deterministic mode." not in analyze_help
+
+    assert main(["serve", "--help"]) == 0
+    serve_help = capsys.readouterr().out
+    assert "Start in deterministic mode. The UI can still request" in serve_help
+    assert "the advisor later." in serve_help
+    assert "Print engine metrics, findings, and sensor health." not in serve_help
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["analyze"],
+            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
+        ),
+        (
+            ["serve"],
+            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
+        ),
+        (
+            ["analyze", "--demo", "--auto-discover", "--no-llm"],
+            "--demo cannot be combined with --auto-discover",
+        ),
+        (
+            ["serve", "--demo", "--auto-discover"],
+            "--demo cannot be combined with --auto-discover",
+        ),
+        (
+            ["analyze", "--config", str(EXAMPLE), "--auto-discover", "--no-llm"],
+            "--config cannot be combined with --auto-discover",
+        ),
+        (
+            ["serve", "--config", str(EXAMPLE), "--auto-discover"],
+            "--config cannot be combined with --auto-discover",
+        ),
+    ],
+)
+def test_analyze_and_serve_reject_invalid_source_flags(
+    argv: list[str],
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = main(argv)
+    captured = capsys.readouterr()
+    assert code != 0
+    assert message in captured.err
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("command", ["analyze", "serve"])
+def test_shared_language_and_timeout_choices_are_rejected(
+    command: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    language_code = main([command, "--demo", "--language", "fr"])
+    language_err = capsys.readouterr().err
+    assert language_code != 0
+    assert "invalid choice: 'fr'" in language_err
+    assert "Traceback" not in language_err
+
+    timeout_code = main([command, "--demo", "--timeout", "0"])
+    timeout_err = capsys.readouterr().err
+    assert timeout_code != 0
+    assert "must be a finite number greater than 0" in timeout_err
+    assert "Traceback" not in timeout_err
