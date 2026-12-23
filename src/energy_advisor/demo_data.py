@@ -18,7 +18,9 @@ The house has solar, a battery, and an EV charger, plus three scripted issues:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.engine.metrics import HourlyEnergyPoint
@@ -158,5 +160,40 @@ class DemoDataSource:
                 available=True,
                 last_updated=DEMO_END,
                 unit=unit,
+            )
+        return statuses
+
+    def fetch_hourly_prices(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, list[Decimal | None]]:
+        """Demo week has no price sensors. Every hour is missing, never zero."""
+        if start.tzinfo is not None or end.tzinfo is not None:
+            raise ValueError(
+                "DemoDataSource timestamps are naive local hours; pass naive start and end"
+            )
+        count = 0
+        cursor = start
+        while cursor < end:
+            count += 1
+            cursor += timedelta(hours=1)
+        return {entity_id: [None] * count for entity_id in entity_ids if entity_id}
+
+    def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
+        """Return demo statuses for ids that belong to the built-in home."""
+        known = self.fetch_entity_statuses(DEMO_ENTITIES)
+        statuses: dict[str, EntityStatus] = {}
+        for entity_id in entity_ids:
+            if entity_id in known:
+                statuses[entity_id] = known[entity_id]
+                continue
+            statuses[entity_id] = EntityStatus(
+                entity_id=entity_id,
+                state="unavailable",
+                available=False,
+                last_updated=DEMO_END,
+                unit=None,
             )
         return statuses

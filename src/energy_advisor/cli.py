@@ -1,14 +1,17 @@
 """Command-line interface for the read-only energy advisor.
 
-``energy-advisor analyze`` loads a YAML config or the built-in demo home,
-runs the deterministic engine, and optionally asks the language-model advisor
-to explain the result. Secrets stay in the environment. Expected user errors
-print a short message on stderr and never dump a traceback or a token.
+``energy-advisor analyze`` loads a YAML config, discovers one from the Home
+Assistant Energy Dashboard, or uses the built-in demo home, then runs the
+deterministic engine and optionally asks the language-model advisor to
+explain the result. ``energy-advisor discover`` prints that mapped YAML.
+Secrets stay in the environment. Expected user errors print a short message
+on stderr and never dump a traceback or a token.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -25,6 +28,7 @@ from energy_advisor.agent.advisor import run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.config import AdvisorConfig, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
+from energy_advisor.discovery import DiscoveryError, DiscoveryResult, discover_from_env
 from energy_advisor.formatters import (
     DeterministicResult,
     Language,
@@ -37,6 +41,7 @@ from energy_advisor.ha_client import HomeAssistantClient, HomeAssistantError
 _SECRET_ENV_VARS = ("HA_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 _RUNTIME_ERRORS = (
     HomeAssistantError,
+    DiscoveryError,
     AgentRunError,
     httpx.HTTPError,
     httpx2.HTTPError,
@@ -70,12 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
         return int(code) if isinstance(code, int) else EXIT_USAGE
 
-    if args.command != "analyze":
+    if args.command not in {"analyze", "discover"}:
         parser.print_help(sys.stderr)
         return EXIT_USAGE
 
     try:
-        output = run_analyze(args)
+        output = run_discover(args) if args.command == "discover" else run_analyze(args)
     except CliError as exc:
         print(_public_error(exc), file=sys.stderr)
         return exc.exit_code
@@ -104,12 +109,17 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument(
         "--config",
         type=Path,
-        help="Path to YAML config. Required unless --demo is set.",
+        help="Path to YAML config. Required unless --demo or --auto-discover is set.",
     )
     analyze.add_argument(
         "--demo",
         action="store_true",
         help="Use the built-in 7-day demo home. Does not need HA_URL or HA_TOKEN.",
+    )
+    analyze.add_argument(
+        "--auto-discover",
+        action="store_true",
+        help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
     )
     analyze.add_argument(
         "--days",
@@ -149,13 +159,53 @@ def build_parser() -> argparse.ArgumentParser:
         default="markdown",
         help="Output format (default: markdown).",
     )
+    discover = subparsers.add_parser(
+        "discover",
+        help="Print a YAML config mapped from the Home Assistant Energy Dashboard.",
+    )
+    discover.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("yaml", "json"),
+        default="yaml",
+        help="Discovery output format (default: yaml).",
+    )
     return parser
+
+
+def run_discover(args: argparse.Namespace) -> str:
+    """Read Energy Dashboard prefs and return YAML or JSON. No secrets."""
+    try:
+        result = discover_from_env()
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
+    _emit_discovery_messages(result)
+    if result.config is None:
+        details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
+        raise CliError(f"could not build a config from Energy Dashboard prefs: {details}")
+    if args.output_format == "json":
+        payload = {
+            "entities": result.config.entities.model_dump(),
+            "tariff": result.config.tariff.model_dump(),
+            "warnings": list(result.warnings),
+            "notes": list(result.notes),
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return result.yaml_text
 
 
 def run_analyze(args: argparse.Namespace) -> str:
     """Execute ``analyze`` and return formatted output."""
-    if args.config is None and not args.demo:
-        raise CliError("missing --config: pass a YAML path, or use --demo", EXIT_USAGE)
+    auto_discover = bool(getattr(args, "auto_discover", False))
+    if args.demo and auto_discover:
+        raise CliError("--demo cannot be combined with --auto-discover", EXIT_USAGE)
+    if args.config is None and not args.demo and not auto_discover:
+        raise CliError(
+            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
+            EXIT_USAGE,
+        )
+    if args.config is not None and auto_discover:
+        raise CliError("--config cannot be combined with --auto-discover", EXIT_USAGE)
     if args.no_llm and (args.model is not None or args.timeout is not None):
         raise CliError("--no-llm cannot be combined with --model or --timeout", EXIT_USAGE)
 
@@ -236,6 +286,16 @@ def _run_with_source(
 
 
 def _load_run_config(args: argparse.Namespace) -> AdvisorConfig:
+    if getattr(args, "auto_discover", False):
+        try:
+            result = discover_from_env()
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+        _emit_discovery_messages(result)
+        if result.config is None:
+            details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
+            raise CliError(f"could not build a config from Energy Dashboard prefs: {details}")
+        return result.config
     if args.config is None:
         return demo_advisor_config()
     path = args.config
@@ -265,6 +325,13 @@ def _positive_float(value: str) -> float:
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError("must be a finite number greater than 0")
     return number
+
+
+def _emit_discovery_messages(result: DiscoveryResult) -> None:
+    for warning in result.warnings:
+        print(f"warning: {_public_error(RuntimeError(warning))}", file=sys.stderr)
+    for note in result.notes:
+        print(f"note: {_public_error(RuntimeError(note))}", file=sys.stderr)
 
 
 def _public_error(exc: BaseException) -> str:
