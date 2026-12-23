@@ -4,6 +4,7 @@
 Assistant Energy Dashboard, or uses the built-in demo home, then runs the
 deterministic engine and optionally asks the language-model advisor to
 explain the result. ``energy-advisor discover`` prints that mapped YAML.
+``energy-advisor serve`` starts the local read-only web UI.
 Secrets stay in the environment. Expected user errors print a short message
 on stderr and never dump a traceback or a token.
 """
@@ -75,9 +76,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
         return int(code) if isinstance(code, int) else EXIT_USAGE
 
-    if args.command not in {"analyze", "discover"}:
+    if args.command not in {"analyze", "discover", "serve"}:
         parser.print_help(sys.stderr)
         return EXIT_USAGE
+
+    if args.command == "serve":
+        try:
+            run_serve(args)
+        except CliError as exc:
+            print(_public_error(exc), file=sys.stderr)
+            return exc.exit_code
+        except _RUNTIME_ERRORS as exc:
+            print(_public_error(exc), file=sys.stderr)
+            return EXIT_ERROR
+        except KeyboardInterrupt:
+            return EXIT_OK
+        except Exception as exc:
+            print(_public_error(exc), file=sys.stderr)
+            return EXIT_ERROR
+        return EXIT_OK
 
     try:
         output = run_discover(args) if args.command == "discover" else run_analyze(args)
@@ -170,7 +187,105 @@ def build_parser() -> argparse.ArgumentParser:
         default="yaml",
         help="Discovery output format (default: yaml).",
     )
+    serve = subparsers.add_parser(
+        "serve",
+        help="Start the local read-only web UI.",
+    )
+    serve.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind address (default: 127.0.0.1). Use 0.0.0.0 in Docker or Home Assistant.",
+    )
+    serve.add_argument(
+        "--port",
+        type=_tcp_port,
+        default=8099,
+        help="TCP port (default: 8099, the Home Assistant Ingress port).",
+    )
+    serve.add_argument(
+        "--config",
+        type=Path,
+        help="Path to YAML config. Required unless --demo or --auto-discover is set.",
+    )
+    serve.add_argument(
+        "--demo",
+        action="store_true",
+        help="Use the built-in 7-day demo home. Does not need HA_URL or HA_TOKEN.",
+    )
+    serve.add_argument(
+        "--auto-discover",
+        action="store_true",
+        help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
+    )
+    serve.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Start in deterministic mode. The UI can still request the advisor later.",
+    )
+    serve.add_argument(
+        "--model",
+        help="Model spec: ollama:<model>, openai:<model>, or anthropic:<model>. "
+        "Falls back to ENERGY_ADVISOR_MODEL.",
+    )
+    serve.add_argument(
+        "--language",
+        choices=("en", "es"),
+        default="en",
+        help="Output language (default: en).",
+    )
+    serve.add_argument(
+        "--timezone",
+        help="IANA timezone for a live window. Falls back to ENERGY_ADVISOR_TIMEZONE.",
+    )
+    serve.add_argument(
+        "--timeout",
+        type=_positive_float,
+        help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
+    )
     return parser
+
+
+def run_serve(args: argparse.Namespace) -> None:
+    """Validate serve options and start the local web server."""
+    from energy_advisor.web.app import ServeSettings, run_server
+
+    auto_discover = bool(getattr(args, "auto_discover", False))
+    if args.demo and auto_discover:
+        raise CliError("--demo cannot be combined with --auto-discover", EXIT_USAGE)
+    if args.config is None and not args.demo and not auto_discover:
+        raise CliError(
+            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
+            EXIT_USAGE,
+        )
+    if args.config is not None and auto_discover:
+        raise CliError("--config cannot be combined with --auto-discover", EXIT_USAGE)
+    if args.config is not None and not args.config.is_file():
+        raise CliError(f"config file not found: {args.config}")
+    if args.timezone:
+        from energy_advisor.agent.deps import resolve_timezone
+
+        try:
+            resolve_timezone(args.timezone)
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+    if not args.demo:
+        try:
+            client = HomeAssistantClient.from_env()
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+        client.close()
+
+    settings = ServeSettings(
+        demo=bool(args.demo),
+        auto_discover=auto_discover,
+        config_path=args.config,
+        no_llm=bool(args.no_llm),
+        model=args.model,
+        language=args.language,
+        timezone=args.timezone,
+        timeout=args.timeout,
+    )
+    run_server(settings, host=args.host, port=args.port)
 
 
 def run_discover(args: argparse.Namespace) -> str:
@@ -314,6 +429,16 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _tcp_port(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if number < 1 or number > 65535:
+        raise argparse.ArgumentTypeError("must be a TCP port from 1 to 65535")
     return number
 
 

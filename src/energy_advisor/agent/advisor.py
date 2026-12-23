@@ -343,20 +343,24 @@ async def run_analysis(
     timezone: str | None = None,
     prompt: str | None = None,
     timeout: float | None = None,
+    deps: AdvisorDeps | None = None,
 ) -> EnergyReport:
     """Run the read-only advisor and return a validated ``EnergyReport``.
 
     ``prompt`` replaces the default user message when an eval scenario needs
     to send extra instructions, including untrusted text. ``timeout`` is the
     LLM HTTP timeout in seconds and is passed to ``resolve_model``.
+    ``deps`` reuses a prepared dependency object, including any cached
+    hourly series, so a later caller does not fetch Home Assistant again.
     """
-    deps = AdvisorDeps(
-        config=config,
-        data_source=data_source,
-        days=days,
-        language=language,
-        timezone=timezone,
-    )
+    if deps is None:
+        deps = AdvisorDeps(
+            config=config,
+            data_source=data_source,
+            days=days,
+            language=language,
+            timezone=timezone,
+        )
     resolved = resolve_model(model, timeout=timeout)
     user_prompt = prompt or (
         f"Analyse the last {days} day(s) of home energy data and return an EnergyReport. "
@@ -376,6 +380,7 @@ def run_analysis_sync(
     timezone: str | None = None,
     prompt: str | None = None,
     timeout: float | None = None,
+    deps: AdvisorDeps | None = None,
 ) -> EnergyReport:
     """Synchronous wrapper around ``run_analysis``."""
     return asyncio.run(
@@ -388,5 +393,6 @@ def run_analysis_sync(
             timezone=timezone,
             prompt=prompt,
             timeout=timeout,
+            deps=deps,
         )
     )
