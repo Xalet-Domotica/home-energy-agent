@@ -186,7 +186,12 @@ async def run_analysis(
         grid_import=deps.config.entities.grid_import,
     )
     user_prompt = summary_prompt(report, caller_prompt=prompt)
-    summary = await write_report_summary(user_prompt, deps=deps, model=resolved)
+    summary = await write_report_summary(
+        user_prompt,
+        deps=deps,
+        model=resolved,
+        timeout=timeout,
+    )
     if summary is None:
         return report
     return report.model_copy(update={"summary": summary})

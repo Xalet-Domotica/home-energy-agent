@@ -19,7 +19,7 @@ from energy_advisor.agent.harness import (
     sanitize_plain_prose,
     strip_reasoning,
 )
-from energy_advisor.agent.llm import model_capabilities, resolve_model
+from energy_advisor.agent.llm import ModelCapabilities, model_capabilities, resolve_model
 from energy_advisor.agent.qa import run_followup_sync
 from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_ENTITIES, DemoDataSource
@@ -120,6 +120,24 @@ def test_think_blocks_are_stripped_from_plain_prose() -> None:
 def test_plain_prose_is_accepted() -> None:
     assert sanitize_plain_prose(_PROSE) == _PROSE
     assert looks_like_structured_output(_PROSE) is False
+    note = "[Nota] El consumo nocturno sigue alto."
+    assert sanitize_plain_prose(note) == note
+    yaml_fence = "Review this sensor.\n```yaml\nentity: sensor.battery_soc\n```"
+    assert sanitize_plain_prose(yaml_fence) == yaml_fence
+
+
+def test_embedded_json_and_json_fences_are_rejected() -> None:
+    mixed = 'Here is the summary: {"summary": "The week cost 5.012 euros."}'
+    assert looks_like_structured_output(mixed) is True
+    assert sanitize_plain_prose(mixed) is None
+    tagged = '```json\n{"summary": "hidden"}\n```'
+    assert sanitize_plain_prose(tagged) is None
+
+
+def test_closing_think_tag_keeps_only_the_answer() -> None:
+    raw = "I should invent a total.</think>\nThe week cost 5.012 euros."
+    assert strip_reasoning(raw) == "The week cost 5.012 euros."
+    assert sanitize_plain_prose(raw) == "The week cost 5.012 euros."
 
 
 @pytest.mark.parametrize("raw", [_JSON_SUMMARY, _FENCED_JSON, _TOOL_CALL_JSON])
@@ -207,13 +225,38 @@ def test_followup_strips_think_tags_from_the_answer() -> None:
     assert reply == "Import matches the cached period metrics."
     assert "<think>" not in reply
 
+    closing_only, _calls, _prompts = _scripted_model(
+        ["Need the cached totals.</think>\nImport matches the cached period metrics."]
+    )
+    stripped = run_followup_sync(
+        "How much energy was imported?",
+        deps=_demo_deps(),
+        model=closing_only,
+    )
+    assert stripped == "Import matches the cached period metrics."
+    assert "</think>" not in stripped
+
 
 def test_ollama_capabilities_disable_followup_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("ENERGY_ADVISOR_QA_MODE", raising=False)
     resolved = resolve_model("ollama:llama3.2")
     caps = model_capabilities("ollama:llama3.2", resolved=resolved)
     assert caps.provider == "ollama"
     assert caps.qa_uses_tools is False
+    stamped = model_capabilities(resolved, resolved=resolved)
+    assert stamped.provider == "ollama"
+    assert stamped.qa_uses_tools is False
+
+
+def test_qa_mode_override_selects_tools_or_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENERGY_ADVISOR_QA_MODE", "tools")
+    resolved = resolve_model("ollama:llama3.2")
+    assert model_capabilities("ollama:llama3.2", resolved=resolved).qa_uses_tools is True
+    monkeypatch.setenv("ENERGY_ADVISOR_QA_MODE", "context")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    cloud = resolve_model("openai:gpt-4o-mini")
+    assert model_capabilities("openai:gpt-4o-mini", resolved=cloud).qa_uses_tools is False
 
 
 def test_cloud_capabilities_keep_followup_tools(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,22 +283,15 @@ def test_offline_function_model_keeps_followup_tools() -> None:
     assert model_capabilities(model, resolved=model).qa_uses_tools is True
 
 
-def test_ollama_followup_injects_context_instead_of_calling_tools(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "energy_advisor.agent.qa.model_capabilities",
-        lambda model_name=None, resolved=None: model_capabilities(
-            "ollama:llama3.2",
-            resolved=resolve_model("ollama:llama3.2"),
-        ),
-    )
+def test_ollama_followup_injects_context_instead_of_calling_tools() -> None:
     seen_tools: list[str] = []
 
     def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tools.extend(tool.name for tool in info.function_tools)
         blob = " ".join(_prompt_texts(messages))
+        assert "<snapshot>" in blob
         assert "total_import_kwh=" in blob
+        assert "sensor.battery_soc" in blob
         assert "Call the tools" not in blob
         return ModelResponse(parts=[TextPart("Import matches the cached period metrics.")])
 
@@ -264,6 +300,7 @@ def test_ollama_followup_injects_context_instead_of_calling_tools(
             "How much energy was imported?",
             deps=_demo_deps(),
             model=FunctionModel(script),
+            capabilities=ModelCapabilities(provider="ollama", qa_uses_tools=False),
         )
 
     assert reply == "Import matches the cached period metrics."
@@ -271,6 +308,23 @@ def test_ollama_followup_injects_context_instead_of_calling_tools(
     assert not any(
         isinstance(part, ToolCallPart) for message in messages for part in message.parts
     )
+
+
+def test_followup_provider_errors_are_sanitized() -> None:
+    def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        raise RuntimeError("provider failed at http://ollama.local:11434/v1 secret-token")
+
+    with pytest.raises(ValueError, match="could not complete this question") as caught:
+        run_followup_sync(
+            "How much energy was imported?",
+            deps=_demo_deps(),
+            model=FunctionModel(boom),
+        )
+    message = str(caught.value)
+    assert "ollama.local" not in message
+    assert "secret-token" not in message
+    assert "RuntimeError" not in message
 
 
 def _offline_report_model() -> FunctionModel:

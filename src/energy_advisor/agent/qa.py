@@ -16,7 +16,7 @@ from pydantic_ai.models import Model
 
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.harness import answer_followup, energy_qa_agent
-from energy_advisor.agent.llm import model_capabilities, resolve_model
+from energy_advisor.agent.llm import ModelCapabilities, model_capabilities, resolve_model
 from energy_advisor.agent.models import EnergyReport
 
 __all__ = [
@@ -35,6 +35,7 @@ async def run_followup(
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
     timeout: float | None = None,
+    capabilities: ModelCapabilities | None = None,
 ) -> str:
     """Answer ``question`` from the cached snapshot in ``deps``."""
     cleaned = question.strip()
@@ -42,13 +43,14 @@ async def run_followup(
         raise ValueError("question must not be empty")
     request_deps = deps_for_language(deps, language)
     resolved = resolve_model(model, timeout=timeout)
-    capabilities = model_capabilities(model, resolved=resolved)
+    selected = capabilities or model_capabilities(model, resolved=resolved)
     return await answer_followup(
         cleaned,
         deps=request_deps,
         report=report,
         model=resolved,
-        capabilities=capabilities,
+        capabilities=selected,
+        timeout=timeout,
     )
 
 
@@ -60,6 +62,7 @@ def run_followup_sync(
     model: str | Model | None = None,
     language: Literal["en", "es"] = "en",
     timeout: float | None = None,
+    capabilities: ModelCapabilities | None = None,
 ) -> str:
     """Synchronous wrapper around ``run_followup``."""
     return asyncio.run(
@@ -70,6 +73,7 @@ def run_followup_sync(
             model=model,
             language=language,
             timeout=timeout,
+            capabilities=capabilities,
         )
     )
 
