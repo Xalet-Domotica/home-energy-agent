@@ -9,7 +9,7 @@ days of history again.
 from __future__ import annotations
 
 import asyncio
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models import Model
@@ -63,26 +63,40 @@ def qa_language_instruction(ctx: RunContext[AdvisorDeps]) -> str:
 
 
 @energy_qa_agent.tool
-def get_tariff_and_setup(ctx: RunContext[AdvisorDeps]) -> TariffAndSetup:
-    """Return the tariff type, rates, and configured sensor roles. No secrets."""
+def get_tariff_and_setup(ctx: RunContext[AdvisorDeps], /, **_extra: Any) -> TariffAndSetup:
+    """Return the tariff type, rates, and configured sensor roles. No secrets.
+
+    Extra arguments are ignored. The window and tariff already live on ``ctx.deps``.
+    """
     return ctx.deps.tariff_and_setup()
 
 
 @energy_qa_agent.tool
-def get_period_metrics(ctx: RunContext[AdvisorDeps]) -> PeriodMetrics:
-    """Return deterministic period totals in euros and kilowatt-hours."""
+def get_period_metrics(ctx: RunContext[AdvisorDeps], /, **_extra: Any) -> PeriodMetrics:
+    """Return deterministic period totals in euros and kilowatt-hours.
+
+    Extra arguments are ignored, including one named ``ctx``. The context
+    parameter is positional-only so that name cannot collide with it. The
+    window already lives on ``ctx.deps``.
+    """
     return ctx.deps.period_metrics()
 
 
 @energy_qa_agent.tool
-def get_detected_findings(ctx: RunContext[AdvisorDeps]) -> list[FindingView]:
-    """Return deterministic findings with exact euro impacts from the engine."""
+def get_detected_findings(ctx: RunContext[AdvisorDeps], /, **_extra: Any) -> list[FindingView]:
+    """Return deterministic findings with exact euro impacts from the engine.
+
+    Extra arguments are ignored. Findings are computed from ``ctx.deps``.
+    """
     return ctx.deps.findings()
 
 
 @energy_qa_agent.tool
-def get_sensor_health(ctx: RunContext[AdvisorDeps]) -> SensorHealth:
-    """Return unavailable or unknown sensors and missing import hours."""
+def get_sensor_health(ctx: RunContext[AdvisorDeps], /, **_extra: Any) -> SensorHealth:
+    """Return unavailable or unknown sensors and missing import hours.
+
+    Extra arguments are ignored. Sensor health is computed from ``ctx.deps``.
+    """
     return ctx.deps.sensor_health()
 
 

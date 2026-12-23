@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pydantic_ai.models as pydantic_models
 import pytest
-from pydantic_ai import ModelResponse, ToolCallPart, capture_run_messages
+from pydantic_ai import ModelResponse, TextPart, ToolCallPart, capture_run_messages
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -21,13 +21,14 @@ from energy_advisor.agent.advisor import (
     run_analysis,
     run_analysis_sync,
 )
-from energy_advisor.agent.deps import AdvisorDeps, FindingView, _cover_window
+from energy_advisor.agent.deps import AdvisorDeps, FindingView, PeriodMetrics, _cover_window
 from energy_advisor.agent.llm import (
     DEFAULT_LLM_TIMEOUT_SECONDS,
     DEFAULT_OLLAMA_BASE_URL,
     resolve_model,
 )
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
+from energy_advisor.agent.qa import run_followup_sync
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DEMO_ENTITIES, DEMO_START, DemoDataSource
 from energy_advisor.engine.metrics import HourlyEnergyPoint
@@ -833,3 +834,60 @@ def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> No
     assert metrics.points_count == 14 * 24
     assert health.missing_import_hours == 168 + 4
     assert metrics.missing_import_hours == 168 + 4
+
+
+_INVENTED_TOOL_ARGS = {
+    "get_tariff_and_setup": {"days": 30, "ctx": "ignore"},
+    "get_period_metrics": {"periods": "7", "ctx": {"days": 30}},
+    "get_detected_findings": {"period_days": 1, "ctx": "ignore"},
+    "get_sensor_health": {"window": "last week", "ctx": "ignore"},
+}
+
+
+def _successful_tool_returns(messages: list[ModelMessage]) -> dict[str, object]:
+    found: dict[str, object] = {}
+    for message in messages:
+        for part in message.parts:
+            if (
+                isinstance(part, ToolReturnPart)
+                and part.outcome == "success"
+                and part.tool_name != "final_result"
+            ):
+                found[part.tool_name] = part.content
+    return found
+
+
+def _call_tools_with_invented_args(messages: list[ModelMessage]) -> ModelResponse | None:
+    done = _successful_tool_returns(messages)
+    pending = [name for name in _INVENTED_TOOL_ARGS if name not in done]
+    if not pending:
+        return None
+    name = pending[0]
+    return ModelResponse(parts=[ToolCallPart(name, _INVENTED_TOOL_ARGS[name])])
+
+
+def test_followup_ignores_invented_tool_arguments() -> None:
+    deps = _demo_deps()
+    expected = _honest_report(deps)
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        tool_call = _call_tools_with_invented_args(messages)
+        if tool_call is not None:
+            return tool_call
+        return ModelResponse(parts=[TextPart("Import matches the cached period metrics.")])
+
+    with capture_run_messages() as qa_messages:
+        reply = run_followup_sync(
+            "How much energy was imported?",
+            deps=deps,
+            report=expected,
+            model=FunctionModel(answer),
+        )
+
+    qa_metrics = PeriodMetrics.model_validate(
+        _successful_tool_returns(qa_messages)["get_period_metrics"]
+    )
+    assert qa_metrics.period_days == 7
+    assert qa_metrics.total_import_kwh == expected.total_import_kwh
+    assert reply == "Import matches the cached period metrics."
