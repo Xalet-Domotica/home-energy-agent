@@ -26,7 +26,7 @@ Milestone 2 is the read-only data layer and the deterministic detectors:
 
 Milestone 3 is the read-only language-model advisor:
 
-- `energy_advisor.agent` — a Pydantic AI agent that may only call read-only tools, returns a frozen `EnergyReport`, and retries when totals, savings, or data gaps disagree with the engine
+- `energy_advisor.agent` — the engine builds the frozen `EnergyReport`. A Pydantic AI agent writes only the summary. If that call fails or returns a blank summary, the engine wording stays
 - `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key. HTTP calls time out after 60 seconds unless `timeout=` or `ENERGY_ADVISOR_TIMEOUT_SECONDS` sets another positive value.
 - Live analysis buckets hours in the tariff timezone. Pass `timezone="Europe/Madrid"` to `run_analysis`, or set `ENERGY_ADVISOR_TIMEZONE`. The host clock is only the fallback.
 
@@ -34,13 +34,14 @@ Milestone 4 is Inspect AI evals for that advisor:
 
 - `evals/scenarios.py` — six offline scenarios (`demo_7d`, `overnight_baseload`, `ev_vs_surplus`, `sensor_gaps`, `spanish_report`, `prompt_injection_control`) with engine ground truth
 - `evals/scorers.py` — deterministic scorers for grounded numbers, read-only safety, complete data gaps, and language. No LLM-as-judge.
-- `evals/energy_advisor_eval.py` — Inspect task. `advisor_model="offline"` uses a Pydantic AI `FunctionModel` that calls the real tools. Pass `ollama:`, `openai:`, or `anthropic:` to score a real model.
+- `evals/energy_advisor_eval.py` — Inspect task. `advisor_model="offline"` uses a Pydantic AI `FunctionModel` that returns a summary string while the engine fills the report. Pass `ollama:`, `openai:`, or `anthropic:` to score a real model.
 
 Milestone 5 is the CLI, Docker image, and this README:
 
 - `energy_advisor.cli` — `energy-advisor analyze` with `--demo`, `--no-llm`, `--format`, and `--language`, plus `discover` and `analyze --auto-discover`
 - `energy_advisor.formatters` — markdown, text, and JSON for both the LLM report and the deterministic summary
 - `Dockerfile` — `python:3.11-slim` image that runs as `appuser` and defaults to `analyze --demo --no-llm`
+- `energy_advisor.web` — local FastAPI UI (`energy-advisor serve`) with Ingress-ready relative API paths
 
 ## Quickstart
 
@@ -120,6 +121,34 @@ export ANTHROPIC_API_KEY=...
 energy-advisor analyze --config config.yaml --model anthropic:claude-sonnet-4-5 --language es
 ```
 
+### Local web UI
+
+`energy-advisor serve` starts a read-only FastAPI server and a self-contained HTML page. The default bind is `127.0.0.1:8099`. Pass `--host 0.0.0.0` in Docker or when Home Assistant Ingress will proxy the UI. The page calls relative paths such as `./api/analyze`, and the server honours `X-Ingress-Path`, so the same UI works at `http://localhost:8099/` and behind `/api/hassio_ingress/<token>/`.
+
+```bash
+energy-advisor serve --demo --no-llm
+```
+
+Open `http://127.0.0.1:8099/`. Use **Run / Refresh Analysis** to load the 7-day report. Follow-up questions need the language-model advisor: omit `--no-llm` and set `--model` or `ENERGY_ADVISOR_MODEL`.
+
+Live Home Assistant:
+
+```bash
+export HA_URL=http://homeassistant.local:8123
+export HA_TOKEN=...
+energy-advisor serve --config config.yaml --host 0.0.0.0 --port 8099 --timezone Europe/Madrid
+energy-advisor serve --auto-discover --host 0.0.0.0 --timezone Europe/Madrid
+```
+
+Docker publishes the same port:
+
+```bash
+docker build -t home-energy-agent .
+docker run --rm -p 8099:8099 home-energy-agent serve --demo --no-llm --host 0.0.0.0 --port 8099
+```
+
+The web server never writes to Home Assistant and never returns `HA_TOKEN` or LLM API keys.
+
 JSON output keeps exact `Decimal` strings for euros and kilowatt-hours:
 
 ```bash
@@ -154,6 +183,7 @@ docker run --rm \
 3. **LLM advisor** — a Pydantic AI layer that explains the summary and suggests what to look at. No arithmetic in the model. *(done)*
 4. **Evals** — Inspect AI checks for the advisor, wired into CI. *(done)*
 5. **CLI and packaging** — load a config, pull a date window, print the summary, and ship a Docker image. *(done)*
+6. **Local web UI** — `energy-advisor serve` on port 8099, Ingress-ready. *(this release)*
 
 ## Development
 

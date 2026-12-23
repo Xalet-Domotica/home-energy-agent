@@ -1,8 +1,8 @@
 """Structured advisor output.
 
-These models are the only shape the language model may return. Currency and
-energy fields are ``Decimal`` so a report can be compared with the
-deterministic engine without binary float drift.
+The engine fills every numeric field. The language model may replace only
+``EnergyReport.summary``. Currency and energy fields are ``Decimal`` so a
+report can be compared with the deterministic engine without binary float drift.
 """
 
 from __future__ import annotations
@@ -26,9 +26,9 @@ class DataGap(BaseModel):
 class Recommendation(BaseModel):
     """One suggested action grounded in a deterministic finding.
 
-    ``finding_type`` must be a deterministic finding code. ``estimated_savings_eur``
-    is ``None`` when that finding has no euro impact. The output validator
-    rejects a recommendation the engine did not produce.
+    ``finding_type`` is a deterministic finding code. ``estimated_savings_eur``
+    copies that finding's euro impact, or is ``None`` when the finding has
+    none. A negative amount is rejected.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
