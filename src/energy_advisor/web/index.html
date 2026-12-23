@@ -105,6 +105,7 @@
       color: var(--orange-dark);
       padding: 0.65rem 0.8rem;
       margin: 1rem 0;
+      white-space: pre-wrap;
     }
     .banner.error { border-color: var(--orange-dark); }
     ul { padding-left: 1.2rem; }
@@ -155,6 +156,7 @@
     </section>
 
     <div class="banner hidden" id="banner" role="status"></div>
+    <div class="banner hidden" id="notes" role="status"></div>
 
     <section class="panel hidden" id="report">
       <h2 id="kpi-heading">Headline metrics</h2>
@@ -211,6 +213,9 @@
         askHelp: "Follow-up questions use the cached 7-day snapshot.",
         askDisabled: "Follow-up questions are disabled while deterministic-only mode is active.",
         askNeedRun: "Run an analysis with the language-model advisor before asking a question.",
+        askPendingToggle: "Changing deterministic-only mode applies on the next analysis run.",
+        warning: "Warning",
+        note: "Note",
         askBtn: "Ask",
         none: "None",
         import: "Grid import",
@@ -244,6 +249,9 @@
         askHelp: "Las preguntas de seguimiento usan la instantánea de 7 días en caché.",
         askDisabled: "Las preguntas de seguimiento están desactivadas en modo solo determinista.",
         askNeedRun: "Ejecuta un análisis con el asesor de modelo de lenguaje antes de preguntar.",
+        askPendingToggle: "El modo solo determinista se aplica en el siguiente análisis.",
+        warning: "Aviso",
+        note: "Nota",
         askBtn: "Preguntar",
         none: "Ninguno",
         import: "Importación de red",
@@ -277,6 +285,7 @@
       noLlmLabel: document.getElementById("no-llm-label"),
       languageLabel: document.getElementById("language-label"),
       banner: document.getElementById("banner"),
+      notes: document.getElementById("notes"),
       report: document.getElementById("report"),
       kpis: document.getElementById("kpis"),
       kpiHeading: document.getElementById("kpi-heading"),
@@ -383,8 +392,28 @@
       parent.appendChild(item);
     }
 
+    function renderMessages(payload) {
+      const lines = [];
+      (payload.warnings || []).forEach(function (item) {
+        lines.push(t("warning") + ": " + item);
+      });
+      (payload.notes || []).forEach(function (item) {
+        lines.push(t("note") + ": " + item);
+      });
+      if (!lines.length) {
+        els.notes.classList.add("hidden");
+        setText(els.notes, "");
+        return;
+      }
+      els.notes.classList.remove("hidden");
+      setText(els.notes, lines.join("\n"));
+    }
+
     function renderSnapshot(payload) {
       state.snapshot = payload;
+      renderMessages(payload);
+      els.answer.classList.add("hidden");
+      setText(els.answer, "");
       const metrics = payload.metrics || {};
       clearNode(els.kpis);
       els.kpis.appendChild(kpiCard(t("import"), formatNumber(metrics.total_import_kwh, 2) + " kWh"));
@@ -407,22 +436,26 @@
       }
 
       clearNode(els.recs);
-      const recommendations = (report && report.recommendations) || [];
-      if (!recommendations.length) {
-        const empty = document.createElement("p");
-        setText(empty, t("none"));
-        els.recs.appendChild(empty);
+      if (!report) {
+        els.recsPanel.classList.add("hidden");
       } else {
-        recommendations.forEach(function (item) {
-          addItem(els.recs, item.title, [
-            item.action,
-            item.finding_type,
-            item.estimated_savings_eur == null ? t("na") : formatNumber(item.estimated_savings_eur, 2) + " EUR",
-            item.evidence
-          ]);
-        });
+        const recommendations = report.recommendations || [];
+        if (!recommendations.length) {
+          const empty = document.createElement("p");
+          setText(empty, t("none"));
+          els.recs.appendChild(empty);
+        } else {
+          recommendations.forEach(function (item) {
+            addItem(els.recs, item.title, [
+              item.action,
+              item.finding_type,
+              item.estimated_savings_eur == null ? t("na") : formatNumber(item.estimated_savings_eur, 2) + " EUR",
+              item.evidence
+            ]);
+          });
+        }
+        els.recsPanel.classList.remove("hidden");
       }
-      els.recsPanel.classList.remove("hidden");
 
       clearNode(els.findings);
       const findings = payload.findings || [];
@@ -486,8 +519,13 @@
       const enabled = Boolean(snapshot && snapshot.ask_enabled);
       els.question.disabled = !enabled;
       els.askBtn.disabled = !enabled;
+      const pendingToggle = Boolean(
+        snapshot && els.noLlm.checked === Boolean(snapshot.ask_enabled)
+      );
       if (!snapshot) {
         setText(els.askHelp, t("askNeedRun"));
+      } else if (pendingToggle) {
+        setText(els.askHelp, t("askPendingToggle"));
       } else if (!enabled) {
         setText(els.askHelp, t("askDisabled"));
       } else {
@@ -496,10 +534,23 @@
     }
 
     async function readJson(response) {
-      const payload = await response.json();
+      const contentType = response.headers.get("content-type") || "";
+      let payload = null;
+      if (contentType.indexOf("application/json") !== -1) {
+        try {
+          payload = await response.json();
+        } catch (error) {
+          payload = null;
+        }
+      }
       if (!response.ok) {
-        const message = payload && payload.error ? payload.error : "Request failed";
+        const message = payload && payload.error
+          ? payload.error
+          : "HTTP " + response.status + " " + response.statusText;
         throw new Error(message);
+      }
+      if (payload == null) {
+        throw new Error("HTTP " + response.status + " " + response.statusText);
       }
       return payload;
     }

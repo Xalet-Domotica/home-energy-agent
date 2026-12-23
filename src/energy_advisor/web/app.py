@@ -8,8 +8,12 @@ of history again.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import re
 import threading
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import escape
@@ -45,6 +49,8 @@ Language = Literal["en", "es"]
 _SECRET_ENV_VARS = ("HA_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 _INDEX_PATH = Path(__file__).with_name("index.html")
 _MAX_QUESTION_CHARS = 4000
+_INGRESS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+_LOGGER = logging.getLogger(__name__)
 _RUNTIME_ERRORS = (
     HomeAssistantError,
     DiscoveryError,
@@ -244,8 +250,8 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 "anthropic:claude-sonnet-4-5)"
             )
 
-        config, warnings, notes = load_runtime_config(resolved)
-        source = open_source(resolved)
+        config, warnings, notes = await asyncio.to_thread(load_runtime_config, resolved)
+        source = await asyncio.to_thread(open_source, resolved)
         try:
             deps = AdvisorDeps(
                 config=config,
@@ -255,10 +261,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 timezone=resolved.timezone,
             )
             # Fill the cache before any follow-up so later questions reuse it.
-            deps.period_metrics()
-            deps.findings()
-            deps.sensor_health()
-            summary = calculate_energy_summary(deps.hourly_points(), config.tariff)
+            summary = await asyncio.to_thread(_warm_snapshot, deps, config)
             report: EnergyReport | None = None
             if not no_llm:
                 report = await run_analysis(
@@ -272,7 +275,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                     deps=deps,
                 )
         finally:
-            close_source(source)
+            await asyncio.to_thread(close_source, source)
 
         snapshot = AnalysisSnapshot(
             source=source_mode(resolved),
@@ -308,8 +311,6 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 "anthropic:claude-sonnet-4-5)"
             )
         answer = await run_followup(
-            snapshot.deps.config,
-            snapshot.deps.data_source,
             payload.question,
             deps=snapshot.deps,
             report=snapshot.report,
@@ -457,9 +458,11 @@ def safe_ingress_path(value: str | None) -> str:
     if value is None:
         return ""
     cleaned = value.strip()
-    if not cleaned.startswith("/"):
+    if not cleaned.startswith("/") or cleaned.startswith("//"):
         return ""
-    if "://" in cleaned or ".." in cleaned or any(char in cleaned for char in "\"'<> \t\r\n"):
+    if "\\" in cleaned or ".." in cleaned:
+        return ""
+    if _INGRESS_PATH.fullmatch(cleaned) is None:
         return ""
     return cleaned.rstrip("/")
 
@@ -470,13 +473,36 @@ def error_response(exc: BaseException) -> JSONResponse:
         return JSONResponse({"error": "invalid request"}, status_code=422)
     if isinstance(exc, StarletteHTTPException):
         return JSONResponse({"error": public_error(exc)}, status_code=exc.status_code)
-    status = 400 if isinstance(exc, _RUNTIME_ERRORS) else 500
-    return JSONResponse({"error": public_error(exc)}, status_code=status)
+    if isinstance(exc, _RUNTIME_ERRORS):
+        return JSONResponse({"error": public_error(exc)}, status_code=400)
+    _log_unexpected(exc)
+    return JSONResponse({"error": "internal server error"}, status_code=500)
+
+
+def _warm_snapshot(deps: AdvisorDeps, config: AdvisorConfig) -> EnergySummary:
+    """Fetch and cache the analysis window off the event loop."""
+    deps.period_metrics()
+    deps.findings()
+    deps.sensor_health()
+    return calculate_energy_summary(deps.hourly_points(), config.tariff)
+
+
+def _log_unexpected(exc: BaseException) -> None:
+    """Log an unexpected failure with secrets stripped from the traceback."""
+    detail = "".join(traceback.format_exception(exc))
+    _LOGGER.error("unexpected server error: %s", redact_secrets(detail))
 
 
 def public_error(exc: BaseException) -> str:
     """Return an error string that does not include environment secrets."""
-    message = str(exc).strip() or exc.__class__.__name__
+    message = redact_secrets(str(exc).strip() or exc.__class__.__name__)
+    if "Traceback" in message:
+        message = message.split("Traceback", 1)[0].strip() or exc.__class__.__name__
+    return message
+
+
+def redact_secrets(message: str) -> str:
+    """Replace environment secrets in ``message`` with ``[REDACTED]``."""
     secrets = [
         value
         for name in _SECRET_ENV_VARS
@@ -484,8 +510,6 @@ def public_error(exc: BaseException) -> str:
     ]
     for secret in sorted(secrets, key=len, reverse=True):
         message = message.replace(secret, "[REDACTED]")
-    if "Traceback" in message:
-        message = message.split("Traceback", 1)[0].strip() or exc.__class__.__name__
     return message
 
 

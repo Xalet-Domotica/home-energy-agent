@@ -341,6 +341,16 @@ def test_ask_happy_path_reuses_cached_snapshot(monkeypatch: pytest.MonkeyPatch) 
     assert "Cached import" in payload["answer"]
     assert source.hourly_calls == 1
     assert source.status_calls == 1
+    spanish = client.post(
+        "/api/ask",
+        json={"question": "How much did we import?", "language": "es"},
+    )
+    assert spanish.status_code == 200
+    assert spanish.json()["language"] == "es"
+    english = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert english.status_code == 200
+    assert english.json()["language"] == "en"
+    assert source.hourly_calls == 1
 
 
 def test_ask_without_snapshot_is_an_error() -> None:
@@ -397,6 +407,12 @@ def test_xss_payload_is_not_executed_by_the_ui() -> None:
     assert sneaky.status_code == 200
     assert "<script>alert(1)</script>" not in sneaky.text
     assert safe_ingress_path('"><script>alert(1)</script>') == ""
+    for payload in ("//evil.com", "/\\evil.com", "/foo?x=1", "/foo#bar"):
+        assert safe_ingress_path(payload) == ""
+        injected = client.get("/", headers={"X-Ingress-Path": payload})
+        assert injected.status_code == 200
+        assert "evil.com" not in injected.text
+        assert 'base href="./"' in injected.text
 
 
 def test_secret_redaction_in_error_responses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -429,7 +445,8 @@ def test_analyze_error_does_not_include_traceback(monkeypatch: pytest.MonkeyPatc
     response = client.post("/api/analyze", json={})
     assert response.status_code == 500
     assert "Traceback" not in response.text
-    assert "secret boom" in response.json()["error"]
+    assert "secret boom" not in response.text
+    assert response.json()["error"] == "internal server error"
 
 
 def test_serve_parser_defaults_and_overrides() -> None:

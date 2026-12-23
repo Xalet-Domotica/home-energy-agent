@@ -23,8 +23,6 @@ from energy_advisor.agent.deps import (
 )
 from energy_advisor.agent.llm import resolve_model
 from energy_advisor.agent.models import EnergyReport
-from energy_advisor.config import AdvisorConfig
-from energy_advisor.ha_client import EnergyDataSource
 
 QA_SYSTEM_PROMPT = """\
 You are a strictly read-only home energy advisor answering a follow-up
@@ -89,8 +87,6 @@ def get_sensor_health(ctx: RunContext[AdvisorDeps]) -> SensorHealth:
 
 
 async def run_followup(
-    config: AdvisorConfig,
-    data_source: EnergyDataSource,
     question: str,
     *,
     deps: AdvisorDeps,
@@ -103,10 +99,10 @@ async def run_followup(
     cleaned = question.strip()
     if not cleaned:
         raise ValueError("question must not be empty")
-    deps.language = language
+    request_deps = deps_for_language(deps, language)
     resolved = resolve_model(model, timeout=timeout)
-    prompt = _followup_prompt(cleaned, deps, report)
-    result = await energy_qa_agent.run(prompt, deps=deps, model=resolved)
+    prompt = _followup_prompt(cleaned, request_deps, report)
+    result = await energy_qa_agent.run(prompt, deps=request_deps, model=resolved)
     answer = result.output.strip()
     if not answer:
         raise ValueError("the advisor returned an empty answer")
@@ -114,8 +110,6 @@ async def run_followup(
 
 
 def run_followup_sync(
-    config: AdvisorConfig,
-    data_source: EnergyDataSource,
     question: str,
     *,
     deps: AdvisorDeps,
@@ -127,8 +121,6 @@ def run_followup_sync(
     """Synchronous wrapper around ``run_followup``."""
     return asyncio.run(
         run_followup(
-            config,
-            data_source,
             question,
             deps=deps,
             report=report,
@@ -137,6 +129,29 @@ def run_followup_sync(
             timeout=timeout,
         )
     )
+
+
+def deps_for_language(deps: AdvisorDeps, language: Literal["en", "es"]) -> AdvisorDeps:
+    """Return a per-request view that shares the cached snapshot.
+
+    The original ``deps`` stays unchanged so concurrent follow-up questions
+    in different languages cannot race on ``language``.
+    """
+    clone = AdvisorDeps(
+        config=deps.config,
+        data_source=deps.data_source,
+        days=deps.days,
+        language=language,
+        end=deps.end,
+        timezone=deps.timezone,
+    )
+    clone._hourly_points = deps._hourly_points
+    clone._statuses = deps._statuses
+    clone._metrics = deps._metrics
+    clone._findings = deps._findings
+    clone._health = deps._health
+    clone._lock = deps._lock
+    return clone
 
 
 def _followup_prompt(question: str, deps: AdvisorDeps, report: EnergyReport | None) -> str:
