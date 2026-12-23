@@ -8,17 +8,24 @@ read from YAML. A Pydantic AI ``Model`` instance, including ``TestModel`` and
 HTTP timeouts default to ``DEFAULT_LLM_TIMEOUT_SECONDS`` and can be overridden
 with ``timeout=`` or ``ENERGY_ADVISOR_TIMEOUT_SECONDS``. Transport retries stay
 on the OpenAI and Anthropic SDK defaults (``max_retries=2``).
+
+``model_capabilities`` is the only place that records provider-family
+differences, such as whether follow-up questions should attach tools.
 """
 
 from __future__ import annotations
 
 import math
 import os
+from dataclasses import dataclass
+from typing import Literal
 
 import httpx2
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -27,6 +34,21 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 60.0
 _OLLAMA_DUMMY_KEY = "ollama"
 _SUPPORTED_PREFIXES = ("ollama", "openai", "anthropic")
 _TIMEOUT_ENV = "ENERGY_ADVISOR_TIMEOUT_SECONDS"
+
+ProviderName = Literal["ollama", "openai", "anthropic", "passthrough"]
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Provider-family behaviour the harness may rely on.
+
+    ``qa_uses_tools`` is false for local Ollama models. Smaller Ollama
+    families often emit raw tool-call JSON as text, so follow-up questions
+    receive the deterministic snapshot in the prompt instead.
+    """
+
+    provider: ProviderName
+    qa_uses_tools: bool
 
 
 def resolve_model(
@@ -69,15 +91,52 @@ def resolve_model(
         raise ValueError(f"model name {spec!r} is missing the model id after '{prefix}:'")
 
     if prefix == "ollama":
-        return _ollama_model(model_id, timeout_seconds)
+        return _stamp_provider(_ollama_model(model_id, timeout_seconds), "ollama")
     if prefix == "openai":
-        return _openai_model(model_id, timeout_seconds)
+        return _stamp_provider(_openai_model(model_id, timeout_seconds), "openai")
     if prefix == "anthropic":
-        return _anthropic_model(model_id, timeout_seconds)
+        return _stamp_provider(_anthropic_model(model_id, timeout_seconds), "anthropic")
     raise ValueError(
         f"unsupported provider prefix {prefix!r} in {spec!r}: "
         f"supported prefixes are {', '.join(_SUPPORTED_PREFIXES)}"
     )
+
+
+def model_capabilities(
+    model_name: str | Model | None = None,
+    *,
+    resolved: Model | None = None,
+) -> ModelCapabilities:
+    """Return capability flags for a model spec or an already resolved model.
+
+    Offline ``FunctionModel`` and ``TestModel`` doubles keep tool calling so
+    existing tests stay on the cloud-style path even when the caller passed
+    an ``ollama:`` name. A real Ollama transport disables tools for ``/api/ask``.
+    """
+    if resolved is not None and _is_test_double(resolved):
+        return ModelCapabilities(provider="passthrough", qa_uses_tools=True)
+    if isinstance(model_name, Model) and _is_test_double(model_name):
+        return ModelCapabilities(provider="passthrough", qa_uses_tools=True)
+
+    if isinstance(model_name, str):
+        provider = _provider_from_spec(model_name)
+    elif resolved is not None:
+        provider = _provider_from_resolved(resolved)
+    elif isinstance(model_name, Model):
+        provider = _provider_from_resolved(model_name)
+    else:
+        provider = _provider_from_spec(None)
+    if provider is None and resolved is not None:
+        provider = _provider_from_resolved(resolved)
+    if provider is None:
+        provider = "passthrough"
+    qa_uses_tools = provider != "ollama"
+    override = _qa_mode_override()
+    if override == "tools":
+        qa_uses_tools = True
+    elif override == "context":
+        qa_uses_tools = False
+    return ModelCapabilities(provider=provider, qa_uses_tools=qa_uses_tools)
 
 
 def resolve_timeout(timeout: float | None = None) -> float:
@@ -156,3 +215,55 @@ def _require_env_key(variable: str, provider: str) -> str:
             f"{variable} is required for {provider} models and is not read from config YAML"
         )
     return value
+
+
+_PROVIDER_ATTR = "_energy_advisor_provider"
+_QA_MODE_ENV = "ENERGY_ADVISOR_QA_MODE"
+
+
+def _stamp_provider(model: Model, provider: ProviderName) -> Model:
+    """Record the provider chosen by ``resolve_model`` on the transport object."""
+    object.__setattr__(model, _PROVIDER_ATTR, provider)
+    return model
+
+
+def _qa_mode_override() -> str | None:
+    raw = os.environ.get(_QA_MODE_ENV, "").strip().lower()
+    if not raw:
+        return None
+    if raw not in {"tools", "context"}:
+        raise ValueError(f"{_QA_MODE_ENV} must be 'tools' or 'context', got {raw!r}")
+    return raw
+
+
+def _is_test_double(model: Model) -> bool:
+    return isinstance(model, (FunctionModel, TestModel))
+
+
+def _provider_from_spec(model_name: str | Model | None) -> ProviderName | None:
+    raw = model_name if isinstance(model_name, str) else os.environ.get("ENERGY_ADVISOR_MODEL")
+    if raw is None or not str(raw).strip() or ":" not in str(raw):
+        return None
+    prefix = str(raw).strip().partition(":")[0].strip().lower()
+    if prefix in _SUPPORTED_PREFIXES:
+        return prefix  # type: ignore[return-value]
+    return None
+
+
+def _provider_from_resolved(model: Model) -> ProviderName | None:
+    if _is_test_double(model):
+        return "passthrough"
+    stamped = getattr(model, _PROVIDER_ATTR, None)
+    if stamped in _SUPPORTED_PREFIXES:
+        return stamped  # type: ignore[return-value]
+    base_url = str(getattr(model, "base_url", "") or "").rstrip("/")
+    if not base_url:
+        return None
+    configured = (os.environ.get("OLLAMA_BASE_URL", "").strip() or DEFAULT_OLLAMA_BASE_URL).rstrip(
+        "/"
+    )
+    if base_url == configured:
+        return "ollama"
+    if "openai.com" in base_url:
+        return "openai"
+    return None
