@@ -26,8 +26,8 @@ Milestone 2 is the read-only data layer and the deterministic detectors:
 
 Milestone 3 is the read-only language-model advisor:
 
-- `energy_advisor.agent` — the engine builds the frozen `EnergyReport`. A Pydantic AI agent writes only the summary. If that call fails or returns a blank summary, the engine wording stays
-- `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key. HTTP calls time out after 60 seconds unless `timeout=` or `ENERGY_ADVISOR_TIMEOUT_SECONDS` sets another positive value.
+- `energy_advisor.agent` — the engine builds the frozen `EnergyReport`. A model-agnostic harness asks the model only for a plain-prose summary. If that call fails, returns a blank summary, or emits JSON, the engine wording stays
+- `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key. HTTP calls time out after 60 seconds unless `timeout=` or `ENERGY_ADVISOR_TIMEOUT_SECONDS` sets another positive value. Follow-up questions on Ollama receive the deterministic snapshot in the prompt; cloud models keep the read-only tools.
 - Live analysis buckets hours in the tariff timezone. Pass `timezone="Europe/Madrid"` to `run_analysis`, or set `ENERGY_ADVISOR_TIMEZONE`. The host clock is only the fallback.
 
 Milestone 4 is Inspect AI evals for that advisor:
@@ -180,7 +180,7 @@ docker run --rm \
 
 1. **Engine** — validated config and deterministic kWh/€ calculations. *(done)*
 2. **Home Assistant reader** — read-only HTTP client, demo data, and anomaly detectors. *(done)*
-3. **LLM advisor** — a Pydantic AI layer that explains the summary and suggests what to look at. No arithmetic in the model. *(done)*
+3. **LLM advisor** — a Pydantic AI harness that explains the summary and suggests what to look at. No arithmetic in the model. Raw JSON never reaches the user. *(done)*
 4. **Evals** — Inspect AI checks for the advisor, wired into CI. *(done)*
 5. **CLI and packaging** — load a config, pull a date window, print the summary, and ship a Docker image. *(done)*
 6. **Local web UI** — `energy-advisor serve` on port 8099, Ingress-ready. *(this release)*

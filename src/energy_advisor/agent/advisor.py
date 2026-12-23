@@ -1,50 +1,35 @@
 """Read-only Pydantic AI advisor.
 
 The engine builds the report: totals, findings, and data gaps. The model
-writes only the summary. A failed or empty model call keeps the engine
-summary, so every supported model can fail without hiding the figures.
+writes only the summary. A failed, empty, or structured model reply keeps
+the engine summary, so every supported model can fail without hiding the
+figures or leaking raw JSON.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Literal
 
-from pydantic_ai import Agent, RunContext
 from pydantic_ai.models import Model
 
 from energy_advisor.agent.deps import AdvisorDeps, FindingView, PeriodMetrics, SensorHealth
+from energy_advisor.agent.harness import (
+    energy_advisor_agent,
+    summary_prompt,
+    write_report_summary,
+)
 from energy_advisor.agent.llm import resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig
 from energy_advisor.ha_client import EnergyDataSource
 
-_LOGGER = logging.getLogger(__name__)
-
-SUMMARY_SYSTEM_PROMPT = """\
-You write a short read-only summary of one already computed home-energy report.
-The figures in the user message are final. Do not invent kilowatt-hours, euros,
-or savings. Do not claim that a device was controlled or that a Home Assistant
-service was called. Write two to four sentences.
-"""
-
-energy_advisor_agent: Agent[AdvisorDeps, str] = Agent(
-    None,
-    deps_type=AdvisorDeps,
-    output_type=str,
-    system_prompt=SUMMARY_SYSTEM_PROMPT,
-    defer_model_check=True,
-    name="energy_advisor",
-)
-
-
-@energy_advisor_agent.instructions
-def language_instruction(ctx: RunContext[AdvisorDeps]) -> str:
-    """Ask for Spanish only when the caller requested it."""
-    if ctx.deps.language == "es":
-        return "Write the summary in Spanish. Keep numbers and entity ids unchanged."
-    return "Write the summary in English. Keep numbers and entity ids unchanged."
+__all__ = [
+    "build_engine_report",
+    "energy_advisor_agent",
+    "run_analysis",
+    "run_analysis_sync",
+]
 
 
 def build_engine_report(
@@ -164,28 +149,6 @@ def _safe_sensor_state(state: str) -> str:
     return "unavailable"
 
 
-def _summary_prompt(report: EnergyReport, *, caller_prompt: str | None) -> str:
-    lines = [
-        "Write the summary for this engine report.",
-        f"Period days: {report.period_days}",
-        f"Net cost EUR: {report.total_cost_eur}",
-        f"Import kWh: {report.total_import_kwh}",
-        f"Export kWh: {report.total_export_kwh}",
-        f"Self-consumption percent: {report.self_consumption_pct}",
-        "Findings:",
-    ]
-    if not report.recommendations:
-        lines.append("- none")
-    for item in report.recommendations:
-        lines.append(
-            f"- {item.finding_type}: {item.title}; savings EUR {item.estimated_savings_eur}"
-        )
-    if caller_prompt:
-        lines.append("Additional instructions:")
-        lines.append(caller_prompt)
-    return "\n".join(lines)
-
-
 async def run_analysis(
     config: AdvisorConfig,
     data_source: EnergyDataSource,
@@ -203,8 +166,8 @@ async def run_analysis(
     ``prompt`` is appended when an eval scenario needs to send extra
     instructions, including untrusted text. ``timeout`` is the LLM HTTP
     timeout in seconds. ``deps`` reuses a prepared dependency object,
-    including any cached hourly series. A model error or blank summary
-    leaves the engine wording in place.
+    including any cached hourly series. A model error, blank summary, or
+    structured reply leaves the engine wording in place.
     """
     if deps is None:
         deps = AdvisorDeps(
@@ -222,20 +185,11 @@ async def run_analysis(
         language=language,
         grid_import=deps.config.entities.grid_import,
     )
-    user_prompt = _summary_prompt(report, caller_prompt=prompt)
-    try:
-        result = await energy_advisor_agent.run(user_prompt, deps=deps, model=resolved)
-    except Exception as exc:
-        _LOGGER.warning(
-            "energy advisor summary failed (%s); keeping the engine wording",
-            type(exc).__name__,
-        )
+    user_prompt = summary_prompt(report, caller_prompt=prompt)
+    summary = await write_report_summary(user_prompt, deps=deps, model=resolved)
+    if summary is None:
         return report
-    text = result.output.strip()
-    if not text:
-        _LOGGER.info("energy advisor summary was blank; keeping the engine wording")
-        return report
-    return report.model_copy(update={"summary": text})
+    return report.model_copy(update={"summary": summary})
 
 
 def run_analysis_sync(

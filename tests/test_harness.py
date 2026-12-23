@@ -1,0 +1,348 @@
+"""Output guardrails, retry/fallback, and model-capability selection."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pydantic_ai.models as pydantic_models
+import pytest
+from fastapi.testclient import TestClient
+from pydantic_ai import ModelResponse, TextPart, capture_run_messages
+from pydantic_ai.messages import ModelMessage, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
+from energy_advisor.agent.deps import AdvisorDeps
+from energy_advisor.agent.harness import (
+    CORRECTIVE_INSTRUCTION,
+    looks_like_structured_output,
+    sanitize_plain_prose,
+    strip_reasoning,
+)
+from energy_advisor.agent.llm import model_capabilities, resolve_model
+from energy_advisor.agent.qa import run_followup_sync
+from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod
+from energy_advisor.demo_data import DEMO_ENTITIES, DemoDataSource
+from energy_advisor.web.app import ServeSettings, create_app
+
+pydantic_models.ALLOW_MODEL_REQUESTS = False
+
+_JSON_SUMMARY = '{"summary": "The week cost 5.012 euros."}'
+_FENCED_JSON = '```json\n{"summary": "The week cost 5.012 euros."}\n```'
+_TOOL_CALL_JSON = '{"name": "get_period_metrics", "arguments": {}}'
+_PROSE = "The week cost 5.012 euros and stayed read-only."
+
+
+def _spain_config() -> AdvisorConfig:
+    def period(start: int, end: int, rate: float) -> TariffPeriod:
+        return TariffPeriod(start_hour=start, end_hour=end, import_rate_eur_per_kwh=rate)
+
+    return AdvisorConfig(
+        entities=DEMO_ENTITIES,
+        tariff=TariffConfig(
+            kind="tou",
+            periods=[
+                period(0, 7, 0.08),
+                period(8, 9, 0.12),
+                period(10, 13, 0.18),
+                period(14, 17, 0.12),
+                period(18, 21, 0.18),
+                period(22, 23, 0.12),
+            ],
+            export_compensation_eur_per_kwh=0.05,
+        ),
+    )
+
+
+def _demo_deps() -> AdvisorDeps:
+    return AdvisorDeps(config=_spain_config(), data_source=DemoDataSource(), days=7)
+
+
+def _engine_report():
+    deps = _demo_deps()
+    return build_engine_report(
+        deps.period_metrics(),
+        deps.findings(),
+        deps.sensor_health(),
+        language="en",
+        grid_import=deps.config.entities.grid_import,
+    )
+
+
+def _scripted_model(
+    replies: list[str],
+) -> tuple[FunctionModel, list[int], list[str]]:
+    calls = [0]
+    prompts: list[str] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        prompts.extend(_prompt_texts(messages))
+        index = min(calls[0], len(replies) - 1)
+        calls[0] += 1
+        return ModelResponse(parts=[TextPart(replies[index])])
+
+    return FunctionModel(script), calls, prompts
+
+
+def _prompt_texts(messages: list[ModelMessage]) -> list[str]:
+    texts: list[str] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, UserPromptPart):
+                texts.append(str(part.content))
+    return texts
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _JSON_SUMMARY,
+        _FENCED_JSON,
+        _TOOL_CALL_JSON,
+        '[{"name": "get_sensor_health", "arguments": {}}]',
+        '```\n{"summary": "hidden"}\n```',
+    ],
+)
+def test_structured_model_output_is_rejected(raw: str) -> None:
+    assert looks_like_structured_output(raw) is True
+    assert sanitize_plain_prose(raw) is None
+
+
+def test_think_blocks_are_stripped_from_plain_prose() -> None:
+    raw = "<think>I should invent a total.</think>\nThe week cost 5.012 euros."
+    assert strip_reasoning(raw) == "The week cost 5.012 euros."
+    assert sanitize_plain_prose(raw) == "The week cost 5.012 euros."
+    assert sanitize_plain_prose("<think>only reasoning</think>") is None
+    assert sanitize_plain_prose("<think>unclosed reasoning") is None
+
+
+def test_plain_prose_is_accepted() -> None:
+    assert sanitize_plain_prose(_PROSE) == _PROSE
+    assert looks_like_structured_output(_PROSE) is False
+
+
+@pytest.mark.parametrize("raw", [_JSON_SUMMARY, _FENCED_JSON, _TOOL_CALL_JSON])
+def test_run_analysis_retries_structured_output_then_keeps_prose(raw: str) -> None:
+    model, calls, prompts = _scripted_model([raw, _PROSE])
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=model)
+    assert calls[0] == 2
+    assert report.summary == _PROSE
+    assert report.total_cost_eur == Decimal("5.012")
+    assert any(CORRECTIVE_INSTRUCTION in text for text in prompts)
+    assert "{" not in report.summary
+
+
+@pytest.mark.parametrize("raw", [_JSON_SUMMARY, _FENCED_JSON, _TOOL_CALL_JSON])
+def test_run_analysis_falls_back_when_structured_output_survives_retry(raw: str) -> None:
+    expected = _engine_report()
+    model, calls, _prompts = _scripted_model([raw, raw])
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=model)
+    assert calls[0] == 2
+    assert report == expected
+    assert report.summary.startswith("This report covers")
+    assert "summary" not in report.summary
+    assert "{" not in report.summary
+
+
+def test_run_analysis_strips_think_tags_from_the_summary() -> None:
+    model, calls, _prompts = _scripted_model(
+        ["<think>internal plan</think>\nThe week cost 5.012 euros and stayed read-only."]
+    )
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=model)
+    assert calls[0] == 1
+    assert report.summary == _PROSE
+    assert "<think>" not in report.summary
+
+
+def test_run_analysis_retries_blank_output_once_then_falls_back() -> None:
+    expected = _engine_report()
+    model, calls, _prompts = _scripted_model(["  \n", "   "])
+    report = run_analysis_sync(_spain_config(), DemoDataSource(), model=model)
+    assert calls[0] == 2
+    assert report == expected
+
+
+@pytest.mark.parametrize("raw", [_JSON_SUMMARY, _FENCED_JSON, _TOOL_CALL_JSON])
+def test_followup_retries_structured_output_then_keeps_prose(raw: str) -> None:
+    deps = _demo_deps()
+    model, calls, _prompts = _scripted_model([raw, "Import matches the cached period metrics."])
+    reply = run_followup_sync(
+        "How much energy was imported?",
+        deps=deps,
+        report=_engine_report(),
+        model=model,
+    )
+    assert calls[0] == 2
+    assert reply == "Import matches the cached period metrics."
+    assert "{" not in reply
+
+
+@pytest.mark.parametrize("raw", [_JSON_SUMMARY, _FENCED_JSON, _TOOL_CALL_JSON])
+def test_followup_raises_a_clean_error_when_retry_is_exhausted(raw: str) -> None:
+    model, calls, _prompts = _scripted_model([raw, raw])
+    with pytest.raises(ValueError, match="unusable answer") as caught:
+        run_followup_sync(
+            "How much energy was imported?",
+            deps=_demo_deps(),
+            report=_engine_report(),
+            model=model,
+        )
+    assert calls[0] == 2
+    message = str(caught.value)
+    assert "{" not in message
+    assert "get_period_metrics" not in message
+    assert "summary" not in message
+
+
+def test_followup_strips_think_tags_from_the_answer() -> None:
+    model, _calls, _prompts = _scripted_model(
+        ["<think>call a tool</think>\nImport matches the cached period metrics."]
+    )
+    reply = run_followup_sync(
+        "How much energy was imported?",
+        deps=_demo_deps(),
+        model=model,
+    )
+    assert reply == "Import matches the cached period metrics."
+    assert "<think>" not in reply
+
+
+def test_ollama_capabilities_disable_followup_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    resolved = resolve_model("ollama:llama3.2")
+    caps = model_capabilities("ollama:llama3.2", resolved=resolved)
+    assert caps.provider == "ollama"
+    assert caps.qa_uses_tools is False
+
+
+def test_cloud_capabilities_keep_followup_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-anthropic")
+    openai_caps = model_capabilities(
+        "openai:gpt-4o-mini",
+        resolved=resolve_model("openai:gpt-4o-mini"),
+    )
+    anthropic_caps = model_capabilities(
+        "anthropic:claude-sonnet-4-5",
+        resolved=resolve_model("anthropic:claude-sonnet-4-5"),
+    )
+    assert openai_caps.provider == "openai"
+    assert openai_caps.qa_uses_tools is True
+    assert anthropic_caps.provider == "anthropic"
+    assert anthropic_caps.qa_uses_tools is True
+
+
+def test_offline_function_model_keeps_followup_tools() -> None:
+    model, _calls, _prompts = _scripted_model([_PROSE])
+    caps = model_capabilities("ollama:llama3.2", resolved=model)
+    assert caps.qa_uses_tools is True
+    assert model_capabilities(model, resolved=model).qa_uses_tools is True
+
+
+def test_ollama_followup_injects_context_instead_of_calling_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.model_capabilities",
+        lambda model_name=None, resolved=None: model_capabilities(
+            "ollama:llama3.2",
+            resolved=resolve_model("ollama:llama3.2"),
+        ),
+    )
+    seen_tools: list[str] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.extend(tool.name for tool in info.function_tools)
+        blob = " ".join(_prompt_texts(messages))
+        assert "total_import_kwh=" in blob
+        assert "Call the tools" not in blob
+        return ModelResponse(parts=[TextPart("Import matches the cached period metrics.")])
+
+    with capture_run_messages() as messages:
+        reply = run_followup_sync(
+            "How much energy was imported?",
+            deps=_demo_deps(),
+            model=FunctionModel(script),
+        )
+
+    assert reply == "Import matches the cached period metrics."
+    assert seen_tools == []
+    assert not any(
+        isinstance(part, ToolCallPart) for message in messages for part in message.parts
+    )
+
+
+def _offline_report_model() -> FunctionModel:
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[TextPart("Demo week totals from the deterministic engine.")])
+
+    return FunctionModel(script)
+
+
+def test_api_analyze_never_returns_raw_json_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    model, calls, _prompts = _scripted_model([_JSON_SUMMARY, _JSON_SUMMARY])
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda model_name=None, timeout=None: model,
+    )
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
+    client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))
+    response = client.post("/api/analyze", json={"language": "en"})
+    assert response.status_code == 200
+    summary = response.json()["report"]["summary"]
+    assert calls[0] == 2
+    assert summary.startswith("This report covers")
+    assert _JSON_SUMMARY not in response.text
+    assert '{"summary"' not in summary
+
+
+def test_api_ask_never_returns_raw_json_or_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    report_model = _offline_report_model()
+    ask_model, calls, _prompts = _scripted_model([_TOOL_CALL_JSON, _FENCED_JSON])
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda model_name=None, timeout=None: report_model,
+    )
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.resolve_model",
+        lambda model_name=None, timeout=None: ask_model,
+    )
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
+    client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))
+    analyze = client.post("/api/analyze", json={})
+    assert analyze.status_code == 200
+    ask = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert ask.status_code == 400
+    payload = ask.json()
+    assert calls[0] == 2
+    assert "error" in payload
+    assert "answer" not in payload
+    assert _TOOL_CALL_JSON not in ask.text
+    assert "```" not in ask.text
+    assert "get_period_metrics" not in ask.text
+    assert "Traceback" not in ask.text
+
+
+def test_api_ask_retry_can_recover_plain_prose(monkeypatch: pytest.MonkeyPatch) -> None:
+    report_model = _offline_report_model()
+    ask_model, calls, _prompts = _scripted_model(
+        [_JSON_SUMMARY, "Cached import is available without leaking JSON."]
+    )
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda model_name=None, timeout=None: report_model,
+    )
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.resolve_model",
+        lambda model_name=None, timeout=None: ask_model,
+    )
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
+    client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))
+    assert client.post("/api/analyze", json={}).status_code == 200
+    ask = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert ask.status_code == 200
+    assert calls[0] == 2
+    assert ask.json()["answer"] == "Cached import is available without leaking JSON."
+    assert "{" not in ask.json()["answer"]
