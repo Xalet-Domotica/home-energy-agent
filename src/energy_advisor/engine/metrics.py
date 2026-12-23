@@ -40,6 +40,10 @@ class HourlyEnergyPoint(BaseModel):
     ``timestamp.hour`` selects the time-of-use rate; convert to local time
     before building the point. ``battery_soc_pct`` is carried for later
     advice and is not part of the cost summary.
+
+    ``import_price_per_kwh`` and ``export_price_per_kwh`` are filled for a
+    ``kind="sensor"`` tariff. ``None`` means that hour had no usable price.
+    It is not zero. Flat and time-of-use runs leave both fields unset.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -50,6 +54,8 @@ class HourlyEnergyPoint(BaseModel):
     solar_production_kwh: float | None = Field(default=None, ge=0)
     battery_soc_pct: float | None = Field(default=None, ge=0, le=100)
     ev_charge_kwh: float | None = Field(default=None, ge=0)
+    import_price_per_kwh: Decimal | None = None
+    export_price_per_kwh: Decimal | None = None
 
 
 class EnergySummary(BaseModel):
@@ -69,11 +75,12 @@ class EnergySummary(BaseModel):
     solar_kwh: float | None = Field(ge=0)
     ev_charge_kwh: float | None = Field(ge=0)
     self_consumption_ratio: float | None
-    import_cost_eur: float = Field(ge=0)
+    import_cost_eur: float
     export_credit_eur: float = Field(ge=0)
     net_energy_cost_eur: float
     points_count: int = Field(ge=0)
     missing_import_hours: int = Field(ge=0)
+    missing_price_hours: int = Field(default=0, ge=0)
 
 
 def calculate_energy_summary(
@@ -87,18 +94,31 @@ def calculate_energy_summary(
     energy times ``export_compensation_eur_per_kwh``. When
     ``cap_export_credit_at_import_cost`` is set, that credit is limited to
     the import cost. Net cost is import cost minus export credit.
+
+    A ``kind="sensor"`` tariff prices each hour from the point's
+    ``import_price_per_kwh`` (and ``export_price_per_kwh`` when an export
+    price sensor is configured). A missing price is not treated as zero:
+    that hour's energy still counts, its euros do not, and
+    ``missing_price_hours`` increases.
     """
     import_kwh = _ZERO
     import_cost = _ZERO
     missing_import_hours = 0
+    missing_price_stamps: set[datetime] = set()
+    sensor = tariff.kind == "sensor"
 
     for point in points:
         if point.grid_import_kwh is None:
             missing_import_hours += 1
+            if sensor and point.import_price_per_kwh is None:
+                missing_price_stamps.add(point.timestamp)
             continue
         kwh = _decimal(point.grid_import_kwh)
-        rate = _decimal(tariff.import_rate_for_hour(point.timestamp.hour))
+        rate = _import_rate(point, tariff)
         import_kwh += kwh
+        if rate is None:
+            missing_price_stamps.add(point.timestamp)
+            continue
         import_cost += kwh * rate
 
     export_kwh = _sum_present(points, lambda point: point.grid_export_kwh)
@@ -106,11 +126,7 @@ def calculate_energy_summary(
     ev_kwh = _sum_present(points, lambda point: point.ev_charge_kwh)
 
     import_cost_eur = _round(import_cost, _MONEY)
-    if export_kwh is None:
-        export_credit = _ZERO
-    else:
-        compensation = _decimal(tariff.export_compensation_eur_per_kwh)
-        export_credit = _round(export_kwh * compensation, _MONEY)
+    export_credit = _export_credit(points, tariff, export_kwh, missing_price_stamps)
     if tariff.cap_export_credit_at_import_cost and export_credit > import_cost_eur:
         export_credit = import_cost_eur
 
@@ -125,7 +141,39 @@ def calculate_energy_summary(
         net_energy_cost_eur=_as_float(_round(import_cost_eur - export_credit, _MONEY)),
         points_count=len(points),
         missing_import_hours=missing_import_hours,
+        missing_price_hours=len(missing_price_stamps),
     )
+
+
+def _import_rate(point: HourlyEnergyPoint, tariff: TariffConfig) -> Decimal | None:
+    if tariff.kind == "sensor":
+        return point.import_price_per_kwh
+    return _decimal(tariff.import_rate_for_hour(point.timestamp.hour))
+
+
+def _export_credit(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+    export_kwh: Decimal | None,
+    missing_price_stamps: set[datetime],
+) -> Decimal:
+    if export_kwh is None:
+        return _ZERO
+    if tariff.kind != "sensor" or tariff.export_price_entity is None:
+        compensation = _decimal(tariff.export_compensation_eur_per_kwh)
+        return _round(export_kwh * compensation, _MONEY)
+
+    credit = _ZERO
+    for point in points:
+        exported = point.grid_export_kwh
+        if exported is None:
+            continue
+        rate = point.export_price_per_kwh
+        if rate is None:
+            missing_price_stamps.add(point.timestamp)
+            continue
+        credit += _decimal(exported) * rate
+    return _round(credit, _MONEY)
 
 
 def _sum_present(

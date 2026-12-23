@@ -431,3 +431,27 @@ def test_demo_week_findings_match_the_scripted_issues() -> None:
         "highest_import_rate_eur_per_kwh": 0.18,
     }
     assert surplus.estimated_impact_eur == 1.17
+
+
+def test_sensor_price_gaps_are_reported() -> None:
+    from decimal import Decimal
+
+    tariff = TariffConfig(kind="sensor", import_price_entity="sensor.electricity_price")
+    points = [
+        HourlyEnergyPoint(
+            timestamp=datetime(2026, 6, 15, 0),
+            grid_import_kwh=1,
+            import_price_per_kwh=Decimal("0.18"),
+        ),
+        HourlyEnergyPoint(
+            timestamp=datetime(2026, 6, 15, 1),
+            grid_import_kwh=1,
+            import_price_per_kwh=None,
+        ),
+    ]
+    findings = detect_findings(points, tariff)
+    gap = next(finding for finding in findings if finding.code == "price_data_gaps")
+    assert gap.severity == "high"
+    assert gap.evidence["entity_id"] == "sensor.electricity_price"
+    assert gap.evidence["missing_hours"] == 1
+    assert gap.estimated_impact_eur is None

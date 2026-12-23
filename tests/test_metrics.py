@@ -1,6 +1,7 @@
 """Deterministic hourly energy and cost totals."""
 
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -172,3 +173,114 @@ def test_empty_input_is_a_zero_import_window() -> None:
 def test_negative_energy_is_rejected() -> None:
     with pytest.raises(ValidationError):
         _point(0, grid_import_kwh=-1)
+
+
+def _sensor(*, export_entity: str | None = None, export_rate: float = 0.05, cap: bool = True):
+    return TariffConfig(
+        kind="sensor",
+        import_price_entity="sensor.electricity_price",
+        export_price_entity=export_entity,
+        export_compensation_eur_per_kwh=export_rate,
+        cap_export_credit_at_import_cost=cap,
+    )
+
+
+def test_sensor_tariff_prices_each_hour_from_the_point() -> None:
+    summary = calculate_energy_summary(
+        [
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 10),
+                grid_import_kwh=2,
+                grid_export_kwh=1,
+                import_price_per_kwh=Decimal("0.20"),
+            ),
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 11),
+                grid_import_kwh=3,
+                grid_export_kwh=4,
+                import_price_per_kwh=Decimal("0.10"),
+            ),
+        ],
+        _sensor(export_rate=0.05),
+    )
+
+    assert summary.import_kwh == 5
+    assert summary.import_cost_eur == 0.7  # 2*0.20 + 3*0.10
+    assert summary.export_kwh == 5
+    assert summary.export_credit_eur == 0.25
+    assert summary.net_energy_cost_eur == 0.45
+    assert summary.missing_price_hours == 0
+
+
+def test_sensor_export_price_entity_uses_hourly_export_prices() -> None:
+    summary = calculate_energy_summary(
+        [
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 10),
+                grid_import_kwh=1,
+                grid_export_kwh=2,
+                import_price_per_kwh=Decimal("0.30"),
+                export_price_per_kwh=Decimal("0.08"),
+            ),
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 11),
+                grid_import_kwh=1,
+                grid_export_kwh=2,
+                import_price_per_kwh=Decimal("0.30"),
+                export_price_per_kwh=Decimal("0.12"),
+            ),
+        ],
+        _sensor(export_entity="sensor.export_price", export_rate=0.01, cap=False),
+    )
+
+    assert summary.export_credit_eur == 0.4  # 2*0.08 + 2*0.12, not the 0.01 fallback
+    assert summary.import_cost_eur == 0.6
+
+
+def test_sensor_missing_price_is_a_gap_not_zero() -> None:
+    summary = calculate_energy_summary(
+        [
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 10),
+                grid_import_kwh=2,
+                grid_export_kwh=1,
+                import_price_per_kwh=Decimal("0.20"),
+                export_price_per_kwh=Decimal("0.05"),
+            ),
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 11),
+                grid_import_kwh=4,
+                grid_export_kwh=3,
+                import_price_per_kwh=None,
+                export_price_per_kwh=None,
+            ),
+        ],
+        _sensor(export_entity="sensor.export_price", cap=False),
+    )
+
+    assert summary.import_kwh == 6
+    assert summary.import_cost_eur == 0.4  # hour 11 is omitted, not priced at 0
+    assert summary.export_kwh == 4
+    assert summary.export_credit_eur == 0.05
+    assert summary.missing_price_hours == 1
+    assert summary.missing_import_hours == 0
+
+
+def test_sensor_export_credit_cap_still_applies() -> None:
+    points = [
+        HourlyEnergyPoint(
+            timestamp=datetime(2026, 6, 15, 11),
+            grid_import_kwh=1,
+            grid_export_kwh=10,
+            import_price_per_kwh=Decimal("0.20"),
+        )
+    ]
+
+    capped = calculate_energy_summary(points, _sensor(export_rate=0.10, cap=True))
+    assert capped.import_cost_eur == 0.2
+    assert capped.export_credit_eur == 0.2
+    assert capped.net_energy_cost_eur == 0
+
+    uncapped = calculate_energy_summary(points, _sensor(export_rate=0.10, cap=False))
+    assert uncapped.export_credit_eur == 1
+    assert uncapped.net_energy_cost_eur == -0.8

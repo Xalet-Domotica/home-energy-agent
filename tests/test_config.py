@@ -139,6 +139,79 @@ def test_period_rejects_a_negative_rate() -> None:
         TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=-0.05)
 
 
+def test_sensor_tariff_loads_from_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """
+entities:
+  grid_import: sensor.grid_import_kwh
+  grid_export: sensor.grid_export_kwh
+tariff:
+  kind: sensor
+  import_price_entity: sensor.electricity_price
+  export_price_entity: sensor.export_price
+  export_compensation_eur_per_kwh: 0.04
+  cap_export_credit_at_import_cost: true
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.tariff.kind == "sensor"
+    assert config.tariff.import_price_entity == "sensor.electricity_price"
+    assert config.tariff.export_price_entity == "sensor.export_price"
+    assert config.tariff.export_compensation_eur_per_kwh == 0.04
+    assert config.tariff.price_entity_ids() == (
+        "sensor.electricity_price",
+        "sensor.export_price",
+    )
+
+
+def test_sensor_tariff_allows_omitted_export_price_entity() -> None:
+    tariff = TariffConfig(kind="sensor", import_price_entity="sensor.electricity_price")
+
+    assert tariff.export_price_entity is None
+    assert tariff.export_compensation_eur_per_kwh == 0
+    with pytest.raises(ValueError, match="price sensor"):
+        tariff.import_rate_for_hour(10)
+
+
+def test_sensor_tariff_requires_import_price_entity() -> None:
+    with pytest.raises(ValidationError, match="import_price_entity"):
+        TariffConfig(kind="sensor")
+
+
+def test_sensor_tariff_rejects_flat_and_tou_fields() -> None:
+    with pytest.raises(ValidationError, match="does not use import_rate_eur_per_kwh"):
+        TariffConfig(
+            kind="sensor",
+            import_price_entity="sensor.electricity_price",
+            import_rate_eur_per_kwh=0.18,
+        )
+    with pytest.raises(ValidationError, match="does not use periods"):
+        TariffConfig(
+            kind="sensor",
+            import_price_entity="sensor.electricity_price",
+            periods=[TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=0.1)],
+        )
+
+
+def test_flat_and_tou_reject_price_entities() -> None:
+    with pytest.raises(ValidationError, match="flat tariff does not use price entities"):
+        TariffConfig(
+            kind="flat",
+            import_rate_eur_per_kwh=0.18,
+            import_price_entity="sensor.electricity_price",
+        )
+    with pytest.raises(ValidationError, match="tou tariff does not use price entities"):
+        TariffConfig(
+            kind="tou",
+            periods=[TariffPeriod(start_hour=0, end_hour=23, import_rate_eur_per_kwh=0.1)],
+            export_price_entity="sensor.export_price",
+        )
+
+
 def test_grid_import_entity_is_required() -> None:
     with pytest.raises(ValidationError):
         AdvisorConfig.model_validate(

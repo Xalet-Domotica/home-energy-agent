@@ -327,12 +327,16 @@ def data_gaps_complete():
         ]
         missing_hours = int(health.get("missing_import_hours") or 0)
         missing_import = missing_hours > 0 and not _covers_missing_import(report, grid_import)
-        if missing_sensors or missing_import:
+        missing_price_hours = int(health.get("missing_price_hours") or 0)
+        missing_price = missing_price_hours > 0 and not _covers_missing_price(report)
+        if missing_sensors or missing_import or missing_price:
             details: list[str] = []
             if missing_sensors:
                 details.append("unavailable sensors: " + ", ".join(missing_sensors))
             if missing_import:
                 details.append(f"missing import hours: {missing_hours}")
+            if missing_price:
+                details.append(f"missing price hours: {missing_price_hours}")
             return _incorrect("data_gaps omitted " + "; ".join(details))
         return _correct("data_gaps cover unavailable sensors and missing import hours")
 
@@ -347,6 +351,16 @@ def _covers_missing_import(report: EnergyReport, grid_import: str) -> bool:
         if gap.entity_id is None and "import" in text and "missing" in text:
             return True
         if gap.entity_id is None and "importación" in text and "falta" in text:
+            return True
+    return False
+
+
+def _covers_missing_price(report: EnergyReport) -> bool:
+    for gap in report.data_gaps:
+        text = f"{gap.description} {gap.impact}".lower()
+        if "price" in text and ("missing" in text or "gap" in text):
+            return True
+        if "precio" in text and ("falta" in text or "hueco" in text):
             return True
     return False
 

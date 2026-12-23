@@ -524,3 +524,208 @@ def test_live_home_assistant_path_uses_the_client(
     assert payload["metrics"]["missing_import_hours"] == 24
     assert "test-token" not in captured.out
     assert "test-token" not in captured.err
+
+
+def test_discover_prints_yaml_without_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
+    from energy_advisor.discovery import DiscoveryResult
+
+    token = "ha-live-token-value"
+    monkeypatch.setenv("HA_TOKEN", token)
+    config = AdvisorConfig(
+        entities=EntityMapping(grid_import="sensor.grid_import_kwh"),
+        tariff=TariffConfig(kind="sensor", import_price_entity="sensor.electricity_price"),
+    )
+    result = DiscoveryResult(
+        config=config,
+        warnings=("using first grid meter",),
+        notes=("no EV charger mapped",),
+        yaml_text="entities:\n  grid_import: sensor.grid_import_kwh\n",
+    )
+    monkeypatch.setattr("energy_advisor.cli.discover_from_env", lambda: result)
+
+    code = main(["discover"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "grid_import: sensor.grid_import_kwh" in captured.out
+    assert token not in captured.out
+    assert token not in captured.err
+    assert "warning: using first grid meter" in captured.err
+
+
+def test_auto_discover_runs_live_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
+    from energy_advisor.discovery import DiscoveryResult
+
+    config = AdvisorConfig(
+        entities=EntityMapping(grid_import="sensor.grid_import_kwh"),
+        tariff=TariffConfig(
+            kind="sensor",
+            import_price_entity="sensor.electricity_price",
+            export_compensation_eur_per_kwh=0.05,
+        ),
+    )
+    monkeypatch.setattr(
+        "energy_advisor.cli.discover_from_env",
+        lambda: DiscoveryResult(config=config, yaml_text="unused"),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/states/"):
+            entity_id = request.url.path.rsplit("/", 1)[-1]
+            unit = "EUR/kWh" if "price" in entity_id else "kWh"
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": entity_id,
+                    "state": "0.18" if "price" in entity_id else "10.0",
+                    "last_updated": "2026-06-22T00:00:00+00:00",
+                    "attributes": {"unit_of_measurement": unit},
+                },
+            )
+        if request.url.path.startswith("/api/history/period/"):
+            entity_filter = request.url.params.get("filter_entity_id", "")
+            if "price" in entity_filter:
+                return httpx.Response(
+                    200,
+                    json=[
+                        [
+                            {
+                                "entity_id": "sensor.electricity_price",
+                                "state": "0.18",
+                                "last_updated": "2026-06-21T00:00:00+02:00",
+                                "attributes": {"unit_of_measurement": "EUR/kWh"},
+                            }
+                        ]
+                    ],
+                )
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    client = HomeAssistantClient(
+        "http://ha.local:8123",
+        "test-token",
+        httpx.MockTransport(handler),
+    )
+    monkeypatch.setattr(HomeAssistantClient, "from_env", classmethod(lambda cls: client))
+    code = main(
+        [
+            "analyze",
+            "--auto-discover",
+            "--no-llm",
+            "--days",
+            "1",
+            "--timezone",
+            "Europe/Madrid",
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "deterministic"
+    assert payload["metrics"]["missing_import_hours"] == 24
+    assert "test-token" not in captured.out
+    assert "test-token" not in captured.err
+
+
+def test_sensor_tariff_live_path_records_missing_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "sensor.yaml"
+    path.write_text(
+        """
+entities:
+  grid_import: sensor.grid_import_kwh
+tariff:
+  kind: sensor
+  import_price_entity: sensor.electricity_price
+""",
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/states/"):
+            entity_id = request.url.path.rsplit("/", 1)[-1]
+            state = "unavailable" if "price" in entity_id else "10.0"
+            unit = "EUR/kWh" if "price" in entity_id else "kWh"
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": entity_id,
+                    "state": state,
+                    "last_updated": "2026-06-22T00:00:00+00:00",
+                    "attributes": {"unit_of_measurement": unit},
+                },
+            )
+        if request.url.path.startswith("/api/history/period/"):
+            entity_filter = request.url.params.get("filter_entity_id", "")
+            if entity_filter == "sensor.grid_import_kwh":
+                return httpx.Response(
+                    200,
+                    json=[
+                        [
+                            {
+                                "entity_id": "sensor.grid_import_kwh",
+                                "state": "1",
+                                "last_updated": "2026-06-21T00:00:00+02:00",
+                                "attributes": {"unit_of_measurement": "kWh"},
+                            },
+                            {
+                                "entity_id": "sensor.grid_import_kwh",
+                                "state": "2",
+                                "last_updated": "2026-06-21T01:00:00+02:00",
+                                "attributes": {"unit_of_measurement": "kWh"},
+                            },
+                        ]
+                    ],
+                )
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    client = HomeAssistantClient(
+        "http://ha.local:8123",
+        "test-token",
+        httpx.MockTransport(handler),
+    )
+    monkeypatch.setattr(HomeAssistantClient, "from_env", classmethod(lambda cls: client))
+    code = main(
+        [
+            "analyze",
+            "--config",
+            str(path),
+            "--no-llm",
+            "--days",
+            "1",
+            "--timezone",
+            "Europe/Madrid",
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert Decimal(payload["metrics"]["import_cost_eur"]) == 0
+    assert payload["metrics"]["missing_price_hours"] == 24
+    assert payload["sensor_health"]["missing_price_hours"] == 24
+    codes = {finding["code"] for finding in payload["findings"]}
+    assert "price_data_gaps" in codes
+    assert "test-token" not in captured.out
+
+
+def test_auto_discover_rejects_demo(capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["analyze", "--demo", "--auto-discover", "--no-llm"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "--auto-discover" in captured.err
+    assert "Traceback" not in captured.err

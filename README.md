@@ -38,7 +38,7 @@ Milestone 4 is Inspect AI evals for that advisor:
 
 Milestone 5 is the CLI, Docker image, and this README:
 
-- `energy_advisor.cli` — `energy-advisor analyze` with `--demo`, `--no-llm`, `--format`, and `--language`
+- `energy_advisor.cli` — `energy-advisor analyze` with `--demo`, `--no-llm`, `--format`, and `--language`, plus `discover` and `analyze --auto-discover`
 - `energy_advisor.formatters` — markdown, text, and JSON for both the LLM report and the deterministic summary
 - `Dockerfile` — `python:3.11-slim` image that runs as `appuser` and defaults to `analyze --demo --no-llm`
 
@@ -75,7 +75,26 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. The client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
+`HA_URL` and `HA_TOKEN` are read from the environment. The HTTP client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
+
+### Dynamic price sensors
+
+Set `tariff.kind: sensor` and `import_price_entity` to a Home Assistant price sensor. History is aligned to each energy hour. Common units (`EUR/kWh`, `€/kWh`, `c€/kWh`, `cent/kWh`, `USD/kWh`, `GBP/kWh`, `p/kWh`) are converted to a per-kWh `Decimal`. There is no currency conversion: USD and GBP amounts keep their numeric value and still use the engine's EUR labels. `p/kWh` is pence and is divided by 100. A missing unit is treated as a major currency unit per kWh. If the price sensor is unavailable or an hour has no usable price, that hour is a data gap. The engine does not treat the price as `0`.
+
+`export_price_entity` is optional. When it is omitted, export credit uses `export_compensation_eur_per_kwh`. `cap_export_credit_at_import_cost` still applies.
+
+### Energy Dashboard auto-discovery
+
+`energy-advisor discover` opens Home Assistant's WebSocket API, authenticates with `HA_TOKEN`, and sends only the read-only `energy/get_prefs` command. It prints a YAML config mapped from the dashboard: grid import and export meters, solar, battery state of charge when `stat_soc` is present, and either a price entity (`kind: sensor`) or a static price (`kind: flat`). Warnings go to stderr. `HA_TOKEN` is never printed.
+
+```bash
+export HA_URL=http://homeassistant.local:8123
+export HA_TOKEN=...
+energy-advisor discover > config.yaml
+energy-advisor analyze --auto-discover --no-llm --days 7 --timezone Europe/Madrid
+```
+
+`--auto-discover` builds the same mapping in memory and runs the analysis without a YAML file. Battery sources that only expose kWh energy sensors are noted; `battery_soc` stays unset unless the dashboard has a percent sensor.
 
 ### Language-model advisor
 

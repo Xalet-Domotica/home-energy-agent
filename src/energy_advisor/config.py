@@ -73,15 +73,19 @@ class TariffConfig(BaseModel):
     """Import pricing and export compensation.
 
     ``kind="flat"`` uses one ``import_rate_eur_per_kwh``. ``kind="tou"`` uses
-    ``periods`` that cover every hour ``0``–``23`` exactly once. Rates are
-    euros per kilowatt-hour and cannot be negative.
+    ``periods`` that cover every hour ``0``–``23`` exactly once. ``kind="sensor"``
+    reads a dynamic import price from ``import_price_entity``. Rates on flat and
+    time-of-use tariffs are euros per kilowatt-hour and cannot be negative.
+    Sensor prices may be negative when the market is.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["flat", "tou"]
+    kind: Literal["flat", "tou", "sensor"]
     import_rate_eur_per_kwh: float | None = Field(default=None, ge=0)
     periods: list[TariffPeriod] | None = None
+    import_price_entity: str | None = Field(default=None, min_length=1)
+    export_price_entity: str | None = Field(default=None, min_length=1)
     export_compensation_eur_per_kwh: float = Field(default=0, ge=0)
     cap_export_credit_at_import_cost: bool = True
 
@@ -92,19 +96,38 @@ class TariffConfig(BaseModel):
                 raise ValueError("flat tariff requires import_rate_eur_per_kwh")
             if self.periods:
                 raise ValueError("flat tariff does not use periods")
+            self._reject_price_entities("flat")
             return self
 
+        if self.kind == "tou":
+            if self.import_rate_eur_per_kwh is not None:
+                raise ValueError(
+                    "tou tariff sets import rates on periods, not import_rate_eur_per_kwh"
+                )
+            if not self.periods:
+                raise ValueError("tou tariff requires periods")
+            _require_full_coverage(self.periods)
+            self._reject_price_entities("tou")
+            return self
+
+        if self.import_price_entity is None:
+            raise ValueError("sensor tariff requires import_price_entity")
         if self.import_rate_eur_per_kwh is not None:
-            raise ValueError("tou tariff sets import rates on periods, not import_rate_eur_per_kwh")
-        if not self.periods:
-            raise ValueError("tou tariff requires periods")
-        _require_full_coverage(self.periods)
+            raise ValueError("sensor tariff does not use import_rate_eur_per_kwh")
+        if self.periods:
+            raise ValueError("sensor tariff does not use periods")
         return self
+
+    def _reject_price_entities(self, kind: str) -> None:
+        if self.import_price_entity is not None or self.export_price_entity is not None:
+            raise ValueError(f"{kind} tariff does not use price entities")
 
     def import_rate_for_hour(self, hour: int) -> float:
         """Return the import price in EUR/kWh for a local hour ``0``–``23``."""
         if hour < 0 or hour > 23:
             raise ValueError(f"hour must be 0..23, got {hour}")
+        if self.kind == "sensor":
+            raise ValueError("sensor tariff rates come from the price sensor, not a fixed hour")
         if self.kind == "flat":
             rate = self.import_rate_eur_per_kwh
             if rate is None:
@@ -115,6 +138,15 @@ class TariffConfig(BaseModel):
             if period.contains(hour):
                 return period.import_rate_eur_per_kwh
         raise ValueError(f"tou periods do not cover hour {hour}")
+
+    def price_entity_ids(self) -> tuple[str, ...]:
+        """Price sensors this tariff reads. Empty for ``flat`` and ``tou``."""
+        found: list[str] = []
+        if self.import_price_entity:
+            found.append(self.import_price_entity)
+        if self.export_price_entity:
+            found.append(self.export_price_entity)
+        return tuple(found)
 
 
 class AdvisorConfig(BaseModel):

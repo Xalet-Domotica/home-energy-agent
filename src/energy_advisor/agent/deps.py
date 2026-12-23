@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
 
-from energy_advisor.config import AdvisorConfig, TariffPeriod
+from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DemoDataSource
 from energy_advisor.engine.detectors import Finding, detect_findings
 from energy_advisor.engine.metrics import HourlyEnergyPoint, calculate_energy_summary
@@ -57,9 +57,11 @@ class TariffAndSetup(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    tariff_kind: Literal["flat", "tou"]
+    tariff_kind: Literal["flat", "tou", "sensor"]
     import_rate_eur_per_kwh: Decimal | None
     periods: list[TariffPeriodView] | None
+    import_price_entity: str | None = None
+    export_price_entity: str | None = None
     export_compensation_eur_per_kwh: Decimal
     cap_export_credit_at_import_cost: bool
     sensors: dict[str, str | None]
@@ -78,6 +80,7 @@ class PeriodMetrics(BaseModel):
     import_cost_eur: Decimal
     export_credit_eur: Decimal
     missing_import_hours: int
+    missing_price_hours: int = 0
     points_count: int
 
 
@@ -110,6 +113,8 @@ class SensorHealth(BaseModel):
     unavailable_sensors: list[UnavailableSensor]
     missing_import_hours: int
     missing_import_timestamps: list[datetime]
+    missing_price_hours: int = 0
+    missing_price_timestamps: list[datetime] = []
 
 
 def default_window_end(
@@ -246,14 +251,55 @@ class AdvisorDeps:
                 fetched = self.data_source.fetch_hourly_points(
                     start, end, self.config.entities
                 )
-                self._hourly_points = _cover_window(fetched, start, end)
+                covered = _cover_window(fetched, start, end)
+                self._hourly_points = self._with_sensor_prices(covered, start, end)
             return self._hourly_points
+
+    def _with_sensor_prices(
+        self,
+        points: list[HourlyEnergyPoint],
+        start: datetime,
+        end: datetime,
+    ) -> list[HourlyEnergyPoint]:
+        tariff = self.config.tariff
+        if tariff.kind != "sensor" or not tariff.import_price_entity:
+            return points
+        series = self.data_source.fetch_hourly_prices(start, end, tariff.price_entity_ids())
+        import_prices = series.get(tariff.import_price_entity, [])
+        export_prices = (
+            series.get(tariff.export_price_entity, []) if tariff.export_price_entity else []
+        )
+        attached: list[HourlyEnergyPoint] = []
+        for index, point in enumerate(points):
+            attached.append(
+                point.model_copy(
+                    update={
+                        "import_price_per_kwh": (
+                            import_prices[index] if index < len(import_prices) else None
+                        ),
+                        "export_price_per_kwh": (
+                            export_prices[index]
+                            if tariff.export_price_entity and index < len(export_prices)
+                            else None
+                        ),
+                    }
+                )
+            )
+        return attached
 
     def entity_statuses(self) -> dict[str, EntityStatus]:
         """Current status of each configured entity. Fetched once per run."""
         with self._lock:
             if self._statuses is None:
-                self._statuses = self.data_source.fetch_entity_statuses(self.config.entities)
+                statuses = self.data_source.fetch_entity_statuses(self.config.entities)
+                extra = [
+                    entity_id
+                    for entity_id in self.config.tariff.price_entity_ids()
+                    if entity_id not in statuses
+                ]
+                if extra:
+                    statuses.update(self.data_source.fetch_statuses(extra))
+                self._statuses = statuses
             return self._statuses
 
     def tariff_and_setup(self) -> TariffAndSetup:
@@ -267,6 +313,8 @@ class AdvisorDeps:
             tariff_kind=tariff.kind,
             import_rate_eur_per_kwh=optional_decimal(tariff.import_rate_eur_per_kwh),
             periods=periods,
+            import_price_entity=tariff.import_price_entity,
+            export_price_entity=tariff.export_price_entity,
             export_compensation_eur_per_kwh=decimal_from_engine(
                 tariff.export_compensation_eur_per_kwh
             ),
@@ -301,6 +349,7 @@ class AdvisorDeps:
                     import_cost_eur=decimal_from_engine(summary.import_cost_eur),
                     export_credit_eur=decimal_from_engine(summary.export_credit_eur),
                     missing_import_hours=summary.missing_import_hours,
+                    missing_price_hours=summary.missing_price_hours,
                     points_count=summary.points_count,
                 )
             return self._metrics
@@ -333,10 +382,15 @@ class AdvisorDeps:
                     for point in self.hourly_points()
                     if point.grid_import_kwh is None
                 ]
+                missing_prices = _missing_price_timestamps(
+                    self.hourly_points(), self.config.tariff
+                )
                 self._health = SensorHealth(
                     unavailable_sensors=unavailable,
                     missing_import_hours=len(missing),
                     missing_import_timestamps=missing,
+                    missing_price_hours=len(missing_prices),
+                    missing_price_timestamps=missing_prices,
                 )
             return self._health
 
@@ -358,6 +412,23 @@ def _cover_window(
             covered.append(existing)
         cursor = next_hour(cursor)
     return covered
+
+
+def _missing_price_timestamps(
+    points: list[HourlyEnergyPoint],
+    tariff: TariffConfig,
+) -> list[datetime]:
+    if tariff.kind != "sensor":
+        return []
+    missing: list[datetime] = []
+    for point in points:
+        import_missing = point.import_price_per_kwh is None
+        export_missing = bool(
+            tariff.export_price_entity and point.export_price_per_kwh is None
+        )
+        if import_missing or export_missing:
+            missing.append(point.timestamp)
+    return missing
 
 
 def _period_view(period: TariffPeriod) -> TariffPeriodView:

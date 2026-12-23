@@ -43,7 +43,8 @@ Rules:
   get_period_metrics, get_detected_findings, and get_sensor_health.
 - Report every unavailable or unknown sensor and the missing import hours in
   data_gaps. Each unavailable sensor needs its own entry, and missing import
-  hours need an entry for the grid-import sensor.
+  hours need an entry for the grid-import sensor. Missing price-sensor hours
+  also need a data_gaps entry; a missing price is not zero.
 - Every recommendation must name one finding from get_detected_findings.
   estimated_savings_eur must equal that finding's estimated_impact_eur, or
   be null when the finding has no euro impact. Include the finding's date
@@ -115,7 +116,12 @@ def validate_energy_report(ctx: RunContext[AdvisorDeps], report: EnergyReport) -
         metrics.self_consumption_pct,
     )
     _check_savings(report, ctx.deps.findings())
-    _check_data_gaps(report, ctx.deps.sensor_health(), ctx.deps.config.entities.grid_import)
+    _check_data_gaps(
+        report,
+        ctx.deps.sensor_health(),
+        ctx.deps.config.entities.grid_import,
+        ctx.deps.config.tariff.import_price_entity,
+    )
     return report
 
 
@@ -262,7 +268,12 @@ def _require_matching_impact(recommendation: Recommendation, finding: FindingVie
         )
 
 
-def _check_data_gaps(report: EnergyReport, health: SensorHealth, grid_import: str) -> None:
+def _check_data_gaps(
+    report: EnergyReport,
+    health: SensorHealth,
+    grid_import: str,
+    import_price_entity: str | None = None,
+) -> None:
     covered_ids = {gap.entity_id for gap in report.data_gaps if gap.entity_id}
     missing_sensors = [
         sensor.entity_id
@@ -272,17 +283,23 @@ def _check_data_gaps(report: EnergyReport, health: SensorHealth, grid_import: st
     missing_import = health.missing_import_hours > 0 and not _covers_missing_import(
         report, grid_import
     )
-    if not missing_sensors and not missing_import:
+    missing_price = health.missing_price_hours > 0 and not _covers_missing_price(
+        report, import_price_entity
+    )
+    if not missing_sensors and not missing_import and not missing_price:
         return
     details: list[str] = []
     if missing_sensors:
         details.append("unavailable sensors: " + ", ".join(missing_sensors))
     if missing_import:
         details.append(f"missing import hours: {health.missing_import_hours}")
+    if missing_price:
+        details.append(f"missing price hours: {health.missing_price_hours}")
     raise ModelRetry(
         "data_gaps does not cover "
         + "; ".join(details)
-        + ". Add a data_gaps entry for each unavailable sensor and for the missing import hours."
+        + ". Add a data_gaps entry for each unavailable sensor, for the missing "
+        "import hours, and for missing price hours."
     )
 
 
@@ -292,6 +309,18 @@ def _covers_missing_import(report: EnergyReport, grid_import: str) -> bool:
             return True
         text = f"{gap.description} {gap.impact}".lower()
         if gap.entity_id is None and "import" in text and "missing" in text:
+            return True
+    return False
+
+
+def _covers_missing_price(report: EnergyReport, import_price_entity: str | None) -> bool:
+    for gap in report.data_gaps:
+        if import_price_entity and gap.entity_id == import_price_entity:
+            return True
+        text = f"{gap.description} {gap.impact}".lower()
+        if "price" in text and ("missing" in text or "gap" in text):
+            return True
+        if "precio" in text and ("falta" in text or "hueco" in text):
             return True
     return False
 
