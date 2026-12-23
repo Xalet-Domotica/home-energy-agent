@@ -45,7 +45,7 @@ from pydantic import BaseModel, ConfigDict
 
 from energy_advisor.config import TariffConfig
 from energy_advisor.engine.metrics import HourlyEnergyPoint
-from energy_advisor.ha_client import EntityStatus
+from energy_advisor.ha_client import EntityStatus, hour_key
 
 # 01:00 inclusive, 05:00 exclusive, read from timestamp.hour.
 OVERNIGHT_HOURS: tuple[int, ...] = (1, 2, 3, 4)
@@ -143,15 +143,18 @@ def _price_gaps(points: Sequence[HourlyEnergyPoint], tariff: TariffConfig) -> Fi
     for point in points:
         if point.import_price_per_kwh is None:
             missing_import += 1
-            stamps.add(point.timestamp)
+            stamps.add(hour_key(point.timestamp))
         if tariff.export_price_entity and point.export_price_per_kwh is None:
             missing_export += 1
-            stamps.add(point.timestamp)
+            stamps.add(hour_key(point.timestamp))
     if not stamps:
         return None
     missing = len(stamps)
     noun = "hour" if missing == 1 else "hours"
-    entity = tariff.import_price_entity or "price sensor"
+    if missing_export and not missing_import and tariff.export_price_entity:
+        entity = tariff.export_price_entity
+    else:
+        entity = tariff.import_price_entity or "price sensor"
     return Finding(
         code="price_data_gaps",
         severity="high",
@@ -275,14 +278,14 @@ def _excess_cost(
     tariff: TariffConfig,
     points: Sequence[HourlyEnergyPoint],
 ) -> tuple[Decimal, Decimal]:
-    by_stamp = {point.timestamp: point for point in points}
+    by_stamp = {hour_key(point.timestamp): point for point in points}
     excess_kwh = Decimal("0")
     cost = Decimal("0")
     for stamp, hour, kwh in readings:
         excess = _decimal(kwh) - baseline
         if excess <= 0:
             continue
-        rate = _import_rate(by_stamp.get(stamp), hour, tariff)
+        rate = _import_rate(by_stamp.get(hour_key(stamp)), hour, tariff)
         if rate is None:
             continue
         excess_kwh += excess
@@ -352,36 +355,37 @@ def _ev_versus_surplus(
     fallback_compensation = _decimal(tariff.export_compensation_eur_per_kwh)
     export_total = Decimal("0")
     saw_export = False
-    slices: list[tuple[Decimal, Decimal, Decimal]] = []
     for point in points:
         if point.grid_export_kwh is not None:
             saw_export = True
             export_total += _decimal(point.grid_export_kwh)
+    compensation = _window_export_rate(points, tariff, fallback_compensation)
+    if compensation is None:
+        return None
+    slices: list[tuple[Decimal, Decimal]] = []
+    for point in points:
         grid_ev = _grid_backed_ev(point)
         if grid_ev is None or grid_ev <= 0:
             continue
         rate = _import_rate(point, point.timestamp.hour, tariff)
-        compensation = _export_rate(point, tariff, fallback_compensation)
-        if rate is None or compensation is None:
+        if rate is None:
             continue
         if rate > compensation:
-            slices.append((grid_ev, rate, compensation))
+            slices.append((grid_ev, rate))
     if not saw_export or export_total <= 0 or not slices:
         return None
 
-    slices.sort(key=lambda item: item[1], reverse=True)
+    slices.sort(key=lambda item: item[1] - compensation, reverse=True)
     remaining = export_total
     matched = Decimal("0")
     savings = Decimal("0")
     highest = Decimal("0")
-    used_compensation = fallback_compensation
-    for kwh, rate, compensation in slices:
+    for kwh, rate in slices:
         take = min(kwh, remaining)
         if take <= 0:
             break
         matched += take
         savings += take * (rate - compensation)
-        used_compensation = compensation
         if rate > highest:
             highest = rate
         remaining -= take
@@ -394,7 +398,7 @@ def _ev_versus_surplus(
         evidence={
             "matched_kwh": _as_energy(matched),
             "export_kwh": _as_energy(export_total),
-            "export_compensation_eur_per_kwh": _as_energy(used_compensation),
+            "export_compensation_eur_per_kwh": _as_energy(compensation),
             "highest_import_rate_eur_per_kwh": _as_energy(highest),
         },
         estimated_impact_eur=_as_money(savings),
@@ -413,14 +417,32 @@ def _import_rate(
     return _decimal(tariff.import_rate_for_hour(hour))
 
 
-def _export_rate(
-    point: HourlyEnergyPoint,
+def _window_export_rate(
+    points: Sequence[HourlyEnergyPoint],
     tariff: TariffConfig,
     fallback: Decimal,
 ) -> Decimal | None:
-    if tariff.kind == "sensor" and tariff.export_price_entity:
-        return point.export_price_per_kwh
-    return fallback
+    """Export compensation for surplus matching.
+
+    Flat and time-of-use tariffs use the static rate. A sensor export price is
+    the export-weighted average of hours that actually exported, because the
+    foregone credit is earned then, not during overnight EV charging.
+    """
+    if tariff.kind != "sensor" or not tariff.export_price_entity:
+        return fallback
+    weighted = Decimal("0")
+    exported = Decimal("0")
+    for point in points:
+        if point.grid_export_kwh is None or point.grid_export_kwh <= 0:
+            continue
+        if point.export_price_per_kwh is None:
+            continue
+        kwh = _decimal(point.grid_export_kwh)
+        weighted += kwh * point.export_price_per_kwh
+        exported += kwh
+    if exported <= 0:
+        return None
+    return weighted / exported
 
 
 def _grid_backed_ev(point: HourlyEnergyPoint) -> Decimal | None:

@@ -284,3 +284,40 @@ def test_sensor_export_credit_cap_still_applies() -> None:
     uncapped = calculate_energy_summary(points, _sensor(export_rate=0.10, cap=False))
     assert uncapped.export_credit_eur == 1
     assert uncapped.net_energy_cost_eur == -0.8
+
+
+def test_negative_sensor_prices_do_not_crash_the_summary() -> None:
+    summary = calculate_energy_summary(
+        [
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 3),
+                grid_import_kwh=2,
+                grid_export_kwh=0,
+                import_price_per_kwh=Decimal("-0.05"),
+            )
+        ],
+        _sensor(cap=True),
+    )
+
+    assert summary.import_cost_eur == -0.1
+    assert summary.export_credit_eur == 0
+    assert summary.net_energy_cost_eur == -0.1
+
+
+def test_negative_export_price_is_kept_as_a_negative_credit() -> None:
+    summary = calculate_energy_summary(
+        [
+            HourlyEnergyPoint(
+                timestamp=datetime(2026, 6, 15, 12),
+                grid_import_kwh=1,
+                grid_export_kwh=2,
+                import_price_per_kwh=Decimal("0.20"),
+                export_price_per_kwh=Decimal("-0.04"),
+            )
+        ],
+        _sensor(export_entity="sensor.export_price", cap=True),
+    )
+
+    assert summary.import_cost_eur == 0.2
+    assert summary.export_credit_eur == -0.08
+    assert summary.net_energy_cost_eur == 0.28

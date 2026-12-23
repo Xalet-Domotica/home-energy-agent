@@ -455,3 +455,25 @@ def test_sensor_price_gaps_are_reported() -> None:
     assert gap.evidence["entity_id"] == "sensor.electricity_price"
     assert gap.evidence["missing_hours"] == 1
     assert gap.estimated_impact_eur is None
+
+
+def test_export_only_price_gap_names_the_export_sensor() -> None:
+    from decimal import Decimal
+
+    tariff = TariffConfig(
+        kind="sensor",
+        import_price_entity="sensor.electricity_price",
+        export_price_entity="sensor.export_price",
+    )
+    points = [
+        HourlyEnergyPoint(
+            timestamp=datetime(2026, 6, 15, 12),
+            grid_import_kwh=1,
+            grid_export_kwh=2,
+            import_price_per_kwh=Decimal("0.18"),
+            export_price_per_kwh=None,
+        )
+    ]
+    findings = detect_findings(points, tariff)
+    gap = next(finding for finding in findings if finding.code == "price_data_gaps")
+    assert gap.evidence["entity_id"] == "sensor.export_price"

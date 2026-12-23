@@ -242,11 +242,12 @@ class HomeAssistantClient:
     ) -> dict[str, list[Decimal | None]]:
         """GET history for price sensors and align a per-kWh rate to each hour.
 
-        The price for an hour is the last sample at or before the start of
-        that hour, which matches hourly dynamic tariffs that publish at the
-        hour boundary. If nothing exists yet, the last sample inside the hour
-        is used. Unavailable, unknown, non-numeric, and unrecognized units
-        become ``None``. A missing price is never stored as zero. See
+        Each hour is a time-weighted average of the normalized prices in
+        effect during ``[hour, next_hour)``. A sample that arrives within 60
+        seconds after the hour boundary still counts as that hour's opening
+        price, because Home Assistant often records the update a moment late.
+        Unavailable, unknown, non-numeric, and unrecognized units make the
+        hour ``None``. A missing price is never stored as zero. See
         ``energy_advisor.prices`` for unit assumptions.
         """
         if (start.tzinfo is None) != (end.tzinfo is None):
@@ -423,25 +424,74 @@ def _hourly_prices(
     return [_price_at(ordered, hour, fallback_unit) for hour in hours]
 
 
+_PRICE_START_GRACE = timedelta(seconds=60)
+
+
+def _normalized_price(sample: _PriceSample, fallback_unit: str | None) -> Decimal | None:
+    if sample.value is None:
+        return None
+    unit = sample.unit if sample.unit is not None else fallback_unit
+    return normalize_price(sample.value, unit)
+
+
 def _price_at(
     samples: Sequence[_PriceSample],
     hour: datetime,
     fallback_unit: str | None,
 ) -> Decimal | None:
-    """Price in effect at the start of the hour, normalized to a per-kWh Decimal."""
+    """Time-weighted average price for ``[hour, next_hour)``, or ``None``."""
     if not samples:
         return None
+    start = hour_key(hour)
+    end = hour_key(next_hour(hour))
     times = [hour_key(sample.at) for sample in samples]
-    index = bisect.bisect_right(times, hour_key(hour)) - 1
+    index = bisect.bisect_right(times, start) - 1
+    current = _normalized_price(samples[index], fallback_unit) if index >= 0 else None
     if index < 0:
-        index = bisect.bisect_left(times, hour_key(next_hour(hour))) - 1
-        if index < 0:
-            return None
-    sample = samples[index]
-    if sample.value is None:
+        current = _grace_opening_price(samples, start, end, fallback_unit)
+    cursor = start
+    weighted = Decimal("0")
+    missing = False
+    for sample in samples:
+        at = hour_key(sample.at)
+        if at <= start or at >= end:
+            continue
+        elapsed = Decimal(str((at - cursor).total_seconds()))
+        if elapsed > 0:
+            if current is None:
+                missing = True
+            else:
+                weighted += current * elapsed
+        current = _normalized_price(sample, fallback_unit)
+        cursor = at
+    elapsed = Decimal(str((end - cursor).total_seconds()))
+    if elapsed > 0:
+        if current is None:
+            missing = True
+        else:
+            weighted += current * elapsed
+    duration = Decimal(str((end - start).total_seconds()))
+    if missing or duration <= 0:
         return None
-    unit = sample.unit if sample.unit is not None else fallback_unit
-    return normalize_price(sample.value, unit)
+    return weighted / duration
+
+
+def _grace_opening_price(
+    samples: Sequence[_PriceSample],
+    start: datetime,
+    end: datetime,
+    fallback_unit: str | None,
+) -> Decimal | None:
+    """First usable price shortly after the hour, when nothing was in effect yet."""
+    grace_end = start + _PRICE_START_GRACE
+    for sample in samples:
+        at = hour_key(sample.at)
+        if at <= start:
+            continue
+        if at > grace_end or at >= end:
+            return None
+        return _normalized_price(sample, fallback_unit)
+    return None
 
 
 def _parse_timestamp(value: str) -> datetime:

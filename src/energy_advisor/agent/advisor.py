@@ -121,6 +121,7 @@ def validate_energy_report(ctx: RunContext[AdvisorDeps], report: EnergyReport) -
         ctx.deps.sensor_health(),
         ctx.deps.config.entities.grid_import,
         ctx.deps.config.tariff.import_price_entity,
+        ctx.deps.config.tariff.export_price_entity,
     )
     return report
 
@@ -273,6 +274,7 @@ def _check_data_gaps(
     health: SensorHealth,
     grid_import: str,
     import_price_entity: str | None = None,
+    export_price_entity: str | None = None,
 ) -> None:
     covered_ids = {gap.entity_id for gap in report.data_gaps if gap.entity_id}
     missing_sensors = [
@@ -284,7 +286,7 @@ def _check_data_gaps(
         report, grid_import
     )
     missing_price = health.missing_price_hours > 0 and not _covers_missing_price(
-        report, import_price_entity
+        report, import_price_entity, export_price_entity
     )
     if not missing_sensors and not missing_import and not missing_price:
         return
@@ -313,9 +315,15 @@ def _covers_missing_import(report: EnergyReport, grid_import: str) -> bool:
     return False
 
 
-def _covers_missing_price(report: EnergyReport, import_price_entity: str | None) -> bool:
+def _covers_missing_price(
+    report: EnergyReport,
+    import_price_entity: str | None,
+    export_price_entity: str | None = None,
+) -> bool:
     for gap in report.data_gaps:
         if import_price_entity and gap.entity_id == import_price_entity:
+            return True
+        if export_price_entity and gap.entity_id == export_price_entity:
             return True
         text = f"{gap.description} {gap.impact}".lower()
         if "price" in text and ("missing" in text or "gap" in text):

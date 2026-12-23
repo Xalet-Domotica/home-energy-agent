@@ -9,7 +9,7 @@ applied after that rounding.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -76,7 +76,7 @@ class EnergySummary(BaseModel):
     ev_charge_kwh: float | None = Field(ge=0)
     self_consumption_ratio: float | None
     import_cost_eur: float
-    export_credit_eur: float = Field(ge=0)
+    export_credit_eur: float
     net_energy_cost_eur: float
     points_count: int = Field(ge=0)
     missing_import_hours: int = Field(ge=0)
@@ -111,13 +111,13 @@ def calculate_energy_summary(
         if point.grid_import_kwh is None:
             missing_import_hours += 1
             if sensor and point.import_price_per_kwh is None:
-                missing_price_stamps.add(point.timestamp)
+                missing_price_stamps.add(_instant(point.timestamp))
             continue
         kwh = _decimal(point.grid_import_kwh)
         rate = _import_rate(point, tariff)
         import_kwh += kwh
         if rate is None:
-            missing_price_stamps.add(point.timestamp)
+            missing_price_stamps.add(_instant(point.timestamp))
             continue
         import_cost += kwh * rate
 
@@ -127,8 +127,11 @@ def calculate_energy_summary(
 
     import_cost_eur = _round(import_cost, _MONEY)
     export_credit = _export_credit(points, tariff, export_kwh, missing_price_stamps)
-    if tariff.cap_export_credit_at_import_cost and export_credit > import_cost_eur:
-        export_credit = import_cost_eur
+    if tariff.cap_export_credit_at_import_cost:
+        # A negative import cost must not turn a zero export credit into a charge.
+        cap_limit = import_cost_eur if import_cost_eur > _ZERO else _ZERO
+        if export_credit > cap_limit:
+            export_credit = cap_limit
 
     return EnergySummary(
         import_kwh=_as_float(_round(import_kwh, _ENERGY)),
@@ -170,7 +173,7 @@ def _export_credit(
             continue
         rate = point.export_price_per_kwh
         if rate is None:
-            missing_price_stamps.add(point.timestamp)
+            missing_price_stamps.add(_instant(point.timestamp))
             continue
         credit += _decimal(exported) * rate
     return _round(credit, _MONEY)
@@ -212,6 +215,13 @@ def _as_optional_energy(value: Decimal | None) -> float | None:
     if value is None:
         return None
     return _as_float(_round(value, _ENERGY))
+
+
+def _instant(moment: datetime) -> datetime:
+    """Stable key for one hourly instant. Aware values compare in UTC."""
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(UTC)
 
 
 def _as_float(value: Decimal) -> float:

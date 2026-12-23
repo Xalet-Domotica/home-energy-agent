@@ -79,7 +79,7 @@ energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/
 
 ### Dynamic price sensors
 
-Set `tariff.kind: sensor` and `import_price_entity` to a Home Assistant price sensor. History is aligned to each energy hour. Common units (`EUR/kWh`, `€/kWh`, `c€/kWh`, `cent/kWh`, `USD/kWh`, `GBP/kWh`, `p/kWh`) are converted to a per-kWh `Decimal`. There is no currency conversion: USD and GBP amounts keep their numeric value and still use the engine's EUR labels. `p/kWh` is pence and is divided by 100. A missing unit is treated as a major currency unit per kWh. If the price sensor is unavailable or an hour has no usable price, that hour is a data gap. The engine does not treat the price as `0`.
+Set `tariff.kind: sensor` and `import_price_entity` to a Home Assistant price sensor. Each hour uses the time-weighted average of the prices in effect during that hour. A sample up to 60 seconds after the hour boundary still counts as that hour's opening price. Common units (`EUR/kWh`, `€/kWh`, `c€/kWh`, `cent/kWh`, `USD/kWh`, `GBP/kWh`, `p/kWh`) are converted to a per-kWh `Decimal`. There is no currency conversion: USD and GBP amounts keep their numeric value and still use the engine's EUR labels. `p/kWh` is pence and is divided by 100. A missing unit is treated as a major currency unit per kWh. If the price sensor is unavailable or an hour has no usable price, that hour is a data gap. The engine does not treat the price as `0`.
 
 `export_price_entity` is optional. When it is omitted, export credit uses `export_compensation_eur_per_kwh`. `cap_export_credit_at_import_cost` still applies.
 

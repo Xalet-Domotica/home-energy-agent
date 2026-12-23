@@ -18,7 +18,9 @@ from every error string.
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -42,7 +44,7 @@ class JsonSocket(Protocol):
 
     def send(self, message: str) -> None: ...
 
-    def recv(self) -> str | bytes: ...
+    def recv(self, timeout: float | None = None) -> str | bytes: ...
 
     def close(self) -> None: ...
 
@@ -68,7 +70,14 @@ def websocket_url(base_url: str) -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("base_url must start with http:// or https://")
     scheme = "wss" if parsed.scheme == "https" else "ws"
-    return urlunparse((scheme, parsed.netloc, "/api/websocket", "", "", ""))
+    path = parsed.path.rstrip("/")
+    if path.endswith("/api/websocket"):
+        websocket_path = path
+    elif path:
+        websocket_path = f"{path}/api/websocket"
+    else:
+        websocket_path = "/api/websocket"
+    return urlunparse((scheme, parsed.netloc, websocket_path, "", "", ""))
 
 
 def discover_from_env(
@@ -122,12 +131,13 @@ def fetch_energy_prefs(
     url = websocket_url(base_url)
     factory = socket_factory or (lambda uri: _connect(uri, timeout))
     socket: JsonSocket | None = None
+    deadline = time.monotonic() + timeout
     try:
         socket = factory(url)
-        _authenticate(socket, token)
-        result = _command(socket, 1, _GET_PREFS)
-    except DiscoveryError:
-        raise
+        _authenticate(socket, token, deadline)
+        result = _command(socket, 1, _GET_PREFS, token, deadline)
+    except DiscoveryError as exc:
+        raise DiscoveryError(_redact(str(exc), token)) from None
     except Exception as exc:
         raise DiscoveryError(_redact(f"Home Assistant WebSocket error: {exc}", token)) from None
     finally:
@@ -195,6 +205,11 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
             "The Energy Dashboard does not identify an EV charger. "
             "Set entities.ev_charger yourself if you have one."
         )
+
+    _warn_external_statistics(
+        [grid_import, grid_export, solar, battery_soc, import_price_entity, export_price_entity],
+        warnings,
+    )
 
     if grid_import is None:
         warnings.append(
@@ -283,12 +298,12 @@ def _connect(url: str, timeout: float) -> JsonSocket:
     return connect(url, open_timeout=timeout, close_timeout=timeout, proxy=None)
 
 
-def _authenticate(socket: JsonSocket, token: str) -> None:
-    hello = _recv_json(socket, token)
+def _authenticate(socket: JsonSocket, token: str, deadline: float) -> None:
+    hello = _recv_json(socket, token, deadline)
     if hello.get("type") != "auth_required":
         raise DiscoveryError("Home Assistant WebSocket did not request authentication")
     socket.send(json.dumps({"type": _AUTH, "access_token": token}))
-    reply = _recv_json(socket, token)
+    reply = _recv_json(socket, token, deadline)
     kind = reply.get("type")
     if kind == "auth_ok":
         return
@@ -297,12 +312,18 @@ def _authenticate(socket: JsonSocket, token: str) -> None:
     raise DiscoveryError("Home Assistant WebSocket authentication failed")
 
 
-def _command(socket: JsonSocket, message_id: int, command: str) -> Any:
+def _command(
+    socket: JsonSocket,
+    message_id: int,
+    command: str,
+    token: str,
+    deadline: float,
+) -> Any:
     if command != _GET_PREFS:
         raise DiscoveryError(f"read-only discovery refused {command}")
     socket.send(json.dumps({"id": message_id, "type": command}))
     while True:
-        message = _recv_json(socket, "")
+        message = _recv_json(socket, token, deadline)
         if message.get("id") != message_id:
             continue
         if message.get("type") == "result":
@@ -311,21 +332,27 @@ def _command(socket: JsonSocket, message_id: int, command: str) -> Any:
             error = message.get("error")
             detail = ""
             if isinstance(error, dict):
-                detail = str(error.get("message") or error.get("code") or "")
+                detail = _redact(str(error.get("message") or error.get("code") or ""), token)
             suffix = f": {detail}" if detail else ""
             raise DiscoveryError(f"energy/get_prefs failed{suffix}")
         if message.get("type") in {"auth_invalid", "auth_required"}:
             raise DiscoveryError("Home Assistant WebSocket authentication failed")
 
 
-def _recv_json(socket: JsonSocket, token: str) -> dict[str, Any]:
-    raw = socket.recv()
+def _recv_json(socket: JsonSocket, token: str, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DiscoveryError("Home Assistant WebSocket timed out")
+    try:
+        raw = socket.recv(timeout=remaining)
+    except TimeoutError:
+        raise DiscoveryError("Home Assistant WebSocket timed out") from None
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise DiscoveryError("Home Assistant WebSocket returned non-JSON") from exc
+    except json.JSONDecodeError:
+        raise DiscoveryError("Home Assistant WebSocket returned non-JSON") from None
     if not isinstance(payload, dict):
         raise DiscoveryError("Home Assistant WebSocket message must be an object")
     return payload
@@ -457,10 +484,11 @@ def _map_battery(batteries: Sequence[Mapping[str, Any]]) -> tuple[str | None, li
             f"Energy Dashboard has {len(batteries)} batteries; "
             "using the first state-of-charge sensor."
         )
-    battery = batteries[0]
-    soc = _text(battery.get("stat_soc"))
-    energy_ids = [
-        value
+    soc = None
+    energy_ids: list[str] = []
+    for battery in batteries:
+        if soc is None:
+            soc = _text(battery.get("stat_soc"))
         for key in (
             "stat_energy_from",
             "stat_energy_to",
@@ -468,9 +496,10 @@ def _map_battery(batteries: Sequence[Mapping[str, Any]]) -> tuple[str | None, li
             "stat_energy_from_solar",
             "stat_energy_to_home",
             "stat_energy_to_grid",
-        )
-        if (value := _text(battery.get(key)))
-    ]
+        ):
+            value = _text(battery.get(key))
+            if value:
+                energy_ids.append(value)
     if soc:
         notes.append(f"Mapped battery state of charge from Energy Dashboard stat_soc {soc!r}.")
         return soc, notes
@@ -495,6 +524,11 @@ def _tariff_from_prices(
     export_static: float | None,
     warnings: list[str],
 ) -> TariffConfig | None:
+    if export_static is not None and export_static < 0:
+        warnings.append(
+            "Energy Dashboard export price is negative; static export compensation stays 0."
+        )
+        export_static = None
     export_compensation = export_static if export_static is not None else 0.0
     if import_price_entity:
         if import_static is not None:
@@ -508,9 +542,9 @@ def _tariff_from_prices(
             export_compensation_eur_per_kwh=export_compensation,
             cap_export_credit_at_import_cost=True,
         )
-    if import_static is None:
+    if import_static is None or import_static < 0:
         warnings.append(
-            "Energy Dashboard has no import price entity or static import price. "
+            "Energy Dashboard has no usable import price entity or static import price. "
             "Set tariff.kind and the rates yourself."
         )
         return None
@@ -547,8 +581,21 @@ def _number(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        return number
     return None
+
+
+def _warn_external_statistics(entity_ids: Sequence[str | None], warnings: list[str]) -> None:
+    external = [entity_id for entity_id in entity_ids if entity_id and ":" in entity_id]
+    if not external:
+        return
+    warnings.append(
+        "Energy Dashboard uses external statistic ids that /api/states and "
+        "/api/history/period cannot query: " + ", ".join(external)
+    )
 
 
 def _redact(message: str, token: str) -> str:

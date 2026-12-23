@@ -24,7 +24,8 @@ class FakeSocket:
     def send(self, message: str) -> None:
         self.sent.append(json.loads(message))
 
-    def recv(self) -> str:
+    def recv(self, timeout: float | None = None) -> str:
+        del timeout
         if not self.incoming:
             raise AssertionError("unexpected WebSocket recv")
         return json.dumps(self.incoming.pop(0))
@@ -87,6 +88,12 @@ FULL_PREFS = {
 def test_websocket_url_uses_ws_and_wss() -> None:
     assert websocket_url("http://ha.local:8123/") == "ws://ha.local:8123/api/websocket"
     assert websocket_url("https://ha.example:8123") == "wss://ha.example:8123/api/websocket"
+    assert websocket_url("https://example.com/ha") == "wss://example.com/ha/api/websocket"
+    assert websocket_url("http://supervisor/core") == "ws://supervisor/core/api/websocket"
+    assert (
+        websocket_url("http://ha.local:8123/api/websocket")
+        == "ws://ha.local:8123/api/websocket"
+    )
 
 
 def test_full_solar_battery_grid_price_setup() -> None:
@@ -256,6 +263,91 @@ def test_websocket_prefs_error_is_reported() -> None:
         ]
     )
     with pytest.raises(DiscoveryError, match="No prefs"):
+        discover_energy_dashboard(
+            "http://ha.local:8123",
+            "secret-token",
+            socket_factory=_factory(socket),
+        )
+
+
+def test_negative_or_nonfinite_static_price_does_not_crash() -> None:
+    prefs = {
+        "energy_sources": [
+            {
+                "type": "grid",
+                "flow_from": [
+                    {
+                        "stat_energy_from": "sensor.grid_import_kwh",
+                        "number_energy_price": float("nan"),
+                    }
+                ],
+                "flow_to": [],
+            }
+        ]
+    }
+    result = map_energy_prefs(prefs)
+    assert result.config is None
+    assert any("import price" in warning for warning in result.warnings)
+
+    prefs["energy_sources"][0]["flow_from"][0]["number_energy_price"] = -0.2
+    result = map_energy_prefs(prefs)
+    assert result.config is None
+
+
+def test_second_battery_soc_is_used_when_the_first_is_kwh_only() -> None:
+    prefs = {
+        "energy_sources": [
+            {
+                "type": "grid",
+                "flow_from": [
+                    {
+                        "stat_energy_from": "sensor.grid_import_kwh",
+                        "number_energy_price": 0.15,
+                    }
+                ],
+                "flow_to": [],
+            },
+            {
+                "type": "battery",
+                "stat_energy_from": "sensor.battery_discharge_kwh",
+                "stat_energy_to": "sensor.battery_charge_kwh",
+            },
+            {"type": "battery", "stat_soc": "sensor.battery_soc"},
+        ]
+    }
+    result = map_energy_prefs(prefs)
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.battery_soc"
+
+
+def test_external_statistic_ids_are_warned() -> None:
+    prefs = {
+        "energy_sources": [
+            {
+                "type": "grid",
+                "flow_from": [
+                    {
+                        "stat_energy_from": "opower:utility_import",
+                        "number_energy_price": 0.15,
+                    }
+                ],
+                "flow_to": [],
+            }
+        ]
+    }
+    result = map_energy_prefs(prefs)
+    assert result.config is not None
+    assert any("opower:utility_import" in warning for warning in result.warnings)
+
+
+def test_websocket_timeout_is_a_discovery_error() -> None:
+    class TimeoutSocket(FakeSocket):
+        def recv(self, timeout: float | None = None) -> str:
+            del timeout
+            raise TimeoutError("stalled")
+
+    socket = TimeoutSocket([])
+    with pytest.raises(DiscoveryError, match="timed out"):
         discover_energy_dashboard(
             "http://ha.local:8123",
             "secret-token",

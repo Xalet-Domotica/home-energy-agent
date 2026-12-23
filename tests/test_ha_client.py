@@ -554,6 +554,46 @@ def test_unavailable_price_hours_are_none_not_zero() -> None:
     ]
 
 
+def test_price_update_just_after_the_hour_still_prices_that_hour() -> None:
+    rows = [
+        ("2026-06-15T09:00:00", "0.10", "EUR/kWh"),
+        ("2026-06-15T10:00:02", "0.20", "EUR/kWh"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_price_history("sensor.electricity_price", rows))
+
+    with _client(handler) as client:
+        prices = client.fetch_hourly_prices(
+            datetime(2026, 6, 15, 10),
+            datetime(2026, 6, 15, 11),
+            ["sensor.electricity_price"],
+        )
+
+    rate = prices["sensor.electricity_price"][0]
+    assert rate is not None
+    assert rate > Decimal("0.19")
+
+
+def test_subhourly_prices_are_time_weighted() -> None:
+    rows = [
+        ("2026-06-15T10:00:00", "0.10", "EUR/kWh"),
+        ("2026-06-15T10:30:00", "0.30", "EUR/kWh"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_price_history("sensor.electricity_price", rows))
+
+    with _client(handler) as client:
+        prices = client.fetch_hourly_prices(
+            datetime(2026, 6, 15, 10),
+            datetime(2026, 6, 15, 11),
+            ["sensor.electricity_price"],
+        )
+
+    assert prices["sensor.electricity_price"] == [Decimal("0.20")]
+
+
 def test_unrecognized_price_unit_is_missing() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
