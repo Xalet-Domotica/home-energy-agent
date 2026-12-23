@@ -1,7 +1,7 @@
 """Read-only follow-up answers grounded in a cached analysis snapshot.
 
-The question-answering agent uses the same Home Assistant reads as the
-report advisor. It cannot control devices. Callers pass an ``AdvisorDeps``
+The question-answering agent reads the same cached Home Assistant data as the
+report. It cannot control devices. Callers pass an ``AdvisorDeps``
 whose hourly series is already cached so a follow-up does not fetch seven
 days of history again.
 """

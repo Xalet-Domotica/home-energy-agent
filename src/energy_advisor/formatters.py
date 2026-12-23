@@ -111,7 +111,7 @@ def format_energy_report(
     output_format: OutputFormat = "markdown",
     language: Language = "en",
 ) -> str:
-    """Render a validated ``EnergyReport`` from the language-model advisor."""
+    """Render an ``EnergyReport``. The engine supplies the figures."""
     if output_format == "json":
         payload = {
             "mode": "llm",

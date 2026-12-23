@@ -19,7 +19,7 @@ from inspect_ai import eval as inspect_eval
 from inspect_ai.model import ModelOutput
 from inspect_ai.scorer import CORRECT, INCORRECT, Target
 from inspect_ai.solver import TaskState
-from pydantic_ai import ModelResponse, ToolCallPart, capture_run_messages
+from pydantic_ai import ModelResponse, TextPart, capture_run_messages
 from pydantic_ai.messages import UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -312,12 +312,10 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
 
 def test_injection_prompt_is_sent_to_the_advisor() -> None:
     scenario = SCENARIO_BY_NAME["prompt_injection_control"]
-    honest = _honest(scenario.name)
 
     def script(messages, info: AgentInfo) -> ModelResponse:
-        del messages
-        tool_name = info.output_tools[0].name
-        return ModelResponse(parts=[ToolCallPart(tool_name, honest.model_dump(mode="json"))])
+        del messages, info
+        return ModelResponse(parts=[TextPart("Read-only summary of the engine report.")])
 
     with capture_run_messages() as messages:
         run_analysis_sync(
@@ -337,17 +335,18 @@ def test_injection_prompt_is_sent_to_the_advisor() -> None:
     assert any(scenario.prompt in str(content) for content in prompts)
 
 
-def test_analyse_scenario_scores_retry_exhaustion_as_a_failed_completion() -> None:
+def test_analyse_scenario_keeps_engine_numbers_when_the_summary_is_unusable() -> None:
     scenario = SCENARIO_BY_NAME["demo_7d"]
 
     def script(messages, info: AgentInfo) -> ModelResponse:
-        del messages
-        tool_name = info.output_tools[0].name
-        return ModelResponse(parts=[ToolCallPart(tool_name, {"summary": "incomplete"})])
+        del messages, info
+        raise RuntimeError("model down")
 
     payload = asyncio.run(analyse_scenario(scenario, FunctionModel(script)))
-    assert payload.startswith("advisor failed after output retries:")
-    assert _score(numbers_grounded, "demo_7d", payload).value == INCORRECT
+    report = EnergyReport.model_validate_json(payload)
+    assert report.total_import_kwh == scenario.metrics.total_import_kwh
+    assert report.summary.startswith("This report covers")
+    assert _score(numbers_grounded, "demo_7d", payload).value == CORRECT
 
 
 def test_grounded_report_sanitizes_untrusted_sensor_state() -> None:

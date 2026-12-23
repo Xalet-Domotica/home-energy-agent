@@ -26,7 +26,7 @@ Milestone 2 is the read-only data layer and the deterministic detectors:
 
 Milestone 3 is the read-only language-model advisor:
 
-- `energy_advisor.agent` — a Pydantic AI agent that may only call read-only tools, returns a frozen `EnergyReport`, and retries when totals, savings, or data gaps disagree with the engine
+- `energy_advisor.agent` — the engine builds the frozen `EnergyReport`. A Pydantic AI agent writes only the summary. If that call fails or returns a blank summary, the engine wording stays
 - `resolve_model` — `ollama:<model>`, `openai:<model>`, or `anthropic:<model>` from `ENERGY_ADVISOR_MODEL`. Cloud keys come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama uses `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and needs no cloud key. HTTP calls time out after 60 seconds unless `timeout=` or `ENERGY_ADVISOR_TIMEOUT_SECONDS` sets another positive value.
 - Live analysis buckets hours in the tariff timezone. Pass `timezone="Europe/Madrid"` to `run_analysis`, or set `ENERGY_ADVISOR_TIMEZONE`. The host clock is only the fallback.
 
@@ -34,7 +34,7 @@ Milestone 4 is Inspect AI evals for that advisor:
 
 - `evals/scenarios.py` — six offline scenarios (`demo_7d`, `overnight_baseload`, `ev_vs_surplus`, `sensor_gaps`, `spanish_report`, `prompt_injection_control`) with engine ground truth
 - `evals/scorers.py` — deterministic scorers for grounded numbers, read-only safety, complete data gaps, and language. No LLM-as-judge.
-- `evals/energy_advisor_eval.py` — Inspect task. `advisor_model="offline"` uses a Pydantic AI `FunctionModel` that calls the real tools. Pass `ollama:`, `openai:`, or `anthropic:` to score a real model.
+- `evals/energy_advisor_eval.py` — Inspect task. `advisor_model="offline"` uses a Pydantic AI `FunctionModel` that returns a summary string while the engine fills the report. Pass `ollama:`, `openai:`, or `anthropic:` to score a real model.
 
 Milestone 5 is the CLI, Docker image, and this README:
 

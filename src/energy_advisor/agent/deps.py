@@ -1,7 +1,8 @@
 """Per-run dependencies and cached reads for the advisor agent.
 
-Each accessor talks to ``EnergyDataSource`` at most once. Later tool calls in
-the same run reuse the hourly series, entity statuses, metrics, and findings.
+Each accessor talks to ``EnergyDataSource`` at most once. Later reads in the
+same run, including follow-up tool calls, reuse the hourly series, entity
+statuses, metrics, and findings.
 """
 
 from __future__ import annotations
