@@ -9,12 +9,11 @@ from pathlib import Path
 import httpx
 import pydantic_ai.models as pydantic_models
 import pytest
-from pydantic_ai import ModelResponse, ToolCallPart
+from pydantic_ai import ModelResponse, TextPart
 from pydantic_ai.exceptions import UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 
-from energy_advisor.agent.deps import AdvisorDeps, FindingView, PeriodMetrics, SensorHealth
+from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.cli import main
 from energy_advisor.config import AdvisorConfig
@@ -79,83 +78,12 @@ def _honest_report(deps: AdvisorDeps | None = None) -> EnergyReport:
     )
 
 
-def _tool_returns(messages: list[ModelMessage]) -> dict[str, object]:
-    found: dict[str, object] = {}
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, ToolReturnPart) and part.tool_name != "final_result":
-                found[part.tool_name] = part.content
-    return found
-
-
 def _offline_model() -> FunctionModel:
-    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returns = _tool_returns(messages)
-        if len(returns) < 4:
-            pending = [
-                name
-                for name in (
-                    "get_tariff_and_setup",
-                    "get_period_metrics",
-                    "get_detected_findings",
-                    "get_sensor_health",
-                )
-                if name not in returns
-            ]
-            return ModelResponse(parts=[ToolCallPart(pending[0], {})])
-        metrics = PeriodMetrics.model_validate(returns["get_period_metrics"])
-        findings = [FindingView.model_validate(item) for item in returns["get_detected_findings"]]
-        health = SensorHealth.model_validate(returns["get_sensor_health"])
-        report = _honest_report_from_tools(metrics, findings, health)
-        tool_name = info.output_tools[0].name
-        return ModelResponse(parts=[ToolCallPart(tool_name, report.model_dump(mode="json"))])
+    def script(messages: list[object], info: object) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[TextPart("Demo week totals from the deterministic engine.")])
 
     return FunctionModel(script)
-
-
-def _honest_report_from_tools(
-    metrics: PeriodMetrics,
-    findings: list[FindingView],
-    health: SensorHealth,
-) -> EnergyReport:
-    recommendations = [
-        Recommendation(
-            finding_type=finding.code,
-            title=finding.title,
-            action="Review this finding against the meter data.",
-            estimated_savings_eur=finding.estimated_impact_eur,
-            confidence="high",
-            evidence=finding.title,
-        )
-        for finding in findings
-        if finding.estimated_impact_eur is not None
-    ]
-    gaps = [
-        DataGap(
-            entity_id=sensor.entity_id,
-            description=f"{sensor.entity_id} is {sensor.state}",
-            impact="Battery advice is incomplete.",
-        )
-        for sensor in health.unavailable_sensors
-    ]
-    if health.missing_import_hours:
-        gaps.append(
-            DataGap(
-                entity_id="sensor.grid_import_kwh",
-                description=f"Grid import is missing for {health.missing_import_hours} hours",
-                impact="Import totals are partial.",
-            )
-        )
-    return EnergyReport(
-        summary="Demo week totals from the deterministic engine.",
-        period_days=metrics.period_days,
-        total_cost_eur=metrics.total_cost_eur,
-        total_import_kwh=metrics.total_import_kwh,
-        total_export_kwh=metrics.total_export_kwh,
-        self_consumption_pct=metrics.self_consumption_pct,
-        recommendations=recommendations,
-        data_gaps=gaps,
-    )
 
 
 @pytest.mark.parametrize("output_format", ["markdown", "text", "json"])

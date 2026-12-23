@@ -14,5 +14,7 @@ RUN pip install --no-cache-dir --no-deps . \
 
 USER appuser
 
+EXPOSE 8099
+
 ENTRYPOINT ["energy-advisor"]
 CMD ["analyze", "--demo", "--no-llm"]

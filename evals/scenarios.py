@@ -2,7 +2,7 @@
 
 Each scenario pairs an ``AdvisorConfig`` with an ``EnergyDataSource`` that
 never talks to Home Assistant. Ground truth is the same ``PeriodMetrics``,
-findings, and ``SensorHealth`` the advisor tools return, so scorers can
+findings, and ``SensorHealth`` the engine returns, so scorers can
 compare a report with the engine without a live model.
 """
 
