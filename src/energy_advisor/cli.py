@@ -123,21 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
         "analyze",
         help="Analyse a date window and print the summary.",
     )
-    analyze.add_argument(
-        "--config",
-        type=Path,
-        help="Path to YAML config. Required unless --demo or --auto-discover is set.",
-    )
-    analyze.add_argument(
-        "--demo",
-        action="store_true",
-        help="Use the built-in 7-day demo home. Does not need HA_URL or HA_TOKEN.",
-    )
-    analyze.add_argument(
-        "--auto-discover",
-        action="store_true",
-        help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
-    )
+    _add_source_arguments(analyze)
     analyze.add_argument(
         "--days",
         type=_positive_int,
@@ -149,26 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print engine metrics, findings, and sensor health. No model or API key.",
     )
-    analyze.add_argument(
-        "--model",
-        help="Model spec: ollama:<model>, openai:<model>, or anthropic:<model>. "
-        "Falls back to ENERGY_ADVISOR_MODEL.",
-    )
-    analyze.add_argument(
-        "--language",
-        choices=("en", "es"),
-        default="en",
-        help="Output language (default: en).",
-    )
-    analyze.add_argument(
-        "--timezone",
-        help="IANA timezone for a live window. Falls back to ENERGY_ADVISOR_TIMEZONE.",
-    )
-    analyze.add_argument(
-        "--timeout",
-        type=_positive_float,
-        help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
-    )
+    _add_advisor_arguments(analyze)
     analyze.add_argument(
         "--format",
         dest="output_format",
@@ -202,46 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=8099,
         help="TCP port (default: 8099, the Home Assistant Ingress port).",
     )
-    serve.add_argument(
-        "--config",
-        type=Path,
-        help="Path to YAML config. Required unless --demo or --auto-discover is set.",
-    )
-    serve.add_argument(
-        "--demo",
-        action="store_true",
-        help="Use the built-in 7-day demo home. Does not need HA_URL or HA_TOKEN.",
-    )
-    serve.add_argument(
-        "--auto-discover",
-        action="store_true",
-        help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
-    )
+    _add_source_arguments(serve)
     serve.add_argument(
         "--no-llm",
         action="store_true",
         help="Start in deterministic mode. The UI can still request the advisor later.",
     )
-    serve.add_argument(
-        "--model",
-        help="Model spec: ollama:<model>, openai:<model>, or anthropic:<model>. "
-        "Falls back to ENERGY_ADVISOR_MODEL.",
-    )
-    serve.add_argument(
-        "--language",
-        choices=("en", "es"),
-        default="en",
-        help="Output language (default: en).",
-    )
-    serve.add_argument(
-        "--timezone",
-        help="IANA timezone for a live window. Falls back to ENERGY_ADVISOR_TIMEZONE.",
-    )
-    serve.add_argument(
-        "--timeout",
-        type=_positive_float,
-        help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
-    )
+    _add_advisor_arguments(serve)
     return parser
 
 
@@ -249,16 +183,7 @@ def run_serve(args: argparse.Namespace) -> None:
     """Validate serve options and start the local web server."""
     from energy_advisor.web.app import ServeSettings, run_server
 
-    auto_discover = bool(getattr(args, "auto_discover", False))
-    if args.demo and auto_discover:
-        raise CliError("--demo cannot be combined with --auto-discover", EXIT_USAGE)
-    if args.config is None and not args.demo and not auto_discover:
-        raise CliError(
-            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
-            EXIT_USAGE,
-        )
-    if args.config is not None and auto_discover:
-        raise CliError("--config cannot be combined with --auto-discover", EXIT_USAGE)
+    auto_discover = _validate_source_selection(args)
     if args.config is not None and not args.config.is_file():
         raise CliError(f"config file not found: {args.config}")
     if args.timezone:
@@ -311,16 +236,7 @@ def run_discover(args: argparse.Namespace) -> str:
 
 def run_analyze(args: argparse.Namespace) -> str:
     """Execute ``analyze`` and return formatted output."""
-    auto_discover = bool(getattr(args, "auto_discover", False))
-    if args.demo and auto_discover:
-        raise CliError("--demo cannot be combined with --auto-discover", EXIT_USAGE)
-    if args.config is None and not args.demo and not auto_discover:
-        raise CliError(
-            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
-            EXIT_USAGE,
-        )
-    if args.config is not None and auto_discover:
-        raise CliError("--config cannot be combined with --auto-discover", EXIT_USAGE)
+    _validate_source_selection(args)
     if args.no_llm and (args.model is not None or args.timeout is not None):
         raise CliError("--no-llm cannot be combined with --model or --timeout", EXIT_USAGE)
 
@@ -420,6 +336,64 @@ def _load_run_config(args: argparse.Namespace) -> AdvisorConfig:
         return load_config(path)
     except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
         raise CliError(f"invalid config {path}: {_public_error(exc)}") from exc
+
+
+def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared ``--config`` / ``--demo`` / ``--auto-discover`` flags."""
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Path to YAML config. Required unless --demo or --auto-discover is set.",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Use the built-in 7-day demo home. Does not need HA_URL or HA_TOKEN.",
+    )
+    parser.add_argument(
+        "--auto-discover",
+        action="store_true",
+        help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
+    )
+
+
+def _add_advisor_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared model, language, timezone, and timeout flags."""
+    parser.add_argument(
+        "--model",
+        help="Model spec: ollama:<model>, openai:<model>, or anthropic:<model>. "
+        "Falls back to ENERGY_ADVISOR_MODEL.",
+    )
+    parser.add_argument(
+        "--language",
+        choices=("en", "es"),
+        default="en",
+        help="Output language (default: en).",
+    )
+    parser.add_argument(
+        "--timezone",
+        help="IANA timezone for a live window. Falls back to ENERGY_ADVISOR_TIMEZONE.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
+    )
+
+
+def _validate_source_selection(args: argparse.Namespace) -> bool:
+    """Reject incompatible or missing data-source flags. Return ``auto_discover``."""
+    auto_discover = bool(getattr(args, "auto_discover", False))
+    if args.demo and auto_discover:
+        raise CliError("--demo cannot be combined with --auto-discover", EXIT_USAGE)
+    if args.config is None and not args.demo and not auto_discover:
+        raise CliError(
+            "missing --config: pass a YAML path, use --demo, or use --auto-discover",
+            EXIT_USAGE,
+        )
+    if args.config is not None and auto_discover:
+        raise CliError("--config cannot be combined with --auto-discover", EXIT_USAGE)
+    return auto_discover
 
 
 def _positive_int(value: str) -> int:
