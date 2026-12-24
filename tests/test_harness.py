@@ -339,7 +339,7 @@ def test_api_analyze_never_returns_raw_json_summary(monkeypatch: pytest.MonkeyPa
     model, calls, _prompts = _scripted_model([_JSON_SUMMARY, _JSON_SUMMARY])
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: model,
+            lambda *args, **kwargs: model,
     )
     monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
     client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))
@@ -357,11 +357,11 @@ def test_api_ask_never_returns_raw_json_or_tool_calls(monkeypatch: pytest.Monkey
     ask_model, calls, _prompts = _scripted_model([_TOOL_CALL_JSON, _FENCED_JSON])
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: report_model,
+            lambda *args, **kwargs: report_model,
     )
     monkeypatch.setattr(
         "energy_advisor.agent.qa.resolve_model",
-        lambda model_name=None, timeout=None: ask_model,
+            lambda *args, **kwargs: ask_model,
     )
     monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
     client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))
@@ -386,11 +386,11 @@ def test_api_ask_retry_can_recover_plain_prose(monkeypatch: pytest.MonkeyPatch) 
     )
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: report_model,
+            lambda *args, **kwargs: report_model,
     )
     monkeypatch.setattr(
         "energy_advisor.agent.qa.resolve_model",
-        lambda model_name=None, timeout=None: ask_model,
+            lambda *args, **kwargs: ask_model,
     )
     monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
     client = TestClient(create_app(ServeSettings(demo=True, no_llm=False, model="ollama:llama3.2")))

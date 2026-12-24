@@ -36,13 +36,20 @@ async def run_followup(
     language: Literal["en", "es"] = "en",
     timeout: float | None = None,
     capabilities: ModelCapabilities | None = None,
+    ollama_base_url: str | None = None,
+    api_key: str | None = None,
 ) -> str:
     """Answer ``question`` from the cached snapshot in ``deps``."""
     cleaned = question.strip()
     if not cleaned:
         raise ValueError("question must not be empty")
     request_deps = deps_for_language(deps, language)
-    resolved = resolve_model(model, timeout=timeout)
+    resolved = resolve_model(
+        model,
+        timeout=timeout,
+        ollama_base_url=ollama_base_url,
+        api_key=api_key,
+    )
     selected = capabilities or model_capabilities(model, resolved=resolved)
     return await answer_followup(
         cleaned,

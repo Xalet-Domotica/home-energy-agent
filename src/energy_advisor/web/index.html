@@ -12,6 +12,8 @@
       --blue-dark: #1e3a8a;
       --orange: #ea580c;
       --orange-dark: #9a3412;
+      --teal: #0f766e;
+      --teal-dark: #115e59;
       --ink: #1f2937;
       --muted: #4b5563;
       --line: #d1d5db;
@@ -50,24 +52,31 @@
       font-weight: 600;
     }
     .status.live { border-color: var(--orange); color: var(--orange-dark); background: #fff7ed; }
-    .controls, .panel, .ask {
+    .controls, .panel, .ask, .setup {
       background: var(--card);
       border: 1px solid var(--line);
       padding: 1rem;
       margin: 1rem 0;
     }
-    .controls {
+    .controls, .setup-row, .setup-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 0.75rem 1rem;
       align-items: center;
     }
+    .setup-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.75rem 1rem;
+      margin: 0.75rem 0;
+    }
+    .field { display: flex; flex-direction: column; gap: 0.3rem; }
     label { font-weight: 600; }
-    select, textarea, button {
+    select, textarea, button, input[type="text"], input[type="password"], input[type="url"] {
       font: inherit;
       color: inherit;
     }
-    select, textarea {
+    select, textarea, input[type="text"], input[type="password"], input[type="url"] {
       border: 1px solid var(--line);
       padding: 0.4rem 0.5rem;
       background: #fff;
@@ -80,8 +89,12 @@
       font-weight: 700;
       cursor: pointer;
     }
+    button.secondary {
+      background: #fff;
+      color: var(--blue-dark);
+    }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
-    button:focus, select:focus, textarea:focus {
+    button:focus, select:focus, textarea:focus, input:focus {
       outline: 3px solid var(--focus);
       outline-offset: 2px;
     }
@@ -108,6 +121,26 @@
       white-space: pre-wrap;
     }
     .banner.error { border-color: var(--orange-dark); }
+    .probe {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      border: 2px solid var(--blue);
+      color: var(--blue-dark);
+      background: #eff6ff;
+      padding: 0.25rem 0.65rem;
+      font-weight: 600;
+      margin-top: 0.75rem;
+    }
+    .probe.ok { border-color: var(--teal); color: var(--teal-dark); background: #f0fdfa; }
+    .probe.fail { border-color: var(--orange); color: var(--orange-dark); background: #fff7ed; }
+    .key-note {
+      border: 2px solid var(--teal);
+      color: var(--teal-dark);
+      background: #f0fdfa;
+      padding: 0.45rem 0.65rem;
+      margin: 0.5rem 0 0;
+    }
     ul { padding-left: 1.2rem; }
     li { margin: 0.45rem 0; }
     .item {
@@ -141,6 +174,69 @@
     <div class="status" id="source-status">Demo</div>
   </header>
   <main>
+    <section class="setup" aria-label="Language model setup">
+      <h2 id="setup-heading">Language model</h2>
+      <p class="muted" id="setup-help">Choose a provider, test the connection, then apply it for Analyze and Ask.</p>
+      <div class="setup-grid">
+        <div class="field">
+          <label for="provider" id="provider-label">Provider</label>
+          <select id="provider">
+            <option value="none">Deterministic (No LLM)</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="ollama-fields" class="hidden">
+        <div class="setup-grid">
+          <div class="field">
+            <label for="ollama-url" id="ollama-url-label">Ollama base URL</label>
+            <input type="url" id="ollama-url" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="ollama-model" id="ollama-model-label">Installed model</label>
+            <select id="ollama-model"></select>
+          </div>
+          <div class="field">
+            <label for="ollama-model-custom" id="ollama-custom-label">Or type a model name</label>
+            <input type="text" id="ollama-model-custom" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <div class="setup-actions">
+          <button type="button" class="secondary" id="ollama-test-btn">Test connection &amp; detect models</button>
+        </div>
+      </div>
+
+      <div id="cloud-fields" class="hidden">
+        <div class="setup-grid">
+          <div class="field">
+            <label for="cloud-model" id="cloud-model-label">Model</label>
+            <select id="cloud-model"></select>
+          </div>
+          <div class="field">
+            <label for="cloud-model-custom" id="cloud-custom-label">Or type a custom model name</label>
+            <input type="text" id="cloud-model-custom" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="api-key" id="api-key-label">API key</label>
+            <input type="password" id="api-key" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <p class="key-note hidden" id="key-note"></p>
+        <div class="setup-actions">
+          <button type="button" class="secondary" id="cloud-test-btn">Test connection</button>
+        </div>
+      </div>
+
+      <div class="setup-actions" style="margin-top: 0.85rem;">
+        <button type="button" id="apply-btn">Apply for this session</button>
+      </div>
+      <div class="probe" id="probe-status" role="status">Not tested</div>
+      <p class="muted" id="persist-hint">To keep this after an add-on restart, save the same values in Home Assistant Add-on Options.</p>
+    </section>
+
     <section class="controls" aria-label="Analysis controls">
       <button type="button" id="run-btn">Run / Refresh Analysis</button>
       <label for="language"><span id="language-label">Language</span>
@@ -148,10 +244,6 @@
           <option value="en">English</option>
           <option value="es">Español</option>
         </select>
-      </label>
-      <label>
-        <input type="checkbox" id="no-llm">
-        <span id="no-llm-label">Deterministic only (no LLM)</span>
       </label>
     </section>
 
@@ -200,7 +292,6 @@
         lede: "Read-only 7-day summary from the deterministic engine.",
         run: "Run / Refresh Analysis",
         language: "Language",
-        noLlm: "Deterministic only (no LLM)",
         demo: "Demo",
         live: "Live",
         auto: "Auto-discover",
@@ -213,7 +304,7 @@
         askHelp: "Follow-up questions use the cached 7-day snapshot.",
         askDisabled: "Follow-up questions are disabled while deterministic-only mode is active.",
         askNeedRun: "Run an analysis with the language-model advisor before asking a question.",
-        askPendingToggle: "Changing deterministic-only mode applies on the next analysis run.",
+        askPendingToggle: "Apply the language-model choice to enable or disable follow-up questions.",
         warning: "Warning",
         note: "Note",
         askBtn: "Ask",
@@ -229,14 +320,66 @@
         running: "Running analysis…",
         asking: "Asking…",
         emptyQuestion: "Enter a question about the current report.",
-        na: "n/a"
+        na: "n/a",
+        setup: "Language model",
+        setupHelp: "Choose a provider, test the connection, then apply it for Analyze and Ask.",
+        provider: "Provider",
+        providerNone: "Deterministic (No LLM)",
+        providerOllama: "Ollama (Local)",
+        providerOpenai: "OpenAI",
+        providerAnthropic: "Anthropic",
+        ollamaUrl: "Ollama base URL",
+        ollamaModel: "Installed model",
+        ollamaCustom: "Or type a model name",
+        ollamaTest: "Test connection & detect models",
+        cloudModel: "Model",
+        cloudCustom: "Or type a custom model name",
+        apiKey: "API key",
+        cloudTest: "Test connection",
+        apply: "Apply for this session",
+        persist: "To keep this after an add-on restart, save the same values in Home Assistant Add-on Options.",
+        probeIdle: "Not tested",
+        probeOk: "Connected",
+        probeFail: "Failed",
+        testing: "Testing connection…",
+        applying: "Applying model setup…",
+        keySavedOpenai: "An OpenAI API key is already configured. Leave the field blank to keep using it.",
+        keySavedAnthropic: "An Anthropic API key is already configured. Leave the field blank to keep using it.",
+        keyPlaceholderSaved: "Key already configured",
+        keyPlaceholderEmpty: "Paste API key",
+        needModel: "Choose or type a model name before applying.",
+        detectFirst: "Test the Ollama connection to load installed models, or type a model name.",
+        ollama_connected: "Connected to Ollama at {host}:{port}. Found {count} model(s).",
+        ollama_no_models: "Connected to Ollama at {host}:{port}, but no models are installed. Run ollama pull llama3.2 and try again.",
+        ollama_timeout: "Timed out connecting to Ollama at {host}:{port}. Check that Ollama is running and reachable.",
+        ollama_unreachable: "Cannot reach Ollama at {host}:{port}. If Ollama runs on another machine, set OLLAMA_HOST=0.0.0.0.",
+        ollama_http_error: "Could not reach Ollama at {host}:{port}. Check the URL and that Ollama is listening.",
+        ollama_bad_status: "Ollama at {host}:{port} returned HTTP {status}. Confirm the base URL.",
+        ollama_bad_payload: "Ollama at {host}:{port} did not return a model list.",
+        response_too_large: "The provider response is too large to read safely.",
+        url_required: "{field} is required.",
+        url_too_long: "{field} is too long.",
+        url_invalid_chars: "{field} contains invalid characters.",
+        url_scheme: "{field} must start with http:// or https://.",
+        url_credentials: "{field} must not include a username or password.",
+        url_host: "{field} is missing a host.",
+        url_query: "{field} must not include a query or fragment.",
+        url_invalid_port: "{field} has an invalid port.",
+        cloud_accepted: "{provider} accepted the API key.",
+        cloud_timeout: "Timed out connecting to {provider}. Try again in a moment.",
+        cloud_unreachable: "Could not reach {provider}. Check network access and try again.",
+        cloud_auth: "{provider} rejected the API key. Check the key and try again.",
+        cloud_bad_status: "{provider} returned HTTP {status}. Try again later.",
+        cloud_key_required: "{provider} needs an API key. Paste a key or save one in Add-on Options.",
+        model_required: "Choose or type a model name before applying.",
+        apply_deterministic: "Deterministic mode is active for this session.",
+        apply_model: "Using {model} for Analyze and Ask in this session."
       },
       es: {
         title: "Asesor de energía del hogar",
         lede: "Resumen de solo lectura de 7 días del motor determinista.",
         run: "Ejecutar / actualizar análisis",
         language: "Idioma",
-        noLlm: "Solo determinista (sin LLM)",
         demo: "Demo",
         live: "En vivo",
         auto: "Autodescubrir",
@@ -249,7 +392,7 @@
         askHelp: "Las preguntas de seguimiento usan la instantánea de 7 días en caché.",
         askDisabled: "Las preguntas de seguimiento están desactivadas en modo solo determinista.",
         askNeedRun: "Ejecuta un análisis con el asesor de modelo de lenguaje antes de preguntar.",
-        askPendingToggle: "El modo solo determinista se aplica en el siguiente análisis.",
+        askPendingToggle: "Aplica el modelo de lenguaje para activar o desactivar las preguntas de seguimiento.",
         warning: "Aviso",
         note: "Nota",
         askBtn: "Preguntar",
@@ -265,14 +408,69 @@
         running: "Ejecutando el análisis…",
         asking: "Preguntando…",
         emptyQuestion: "Escribe una pregunta sobre el informe actual.",
-        na: "n/d"
+        na: "n/d",
+        setup: "Modelo de lenguaje",
+        setupHelp: "Elige un proveedor, prueba la conexión y aplícalo para Analizar y Preguntar.",
+        provider: "Proveedor",
+        providerNone: "Determinista (sin LLM)",
+        providerOllama: "Ollama (local)",
+        providerOpenai: "OpenAI",
+        providerAnthropic: "Anthropic",
+        ollamaUrl: "URL base de Ollama",
+        ollamaModel: "Modelo instalado",
+        ollamaCustom: "O escribe un nombre de modelo",
+        ollamaTest: "Probar conexión y detectar modelos",
+        cloudModel: "Modelo",
+        cloudCustom: "O escribe un modelo personalizado",
+        apiKey: "Clave API",
+        cloudTest: "Probar conexión",
+        apply: "Aplicar en esta sesión",
+        persist: "Para conservarlo tras reiniciar el complemento, guarda los mismos valores en las opciones del complemento.",
+        probeIdle: "Sin probar",
+        probeOk: "Conectado",
+        probeFail: "Error",
+        testing: "Probando la conexión…",
+        applying: "Aplicando la configuración del modelo…",
+        keySavedOpenai: "Ya hay una clave API de OpenAI configurada. Deja el campo vacío para seguir usándola.",
+        keySavedAnthropic: "Ya hay una clave API de Anthropic configurada. Deja el campo vacío para seguir usándola.",
+        keyPlaceholderSaved: "Clave ya configurada",
+        keyPlaceholderEmpty: "Pega la clave API",
+        needModel: "Elige o escribe un nombre de modelo antes de aplicar.",
+        detectFirst: "Prueba la conexión con Ollama para cargar los modelos instalados, o escribe un nombre.",
+        ollama_connected: "Conectado a Ollama en {host}:{port}. Se encontraron {count} modelo(s).",
+        ollama_no_models: "Conectado a Ollama en {host}:{port}, pero no hay modelos instalados. Ejecuta ollama pull llama3.2 e inténtalo de nuevo.",
+        ollama_timeout: "Tiempo de espera agotado al conectar con Ollama en {host}:{port}. Comprueba que Ollama está en marcha y es accesible.",
+        ollama_unreachable: "No se puede alcanzar Ollama en {host}:{port}. Si Ollama está en otra máquina, configura OLLAMA_HOST=0.0.0.0.",
+        ollama_http_error: "No se pudo conectar con Ollama en {host}:{port}. Revisa la URL y que Ollama escuche en la red.",
+        ollama_bad_status: "Ollama en {host}:{port} devolvió HTTP {status}. Confirma la URL base.",
+        ollama_bad_payload: "Ollama en {host}:{port} no devolvió una lista de modelos.",
+        response_too_large: "La respuesta del proveedor es demasiado grande para leerla con seguridad.",
+        url_required: "{field} es obligatorio.",
+        url_too_long: "{field} es demasiado largo.",
+        url_invalid_chars: "{field} contiene caracteres no válidos.",
+        url_scheme: "{field} debe empezar por http:// o https://.",
+        url_credentials: "{field} no debe incluir usuario ni contraseña.",
+        url_host: "{field} no tiene host.",
+        url_query: "{field} no debe incluir consulta ni fragmento.",
+        url_invalid_port: "{field} tiene un puerto no válido.",
+        cloud_accepted: "{provider} aceptó la clave API.",
+        cloud_timeout: "Tiempo de espera agotado al conectar con {provider}. Inténtalo de nuevo.",
+        cloud_unreachable: "No se pudo conectar con {provider}. Revisa el acceso a la red.",
+        cloud_auth: "{provider} rechazó la clave API. Revisa la clave e inténtalo de nuevo.",
+        cloud_bad_status: "{provider} devolvió HTTP {status}. Inténtalo más tarde.",
+        cloud_key_required: "{provider} necesita una clave API. Pega una clave o guárdala en las opciones del complemento.",
+        model_required: "Elige o escribe un nombre de modelo antes de aplicar.",
+        apply_deterministic: "El modo determinista está activo en esta sesión.",
+        apply_model: "Usando {model} para Analizar y Preguntar en esta sesión."
       }
     };
 
     const state = {
       health: null,
+      llm: null,
       snapshot: null,
-      language: "en"
+      language: "en",
+      ollamaModels: []
     };
 
     const els = {
@@ -281,8 +479,6 @@
       source: document.getElementById("source-status"),
       run: document.getElementById("run-btn"),
       language: document.getElementById("language"),
-      noLlm: document.getElementById("no-llm"),
-      noLlmLabel: document.getElementById("no-llm-label"),
       languageLabel: document.getElementById("language-label"),
       banner: document.getElementById("banner"),
       notes: document.getElementById("notes"),
@@ -305,7 +501,31 @@
       askHelp: document.getElementById("ask-help"),
       question: document.getElementById("question"),
       askBtn: document.getElementById("ask-btn"),
-      answer: document.getElementById("answer")
+      answer: document.getElementById("answer"),
+      setupHeading: document.getElementById("setup-heading"),
+      setupHelp: document.getElementById("setup-help"),
+      providerLabel: document.getElementById("provider-label"),
+      provider: document.getElementById("provider"),
+      ollamaFields: document.getElementById("ollama-fields"),
+      ollamaUrlLabel: document.getElementById("ollama-url-label"),
+      ollamaUrl: document.getElementById("ollama-url"),
+      ollamaModelLabel: document.getElementById("ollama-model-label"),
+      ollamaModel: document.getElementById("ollama-model"),
+      ollamaCustomLabel: document.getElementById("ollama-custom-label"),
+      ollamaCustom: document.getElementById("ollama-model-custom"),
+      ollamaTest: document.getElementById("ollama-test-btn"),
+      cloudFields: document.getElementById("cloud-fields"),
+      cloudModelLabel: document.getElementById("cloud-model-label"),
+      cloudModel: document.getElementById("cloud-model"),
+      cloudCustomLabel: document.getElementById("cloud-custom-label"),
+      cloudCustom: document.getElementById("cloud-model-custom"),
+      apiKeyLabel: document.getElementById("api-key-label"),
+      apiKey: document.getElementById("api-key"),
+      keyNote: document.getElementById("key-note"),
+      cloudTest: document.getElementById("cloud-test-btn"),
+      applyBtn: document.getElementById("apply-btn"),
+      probe: document.getElementById("probe-status"),
+      persistHint: document.getElementById("persist-hint")
     };
 
     function t(key) {
@@ -327,13 +547,74 @@
       setText(els.banner, "");
     }
 
+    function setProbe(kind, message) {
+      els.probe.classList.remove("ok", "fail");
+      if (kind === "ok") els.probe.classList.add("ok");
+      if (kind === "fail") els.probe.classList.add("fail");
+      const label = kind === "ok" ? t("probeOk") : kind === "fail" ? t("probeFail") : t("probeIdle");
+      const icon = kind === "ok" ? "[OK]" : kind === "fail" ? "[!]" : "[ ]";
+      setText(els.probe, icon + " " + label + (message ? " — " + message : ""));
+    }
+
+    function fillSelect(select, values, selected) {
+      clearNode(select);
+      values.forEach(function (value) {
+        const option = document.createElement("option");
+        option.value = value;
+        setText(option, value);
+        select.appendChild(option);
+      });
+      if (selected && values.indexOf(selected) !== -1) {
+        select.value = selected;
+      }
+    }
+
+    function selectedModel() {
+      const provider = els.provider.value;
+      if (provider === "ollama") {
+        return (els.ollamaCustom.value.trim() || els.ollamaModel.value || "").trim();
+      }
+      if (provider === "openai" || provider === "anthropic") {
+        return (els.cloudCustom.value.trim() || els.cloudModel.value || "").trim();
+      }
+      return "";
+    }
+
+    function updateProviderFields() {
+      const provider = els.provider.value;
+      els.ollamaFields.classList.toggle("hidden", provider !== "ollama");
+      els.cloudFields.classList.toggle("hidden", provider !== "openai" && provider !== "anthropic");
+      const llm = state.llm || {};
+      if (provider === "openai" || provider === "anthropic") {
+        const defaults = provider === "openai" ? (llm.openai_models || []) : (llm.anthropic_models || []);
+        fillSelect(els.cloudModel, defaults, llm.provider === provider ? llm.model : defaults[0]);
+        const saved = provider === "openai" ? llm.openai_key_configured : llm.anthropic_key_configured;
+        els.apiKey.placeholder = saved ? t("keyPlaceholderSaved") : t("keyPlaceholderEmpty");
+        if (saved) {
+          els.keyNote.classList.remove("hidden");
+          setText(els.keyNote, provider === "openai" ? t("keySavedOpenai") : t("keySavedAnthropic"));
+        } else {
+          els.keyNote.classList.add("hidden");
+          setText(els.keyNote, "");
+        }
+      }
+      if (provider === "ollama") {
+        const models = state.ollamaModels.length
+          ? state.ollamaModels
+          : (llm.provider === "ollama" && llm.model ? [llm.model] : []);
+        fillSelect(els.ollamaModel, models, llm.provider === "ollama" ? llm.model : models[0]);
+        if (!els.ollamaUrl.value) {
+          els.ollamaUrl.value = llm.ollama_base_url || "http://localhost:11434/v1";
+        }
+      }
+    }
+
     function applyLanguage() {
       document.documentElement.lang = state.language;
       setText(els.title, t("title"));
       setText(els.lede, t("lede"));
       setText(els.run, t("run"));
       setText(els.languageLabel, t("language"));
-      setText(els.noLlmLabel, t("noLlm"));
       setText(els.kpiHeading, t("kpis"));
       setText(els.summaryHeading, t("summary"));
       setText(els.recsHeading, t("recs"));
@@ -341,6 +622,24 @@
       setText(els.healthHeading, t("health"));
       setText(els.askHeading, t("ask"));
       setText(els.askBtn, t("askBtn"));
+      setText(els.setupHeading, t("setup"));
+      setText(els.setupHelp, t("setupHelp"));
+      setText(els.providerLabel, t("provider"));
+      els.provider.options[0].textContent = t("providerNone");
+      els.provider.options[1].textContent = t("providerOllama");
+      els.provider.options[2].textContent = t("providerOpenai");
+      els.provider.options[3].textContent = t("providerAnthropic");
+      setText(els.ollamaUrlLabel, t("ollamaUrl"));
+      setText(els.ollamaModelLabel, t("ollamaModel"));
+      setText(els.ollamaCustomLabel, t("ollamaCustom"));
+      setText(els.ollamaTest, t("ollamaTest"));
+      setText(els.cloudModelLabel, t("cloudModel"));
+      setText(els.cloudCustomLabel, t("cloudCustom"));
+      setText(els.apiKeyLabel, t("apiKey"));
+      setText(els.cloudTest, t("cloudTest"));
+      setText(els.applyBtn, t("apply"));
+      setText(els.persistHint, t("persist"));
+      updateProviderFields();
       updateSource();
       updateAskState();
     }
@@ -514,13 +813,29 @@
       updateAskState();
     }
 
+    function localizedProbe(payload, fallback) {
+      if (payload && payload.code && I18N[state.language][payload.code]) {
+        return formatTemplate(t(payload.code), payload.params || {});
+      }
+      return fallback || "";
+    }
+
+    function formatTemplate(template, params) {
+      const labels = { openai: "OpenAI", anthropic: "Anthropic", ollama: "Ollama" };
+      return String(template).replace(/\{([a-z_]+)\}/g, function (_match, key) {
+        const value = params[key];
+        if (key === "provider" && labels[value]) return labels[value];
+        return value == null ? "" : String(value);
+      });
+    }
+
     function updateAskState() {
       const snapshot = state.snapshot;
-      const enabled = Boolean(snapshot && snapshot.ask_enabled);
+      const enabled = Boolean(state.health && state.health.ask_enabled);
       els.question.disabled = !enabled;
       els.askBtn.disabled = !enabled;
       const pendingToggle = Boolean(
-        snapshot && els.noLlm.checked === Boolean(snapshot.ask_enabled)
+        snapshot && state.llm && Boolean(state.llm.no_llm) !== Boolean(snapshot.mode === "deterministic")
       );
       if (!snapshot) {
         setText(els.askHelp, t("askNeedRun"));
@@ -544,10 +859,11 @@
         }
       }
       if (!response.ok) {
-        const message = payload && payload.error
-          ? payload.error
+        const message = payload
+          ? localizedProbe(payload, payload.error)
           : "HTTP " + response.status + " " + response.statusText;
-        throw new Error(message);
+        const error = new Error(message || ("HTTP " + response.status + " " + response.statusText));
+        throw error;
       }
       if (payload == null) {
         throw new Error("HTTP " + response.status + " " + response.statusText);
@@ -555,14 +871,102 @@
       return payload;
     }
 
+    function syncFromLlm(llm) {
+      state.llm = llm;
+      els.provider.value = llm.no_llm ? "none" : (llm.provider || "none");
+      if (llm.ollama_base_url) els.ollamaUrl.value = llm.ollama_base_url;
+      updateProviderFields();
+    }
+
     async function loadHealth() {
       const response = await fetch("./api/health");
       state.health = await readJson(response);
       state.language = state.health.language || "en";
       els.language.value = state.language;
-      els.noLlm.checked = Boolean(state.health.no_llm) || !state.health.llm_configured;
-      if (!state.health.llm_configured) els.noLlm.disabled = true;
+      const llmResponse = await fetch("./api/llm");
+      syncFromLlm(await readJson(llmResponse));
       applyLanguage();
+      setProbe("idle");
+    }
+
+    async function testOllama() {
+      hideBanner();
+      els.ollamaTest.disabled = true;
+      setProbe("idle", t("testing"));
+      try {
+        const response = await fetch("./api/llm/ollama/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base_url: els.ollamaUrl.value.trim() || null })
+        });
+        const payload = await readJson(response);
+        state.ollamaModels = payload.models || [];
+        if (payload.base_url) els.ollamaUrl.value = payload.base_url;
+        fillSelect(els.ollamaModel, state.ollamaModels, state.ollamaModels[0]);
+        setProbe("ok", localizedProbe(payload, payload.message));
+      } catch (error) {
+        setProbe("fail", error.message);
+      } finally {
+        els.ollamaTest.disabled = false;
+      }
+    }
+
+    async function testCloud() {
+      hideBanner();
+      els.cloudTest.disabled = true;
+      setProbe("idle", t("testing"));
+      try {
+        const body = { provider: els.provider.value, model: selectedModel() || null };
+        const key = els.apiKey.value.trim();
+        if (key) body.api_key = key;
+        const response = await fetch("./api/llm/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const payload = await readJson(response);
+        setProbe("ok", localizedProbe(payload, payload.message));
+      } catch (error) {
+        setProbe("fail", error.message);
+      } finally {
+        els.cloudTest.disabled = false;
+      }
+    }
+
+    async function applySetup() {
+      hideBanner();
+      const provider = els.provider.value;
+      const model = selectedModel();
+      if (provider !== "none" && !model) {
+        showBanner(provider === "ollama" ? t("detectFirst") : t("needModel"), true);
+        return;
+      }
+      els.applyBtn.disabled = true;
+      showBanner(t("applying"), false);
+      try {
+        const body = { provider: provider, model: model || null };
+        if (provider === "ollama") body.ollama_base_url = els.ollamaUrl.value.trim() || null;
+        const key = els.apiKey.value.trim();
+        if (key) body.api_key = key;
+        const response = await fetch("./api/llm/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const payload = await readJson(response);
+        els.apiKey.value = "";
+        syncFromLlm(payload);
+        hideBanner();
+        setProbe("ok", localizedProbe(payload, payload.message));
+        const health = await fetch("./api/health");
+        state.health = await readJson(health);
+        updateAskState();
+      } catch (error) {
+        showBanner(error.message, true);
+        setProbe("fail", error.message);
+      } finally {
+        els.applyBtn.disabled = false;
+      }
     }
 
     async function runAnalysis() {
@@ -570,17 +974,21 @@
       els.run.disabled = true;
       showBanner(t("running"), false);
       try {
+        const noLlm = Boolean(state.llm && state.llm.no_llm);
         const response = await fetch("./api/analyze", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            no_llm: els.noLlm.checked,
+            no_llm: noLlm,
             language: els.language.value
           })
         });
         const payload = await readJson(response);
         hideBanner();
         renderSnapshot(payload);
+        const health = await fetch("./api/health");
+        state.health = await readJson(health);
+        updateAskState();
       } catch (error) {
         showBanner(error.message, true);
       } finally {
@@ -624,7 +1032,17 @@
       applyLanguage();
       if (state.snapshot) renderSnapshot(state.snapshot);
     });
-    els.noLlm.addEventListener("change", updateAskState);
+    els.provider.addEventListener("change", function () {
+      els.apiKey.value = "";
+      els.cloudCustom.value = "";
+      els.ollamaCustom.value = "";
+      updateProviderFields();
+      setProbe("idle");
+      updateAskState();
+    });
+    els.ollamaTest.addEventListener("click", testOllama);
+    els.cloudTest.addEventListener("click", testCloud);
+    els.applyBtn.addEventListener("click", applySetup);
 
     loadHealth().catch(function (error) {
       showBanner(error.message, true);

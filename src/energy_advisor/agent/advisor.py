@@ -160,6 +160,8 @@ async def run_analysis(
     prompt: str | None = None,
     timeout: float | None = None,
     deps: AdvisorDeps | None = None,
+    ollama_base_url: str | None = None,
+    api_key: str | None = None,
 ) -> EnergyReport:
     """Return an engine report, using the model only for the summary.
 
@@ -177,7 +179,12 @@ async def run_analysis(
             language=language,
             timezone=timezone,
         )
-    resolved = resolve_model(model, timeout=timeout)
+    resolved = resolve_model(
+        model,
+        timeout=timeout,
+        ollama_base_url=ollama_base_url,
+        api_key=api_key,
+    )
     report = build_engine_report(
         deps.period_metrics(),
         deps.findings(),

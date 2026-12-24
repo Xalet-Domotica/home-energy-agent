@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Let the Ingress UI configure and test Deterministic, Ollama, OpenAI, or Anthropic without a blind restart.
+- Detect installed Ollama models from the UI and keep API keys out of every response.
+- Apply a model choice to the current session; persist it in Add-on Options for later restarts.
+
 ## 0.2.0
 
 - Package the read-only energy advisor as a Home Assistant add-on with Ingress on port 8099.

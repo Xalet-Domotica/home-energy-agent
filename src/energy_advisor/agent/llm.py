@@ -55,12 +55,18 @@ def resolve_model(
     model_name: str | Model | None = None,
     *,
     timeout: float | None = None,
+    ollama_base_url: str | None = None,
+    api_key: str | None = None,
 ) -> Model:
     """Return a Pydantic AI model for ``model_name`` or ``ENERGY_ADVISOR_MODEL``.
 
     ``timeout`` is the HTTP timeout in seconds for ``ollama:``, ``openai:``,
     and ``anthropic:`` providers. When it is omitted, ``ENERGY_ADVISOR_TIMEOUT_SECONDS``
     is used, then ``DEFAULT_LLM_TIMEOUT_SECONDS``.
+
+    ``ollama_base_url`` and ``api_key`` override the process environment for
+    this call only. The web UI uses those overrides so a session apply does
+    not mutate ``os.environ``.
 
     Raises ``ValueError`` when the name is missing, the provider prefix is
     unsupported, a cloud provider has no API key in the environment, or the
@@ -91,11 +97,20 @@ def resolve_model(
         raise ValueError(f"model name {spec!r} is missing the model id after '{prefix}:'")
 
     if prefix == "ollama":
-        return _stamp_provider(_ollama_model(model_id, timeout_seconds), "ollama")
+        return _stamp_provider(
+            _ollama_model(model_id, timeout_seconds, base_url=ollama_base_url),
+            "ollama",
+        )
     if prefix == "openai":
-        return _stamp_provider(_openai_model(model_id, timeout_seconds), "openai")
+        return _stamp_provider(
+            _openai_model(model_id, timeout_seconds, api_key=api_key),
+            "openai",
+        )
     if prefix == "anthropic":
-        return _stamp_provider(_anthropic_model(model_id, timeout_seconds), "anthropic")
+        return _stamp_provider(
+            _anthropic_model(model_id, timeout_seconds, api_key=api_key),
+            "anthropic",
+        )
     raise ValueError(
         f"unsupported provider prefix {prefix!r} in {spec!r}: "
         f"supported prefixes are {', '.join(_SUPPORTED_PREFIXES)}"
@@ -180,36 +195,53 @@ def _http_client(timeout_seconds: float) -> httpx2.AsyncClient:
     return httpx2.AsyncClient(timeout=timeout_seconds)
 
 
-def _ollama_model(model_id: str, timeout_seconds: float) -> OpenAIChatModel:
-    base_url = os.environ.get("OLLAMA_BASE_URL", "").strip() or DEFAULT_OLLAMA_BASE_URL
+def _ollama_model(
+    model_id: str,
+    timeout_seconds: float,
+    *,
+    base_url: str | None = None,
+) -> OpenAIChatModel:
+    resolved_url = (base_url or "").strip() or (
+        os.environ.get("OLLAMA_BASE_URL", "").strip() or DEFAULT_OLLAMA_BASE_URL
+    )
     return OpenAIChatModel(
         model_id,
         provider=OpenAIProvider(
-            base_url=base_url,
+            base_url=resolved_url,
             api_key=_OLLAMA_DUMMY_KEY,
             http_client=_http_client(timeout_seconds),
         ),
     )
 
 
-def _openai_model(model_id: str, timeout_seconds: float) -> OpenAIChatModel:
-    api_key = _require_env_key("OPENAI_API_KEY", "openai")
+def _openai_model(
+    model_id: str,
+    timeout_seconds: float,
+    *,
+    api_key: str | None = None,
+) -> OpenAIChatModel:
+    key = _require_key("OPENAI_API_KEY", "openai", api_key)
     return OpenAIChatModel(
         model_id,
-        provider=OpenAIProvider(api_key=api_key, http_client=_http_client(timeout_seconds)),
+        provider=OpenAIProvider(api_key=key, http_client=_http_client(timeout_seconds)),
     )
 
 
-def _anthropic_model(model_id: str, timeout_seconds: float) -> AnthropicModel:
-    api_key = _require_env_key("ANTHROPIC_API_KEY", "anthropic")
+def _anthropic_model(
+    model_id: str,
+    timeout_seconds: float,
+    *,
+    api_key: str | None = None,
+) -> AnthropicModel:
+    key = _require_key("ANTHROPIC_API_KEY", "anthropic", api_key)
     return AnthropicModel(
         model_id,
-        provider=AnthropicProvider(api_key=api_key, http_client=_http_client(timeout_seconds)),
+        provider=AnthropicProvider(api_key=key, http_client=_http_client(timeout_seconds)),
     )
 
 
-def _require_env_key(variable: str, provider: str) -> str:
-    value = os.environ.get(variable, "").strip()
+def _require_key(variable: str, provider: str, override: str | None) -> str:
+    value = (override or "").strip() or os.environ.get(variable, "").strip()
     if not value:
         raise ValueError(
             f"{variable} is required for {provider} models and is not read from config YAML"

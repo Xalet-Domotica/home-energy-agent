@@ -1,5 +1,5 @@
 name: "Home Energy Advisor"
-version: "0.2.0"
+version: "0.3.0"
 slug: "home_energy_agent"
 description: "Read-only energy advisor with Energy Dashboard auto-discovery"
 url: "https://github.com/Xalet-Domotica/home-energy-agent"
