@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Republish the multi-arch GHCR add-on image so Home Assistant can pull the public package.
+
 ## 0.3.0
 
 - Let the Ingress UI configure and test Deterministic, Ollama, OpenAI, or Anthropic without a blind restart.
