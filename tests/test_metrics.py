@@ -1,7 +1,7 @@
 """Deterministic hourly energy and cost totals."""
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -140,8 +140,8 @@ def test_present_zero_is_not_treated_as_a_missing_sensor() -> None:
     assert summary.self_consumption_ratio is None
 
 
-def test_incomplete_solar_or_export_suppresses_the_ratio() -> None:
-    summary = calculate_energy_summary(
+def test_incomplete_solar_or_export_uses_paired_hours_only() -> None:
+    missing_solar = calculate_energy_summary(
         [
             _point(0, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=1),
             _point(1, grid_import_kwh=1, solar_production_kwh=None, grid_export_kwh=1),
@@ -149,10 +149,71 @@ def test_incomplete_solar_or_export_suppresses_the_ratio() -> None:
         _flat(0.10, export_rate=0.05),
     )
 
+    assert missing_solar.solar_kwh == 4
+    assert missing_solar.export_kwh == 2
+    assert missing_solar.self_consumption_ratio == 0.75  # (4 - 1) / 4
+    assert missing_solar.export_credit_eur == 0.1
+
+    missing_export = calculate_energy_summary(
+        [
+            _point(0, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=1),
+            _point(1, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=None),
+        ],
+        _flat(0.10, export_rate=0.05),
+    )
+
+    assert missing_export.solar_kwh == 8
+    assert missing_export.export_kwh == 1
+    assert missing_export.self_consumption_ratio == 0.75  # (4 - 1) / 4
+
+
+def test_self_consumption_is_none_without_a_paired_hour() -> None:
+    summary = calculate_energy_summary(
+        [
+            _point(0, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=None),
+            _point(1, grid_import_kwh=1, solar_production_kwh=None, grid_export_kwh=1),
+        ],
+        _flat(0.10, export_rate=0.05),
+    )
+
     assert summary.solar_kwh == 4
-    assert summary.export_kwh == 2
+    assert summary.export_kwh == 1
     assert summary.self_consumption_ratio is None
-    assert summary.export_credit_eur == 0.1
+
+
+def test_export_above_solar_clamps_self_consumption_to_zero() -> None:
+    summary = calculate_energy_summary(
+        [_point(0, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=6)],
+        _flat(0.10, export_rate=0.05, cap=False),
+    )
+
+    assert summary.self_consumption_ratio == 0  # clamp (4 - 6) / 4
+
+
+def test_live_like_totals_compute_self_consumption_when_hours_are_gappy() -> None:
+    summary = calculate_energy_summary(
+        [
+            _point(
+                10,
+                grid_import_kwh=161.69,
+                grid_export_kwh=9.14,
+                solar_production_kwh=76.21,
+            ),
+            _point(11, grid_import_kwh=0.4, solar_production_kwh=None, grid_export_kwh=None),
+        ],
+        _flat(0.18, export_rate=0.06),
+    )
+
+    expected = float(
+        ((Decimal("76.21") - Decimal("9.14")) / Decimal("76.21")).quantize(
+            Decimal("0.000001"),
+            rounding=ROUND_HALF_UP,
+        )
+    )
+    assert summary.import_kwh == 162.09
+    assert summary.export_kwh == 9.14
+    assert summary.solar_kwh == 76.21
+    assert summary.self_consumption_ratio == expected
 
 
 def test_empty_input_is_a_zero_import_window() -> None:
