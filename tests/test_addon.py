@@ -21,10 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 ADDON = ROOT / "home_energy_agent"
 
 
+def _ignored_part(part: str) -> bool:
+    return part == "__pycache__" or part.endswith(".egg-info")
+
+
 def _copy_tree(source: Path) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for path in sorted(source.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
+        if path.is_file() and not any(_ignored_part(part) for part in path.parts):
             files[str(path.relative_to(source))] = path.read_bytes()
     return files
 
