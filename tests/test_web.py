@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import httpx
@@ -183,7 +184,7 @@ def test_analyze_demo_no_llm() -> None:
 def test_analyze_demo_with_offline_function_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: _offline_report_model(),
+        lambda *args, **kwargs: _offline_report_model(),
     )
     monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
     client = _client(_demo_settings(no_llm=False, model="ollama:llama3.2"))
@@ -258,11 +259,11 @@ def test_ask_happy_path_reuses_cached_snapshot(monkeypatch: pytest.MonkeyPatch) 
     source = CountingSource()
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: _offline_report_model(),
+        lambda *args, **kwargs: _offline_report_model(),
     )
     monkeypatch.setattr(
         "energy_advisor.agent.qa.resolve_model",
-        lambda model_name=None, timeout=None: _offline_qa_model(
+        lambda *args, **kwargs: _offline_qa_model(
             "Cached import is available without another history fetch."
         ),
     )
@@ -599,6 +600,14 @@ def test_ollama_discover_rejects_invalid_urls() -> None:
         assert "http://" in response.json()["error"] or "Ollama URL" in response.json()["error"]
         assert "secret" not in response.text
         assert "Traceback" not in response.text
+    invalid_port = client.post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://ollama.local:99999"},
+    )
+    assert invalid_port.status_code == 400
+    assert invalid_port.json()["code"] == "url_invalid_port"
+    assert "invalid port" in invalid_port.json()["error"]
+    assert "Port out of range" not in invalid_port.text
 
 
 def test_openai_and_anthropic_connection_checks(
@@ -675,7 +684,7 @@ def test_apply_runtime_llm_config_switches_modes(
 ) -> None:
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: _offline_report_model(),
+        lambda *args, **kwargs: _offline_report_model(),
     )
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ENERGY_ADVISOR_MODEL", raising=False)
@@ -712,6 +721,11 @@ def test_apply_runtime_llm_config_switches_modes(
     applied_none = client.post("/api/llm/apply", json={"provider": "none"})
     assert applied_none.status_code == 200
     assert applied_none.json()["no_llm"] is True
+    health_after_none = client.get("/api/health").json()
+    assert health_after_none["ask_enabled"] is False
+    blocked = client.post("/api/ask", json={"question": "What happened overnight?"})
+    assert blocked.status_code == 400
+    assert "--no-llm" in blocked.json()["error"]
     deterministic_again = client.post("/api/analyze", json={"no_llm": True})
     assert deterministic_again.status_code == 200
     assert deterministic_again.json()["mode"] == "deterministic"
@@ -748,3 +762,85 @@ def test_apply_openai_uses_env_key_and_never_returns_it(
     status = client.get("/api/llm")
     assert pasted not in status.text
     assert secret not in status.text
+    assert os.environ.get("OPENAI_API_KEY") == secret
+
+
+def test_ollama_discover_rejects_oversized_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=b"{" + (b"a" * 1_000_001) + b"}")
+
+    monkeypatch.setattr("energy_advisor.web.llm_setup.httpx.Client", _mock_http_client(handler))
+    response = _client().post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://ollama.local:11434"},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "response_too_large"
+
+
+def test_apply_llm_after_deterministic_enables_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.resolve_model",
+        lambda *args, **kwargs: _offline_qa_model(
+            "Cached snapshot is enough to answer."
+        ),
+    )
+    client = _client(_demo_settings(no_llm=True))
+    analyze = client.post("/api/analyze", json={"no_llm": True})
+    assert analyze.status_code == 200
+    assert client.get("/api/health").json()["ask_enabled"] is False
+    applied = client.post(
+        "/api/llm/apply",
+        json={"provider": "ollama", "model": "llama3.2"},
+    )
+    assert applied.status_code == 200
+    assert client.get("/api/health").json()["ask_enabled"] is True
+    ask = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert ask.status_code == 200
+    assert "Cached snapshot" in ask.json()["answer"]
+
+
+def test_applied_openai_key_is_not_reused_for_anthropic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_key = "sk-openai-session-secret"
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization") or request.headers.get("x-api-key") or ""
+        seen.append(auth)
+        return httpx.Response(401, json={"error": {"message": "nope"}})
+
+    monkeypatch.setattr("energy_advisor.web.llm_setup.httpx.Client", _mock_http_client(handler))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    client = _client(_demo_settings(no_llm=True))
+    applied = client.post(
+        "/api/llm/apply",
+        json={"provider": "openai", "model": "gpt-4o-mini", "api_key": openai_key},
+    )
+    assert applied.status_code == 200
+    assert openai_key not in applied.text
+    anthropic = client.post("/api/llm/test", json={"provider": "anthropic"})
+    assert anthropic.status_code == 400
+    assert anthropic.json()["code"] == "cloud_key_required"
+    assert openai_key not in anthropic.text
+    assert seen == []
+    status = client.get("/api/llm").json()
+    assert status["openai_key_configured"] is True
+    assert status["anthropic_key_configured"] is False
+
+
+def test_ui_keeps_tested_key_until_apply_or_provider_change() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    test_fn = html.split("async function testCloud()")[1].split("async function applySetup()")[0]
+    assert 'els.apiKey.value = ""' not in test_fn
+    apply_fn = html.split("async function applySetup()")[1].split("async function runAnalysis()")[0]
+    assert 'els.apiKey.value = ""' in apply_fn
+    change = html.split('els.provider.addEventListener("change"')[1].split(
+        "els.ollamaTest.addEventListener"
+    )[0]
+    assert 'els.apiKey.value = ""' in change
+    assert 'els.cloudCustom.value = ""' in change
+    assert 'llm.provider === "ollama" && llm.model' in html

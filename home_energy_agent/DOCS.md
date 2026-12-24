@@ -23,7 +23,7 @@ The panel starts in deterministic mode. Use **Language model** to configure and 
 3. For OpenAI or Anthropic, pick a model and paste an API key only when the UI does not already report that a key is configured.
 4. Click **Apply for this session**, then **Run / Refresh Analysis**.
 
-Session apply affects Analyze and Ask immediately. To keep the same provider after an add-on restart, save the matching values in **Configuration**:
+Apply updates the current session immediately. The next **Run / Refresh Analysis** uses that provider. Follow-up questions use the applied mode once an analysis snapshot exists: applying Deterministic disables Ask, and applying a model enables Ask against the cached snapshot. To keep the same provider after an add-on restart, save the matching values in **Configuration**:
 
 | UI choice | Add-on Options |
 | --- | --- |

@@ -304,7 +304,7 @@
         askHelp: "Follow-up questions use the cached 7-day snapshot.",
         askDisabled: "Follow-up questions are disabled while deterministic-only mode is active.",
         askNeedRun: "Run an analysis with the language-model advisor before asking a question.",
-        askPendingToggle: "Apply the language-model choice, then run analysis again before asking.",
+        askPendingToggle: "Apply the language-model choice to enable or disable follow-up questions.",
         warning: "Warning",
         note: "Note",
         askBtn: "Ask",
@@ -348,7 +348,32 @@
         keyPlaceholderSaved: "Key already configured",
         keyPlaceholderEmpty: "Paste API key",
         needModel: "Choose or type a model name before applying.",
-        detectFirst: "Test the Ollama connection to load installed models, or type a model name."
+        detectFirst: "Test the Ollama connection to load installed models, or type a model name.",
+        ollama_connected: "Connected to Ollama at {host}:{port}. Found {count} model(s).",
+        ollama_no_models: "Connected to Ollama at {host}:{port}, but no models are installed. Run ollama pull llama3.2 and try again.",
+        ollama_timeout: "Timed out connecting to Ollama at {host}:{port}. Check that Ollama is running and reachable.",
+        ollama_unreachable: "Cannot reach Ollama at {host}:{port}. If Ollama runs on another machine, set OLLAMA_HOST=0.0.0.0.",
+        ollama_http_error: "Could not reach Ollama at {host}:{port}. Check the URL and that Ollama is listening.",
+        ollama_bad_status: "Ollama at {host}:{port} returned HTTP {status}. Confirm the base URL.",
+        ollama_bad_payload: "Ollama at {host}:{port} did not return a model list.",
+        response_too_large: "The provider response is too large to read safely.",
+        url_required: "{field} is required.",
+        url_too_long: "{field} is too long.",
+        url_invalid_chars: "{field} contains invalid characters.",
+        url_scheme: "{field} must start with http:// or https://.",
+        url_credentials: "{field} must not include a username or password.",
+        url_host: "{field} is missing a host.",
+        url_query: "{field} must not include a query or fragment.",
+        url_invalid_port: "{field} has an invalid port.",
+        cloud_accepted: "{provider} accepted the API key.",
+        cloud_timeout: "Timed out connecting to {provider}. Try again in a moment.",
+        cloud_unreachable: "Could not reach {provider}. Check network access and try again.",
+        cloud_auth: "{provider} rejected the API key. Check the key and try again.",
+        cloud_bad_status: "{provider} returned HTTP {status}. Try again later.",
+        cloud_key_required: "{provider} needs an API key. Paste a key or save one in Add-on Options.",
+        model_required: "Choose or type a model name before applying.",
+        apply_deterministic: "Deterministic mode is active for this session.",
+        apply_model: "Using {model} for Analyze and Ask in this session."
       },
       es: {
         title: "Asesor de energía del hogar",
@@ -367,7 +392,7 @@
         askHelp: "Las preguntas de seguimiento usan la instantánea de 7 días en caché.",
         askDisabled: "Las preguntas de seguimiento están desactivadas en modo solo determinista.",
         askNeedRun: "Ejecuta un análisis con el asesor de modelo de lenguaje antes de preguntar.",
-        askPendingToggle: "Aplica el modelo de lenguaje y vuelve a ejecutar el análisis antes de preguntar.",
+        askPendingToggle: "Aplica el modelo de lenguaje para activar o desactivar las preguntas de seguimiento.",
         warning: "Aviso",
         note: "Nota",
         askBtn: "Preguntar",
@@ -411,7 +436,32 @@
         keyPlaceholderSaved: "Clave ya configurada",
         keyPlaceholderEmpty: "Pega la clave API",
         needModel: "Elige o escribe un nombre de modelo antes de aplicar.",
-        detectFirst: "Prueba la conexión con Ollama para cargar los modelos instalados, o escribe un nombre."
+        detectFirst: "Prueba la conexión con Ollama para cargar los modelos instalados, o escribe un nombre.",
+        ollama_connected: "Conectado a Ollama en {host}:{port}. Se encontraron {count} modelo(s).",
+        ollama_no_models: "Conectado a Ollama en {host}:{port}, pero no hay modelos instalados. Ejecuta ollama pull llama3.2 e inténtalo de nuevo.",
+        ollama_timeout: "Tiempo de espera agotado al conectar con Ollama en {host}:{port}. Comprueba que Ollama está en marcha y es accesible.",
+        ollama_unreachable: "No se puede alcanzar Ollama en {host}:{port}. Si Ollama está en otra máquina, configura OLLAMA_HOST=0.0.0.0.",
+        ollama_http_error: "No se pudo conectar con Ollama en {host}:{port}. Revisa la URL y que Ollama escuche en la red.",
+        ollama_bad_status: "Ollama en {host}:{port} devolvió HTTP {status}. Confirma la URL base.",
+        ollama_bad_payload: "Ollama en {host}:{port} no devolvió una lista de modelos.",
+        response_too_large: "La respuesta del proveedor es demasiado grande para leerla con seguridad.",
+        url_required: "{field} es obligatorio.",
+        url_too_long: "{field} es demasiado largo.",
+        url_invalid_chars: "{field} contiene caracteres no válidos.",
+        url_scheme: "{field} debe empezar por http:// o https://.",
+        url_credentials: "{field} no debe incluir usuario ni contraseña.",
+        url_host: "{field} no tiene host.",
+        url_query: "{field} no debe incluir consulta ni fragmento.",
+        url_invalid_port: "{field} tiene un puerto no válido.",
+        cloud_accepted: "{provider} aceptó la clave API.",
+        cloud_timeout: "Tiempo de espera agotado al conectar con {provider}. Inténtalo de nuevo.",
+        cloud_unreachable: "No se pudo conectar con {provider}. Revisa el acceso a la red.",
+        cloud_auth: "{provider} rechazó la clave API. Revisa la clave e inténtalo de nuevo.",
+        cloud_bad_status: "{provider} devolvió HTTP {status}. Inténtalo más tarde.",
+        cloud_key_required: "{provider} necesita una clave API. Pega una clave o guárdala en las opciones del complemento.",
+        model_required: "Elige o escribe un nombre de modelo antes de aplicar.",
+        apply_deterministic: "El modo determinista está activo en esta sesión.",
+        apply_model: "Usando {model} para Analizar y Preguntar en esta sesión."
       }
     };
 
@@ -549,7 +599,9 @@
         }
       }
       if (provider === "ollama") {
-        const models = state.ollamaModels.length ? state.ollamaModels : (llm.model ? [llm.model] : []);
+        const models = state.ollamaModels.length
+          ? state.ollamaModels
+          : (llm.provider === "ollama" && llm.model ? [llm.model] : []);
         fillSelect(els.ollamaModel, models, llm.provider === "ollama" ? llm.model : models[0]);
         if (!els.ollamaUrl.value) {
           els.ollamaUrl.value = llm.ollama_base_url || "http://localhost:11434/v1";
@@ -761,13 +813,29 @@
       updateAskState();
     }
 
+    function localizedProbe(payload, fallback) {
+      if (payload && payload.code && I18N[state.language][payload.code]) {
+        return formatTemplate(t(payload.code), payload.params || {});
+      }
+      return fallback || "";
+    }
+
+    function formatTemplate(template, params) {
+      const labels = { openai: "OpenAI", anthropic: "Anthropic", ollama: "Ollama" };
+      return String(template).replace(/\{([a-z_]+)\}/g, function (_match, key) {
+        const value = params[key];
+        if (key === "provider" && labels[value]) return labels[value];
+        return value == null ? "" : String(value);
+      });
+    }
+
     function updateAskState() {
       const snapshot = state.snapshot;
-      const enabled = Boolean(snapshot && snapshot.ask_enabled);
+      const enabled = Boolean(state.health && state.health.ask_enabled);
       els.question.disabled = !enabled;
       els.askBtn.disabled = !enabled;
       const pendingToggle = Boolean(
-        snapshot && ((els.provider.value === "none") !== Boolean(snapshot.mode === "deterministic"))
+        snapshot && state.llm && Boolean(state.llm.no_llm) !== Boolean(snapshot.mode === "deterministic")
       );
       if (!snapshot) {
         setText(els.askHelp, t("askNeedRun"));
@@ -791,10 +859,11 @@
         }
       }
       if (!response.ok) {
-        const message = payload && payload.error
-          ? payload.error
+        const message = payload
+          ? localizedProbe(payload, payload.error)
           : "HTTP " + response.status + " " + response.statusText;
-        throw new Error(message);
+        const error = new Error(message || ("HTTP " + response.status + " " + response.statusText));
+        throw error;
       }
       if (payload == null) {
         throw new Error("HTTP " + response.status + " " + response.statusText);
@@ -834,7 +903,7 @@
         state.ollamaModels = payload.models || [];
         if (payload.base_url) els.ollamaUrl.value = payload.base_url;
         fillSelect(els.ollamaModel, state.ollamaModels, state.ollamaModels[0]);
-        setProbe("ok", payload.message);
+        setProbe("ok", localizedProbe(payload, payload.message));
       } catch (error) {
         setProbe("fail", error.message);
       } finally {
@@ -856,8 +925,7 @@
           body: JSON.stringify(body)
         });
         const payload = await readJson(response);
-        els.apiKey.value = "";
-        setProbe("ok", payload.message);
+        setProbe("ok", localizedProbe(payload, payload.message));
       } catch (error) {
         setProbe("fail", error.message);
       } finally {
@@ -889,7 +957,7 @@
         els.apiKey.value = "";
         syncFromLlm(payload);
         hideBanner();
-        setProbe("ok", payload.message);
+        setProbe("ok", localizedProbe(payload, payload.message));
         const health = await fetch("./api/health");
         state.health = await readJson(health);
         updateAskState();
@@ -918,6 +986,9 @@
         const payload = await readJson(response);
         hideBanner();
         renderSnapshot(payload);
+        const health = await fetch("./api/health");
+        state.health = await readJson(health);
+        updateAskState();
       } catch (error) {
         showBanner(error.message, true);
       } finally {
@@ -962,6 +1033,9 @@
       if (state.snapshot) renderSnapshot(state.snapshot);
     });
     els.provider.addEventListener("change", function () {
+      els.apiKey.value = "";
+      els.cloudCustom.value = "";
+      els.ollamaCustom.value = "";
       updateProviderFields();
       setProbe("idle");
       updateAskState();

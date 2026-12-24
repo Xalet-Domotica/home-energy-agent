@@ -46,9 +46,13 @@ from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
 from energy_advisor.web.llm_setup import (
     LlmSetupError,
+    RuntimeLlm,
     apply_runtime_config,
     discover_ollama_models,
+    error_payload,
+    llm_ready,
     llm_status,
+    runtime_from_startup,
     scrub_payload,
     test_cloud_connection,
 )
@@ -163,7 +167,9 @@ class SessionState:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     snapshot: AnalysisSnapshot | None = None
-    llm_applied: bool = False
+    runtime: RuntimeLlm = field(
+        default_factory=lambda: runtime_from_startup(no_llm=True, model=None)
+    )
 
 
 class IngressPathMiddleware:
@@ -224,7 +230,9 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     )
     app.add_middleware(IngressPathMiddleware)
     app.add_middleware(SafeErrorMiddleware)
-    state = SessionState()
+    state = SessionState(
+        runtime=runtime_from_startup(no_llm=resolved.no_llm, model=resolved.model)
+    )
     app.state.settings = resolved
     app.state.session = state
 
@@ -260,91 +268,102 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        snapshot = state.snapshot
+        with state.lock:
+            snapshot = state.snapshot
+            runtime = state.runtime
         return {
             "status": "ok",
             "version": __version__,
             "source": source_mode(resolved),
-            "no_llm": resolved.no_llm,
+            "no_llm": runtime.no_llm,
             "language": resolved.language,
-            "llm_configured": llm_is_configured(resolved.model),
+            "llm_configured": llm_ready(runtime),
             "has_snapshot": snapshot is not None,
-            "ask_enabled": bool(
-                snapshot is not None
-                and not snapshot.no_llm
-                and llm_is_configured(snapshot.model or resolved.model)
-            ),
-            "llm": llm_status(
-                no_llm=resolved.no_llm,
-                model=resolved.model,
-                session_applied=state.llm_applied,
-            ),
+            "ask_enabled": _ask_enabled(snapshot, runtime),
+            "llm": llm_status(runtime),
         }
 
     @app.get("/api/llm")
     async def llm_config() -> dict[str, Any]:
-        return llm_status(
-            no_llm=resolved.no_llm,
-            model=resolved.model,
-            session_applied=state.llm_applied,
-        )
+        with state.lock:
+            runtime = state.runtime
+        return llm_status(runtime)
 
     @app.post("/api/llm/ollama/discover")
     async def ollama_discover(payload: OllamaDiscoverRequest | None = None) -> dict[str, Any]:
         body = payload or OllamaDiscoverRequest()
-        result = await asyncio.to_thread(discover_ollama_models, body.base_url)
+        with state.lock:
+            runtime = state.runtime
+        try:
+            result = await asyncio.to_thread(
+                discover_ollama_models,
+                body.base_url,
+                runtime=runtime,
+            )
+        except LlmSetupError as exc:
+            return JSONResponse(error_payload(exc), status_code=400)
         return scrub_payload(result)
 
     @app.post("/api/llm/test")
     async def llm_test(payload: CloudTestRequest) -> dict[str, Any]:
         extra = (payload.api_key,) if payload.api_key else ()
+        with state.lock:
+            runtime = state.runtime
+            extra = extra + runtime.secrets()
         try:
             result = await asyncio.to_thread(
                 test_cloud_connection,
                 payload.provider,
                 api_key=payload.api_key,
+                runtime=runtime,
             )
         except LlmSetupError as exc:
-            raise LlmSetupError(redact_secrets(str(exc), extra=extra)) from exc
+            return JSONResponse(error_payload(exc, extra=extra), status_code=400)
         return scrub_payload(result, extra=extra)
 
     @app.post("/api/llm/apply")
     async def llm_apply(payload: LlmApplyRequest) -> dict[str, Any]:
         extra = (payload.api_key,) if payload.api_key else ()
-        try:
-            applied = apply_runtime_config(
-                provider=payload.provider,
-                model=payload.model,
-                ollama_base_url=payload.ollama_base_url,
-                api_key=payload.api_key,
-            )
-        except LlmSetupError as exc:
-            raise LlmSetupError(redact_secrets(str(exc), extra=extra)) from exc
-        resolved.no_llm = bool(applied["no_llm"])
-        resolved.model = applied["model_spec"]
         with state.lock:
-            state.llm_applied = True
-        status = llm_status(
-            no_llm=resolved.no_llm,
-            model=resolved.model,
-            session_applied=True,
-        )
-        status["message"] = (
-            "Deterministic mode is active for this session."
-            if resolved.no_llm
-            else f"Using {applied['model_spec']} for Analyze and Ask in this session."
-        )
+            current = state.runtime
+            extra = extra + current.secrets()
+            try:
+                updated = apply_runtime_config(
+                    current,
+                    provider=payload.provider,
+                    model=payload.model,
+                    ollama_base_url=payload.ollama_base_url,
+                    api_key=payload.api_key,
+                )
+            except LlmSetupError as exc:
+                return JSONResponse(error_payload(exc, extra=extra), status_code=400)
+            state.runtime = updated
+            resolved.no_llm = updated.no_llm
+            resolved.model = updated.model
+        status = llm_status(updated)
+        if updated.no_llm:
+            status["code"] = "apply_deterministic"
+            status["message"] = "Deterministic mode is active for this session."
+        else:
+            status["code"] = "apply_model"
+            status["params"] = {"model": updated.model}
+            status["message"] = (
+                f"Using {updated.model} for Analyze in this session. "
+                "Ask uses the applied model after a snapshot exists."
+            )
         return scrub_payload(status, extra=extra)
 
     @app.post("/api/analyze")
     async def analyze(payload: AnalyzeRequest | None = None) -> dict[str, Any]:
         body = payload or AnalyzeRequest()
-        no_llm = resolved.no_llm if body.no_llm is None else body.no_llm
+        with state.lock:
+            runtime = state.runtime
+        no_llm = runtime.no_llm if body.no_llm is None else body.no_llm
         language: Language = body.language or resolved.language
-        model = body.model if body.model is not None else resolved.model
+        model = body.model if body.model is not None else runtime.model
         if no_llm and body.model is not None:
             raise ValueError("no_llm cannot be combined with model")
-        if not no_llm and not llm_is_configured(model):
+        if not no_llm and not _model_ready(model, runtime):
             raise ValueError(
                 "missing model name: pass model or set ENERGY_ADVISOR_MODEL "
                 "(for example ollama:llama3.2, openai:gpt-4o-mini, or "
@@ -374,6 +393,8 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                     timezone=resolved.timezone,
                     timeout=resolved.timeout,
                     deps=deps,
+                    ollama_base_url=runtime.ollama_base_url,
+                    api_key=runtime.api_key_for(model),
                 )
         finally:
             await asyncio.to_thread(close_source, source)
@@ -397,15 +418,16 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     async def ask(payload: AskRequest) -> dict[str, Any]:
         with state.lock:
             snapshot = state.snapshot
+            runtime = state.runtime
         if snapshot is None:
             raise ValueError("no analysis snapshot: run analysis before asking a question")
-        if snapshot.no_llm:
+        if runtime.no_llm:
             raise ValueError(
                 "follow-up questions need the language-model advisor; --no-llm is active"
             )
         language: Language = payload.language or snapshot.language
-        model = payload.model if payload.model is not None else snapshot.model or resolved.model
-        if not llm_is_configured(model):
+        model = payload.model if payload.model is not None else runtime.model or snapshot.model
+        if not _model_ready(model, runtime):
             raise ValueError(
                 "missing model name: pass model or set ENERGY_ADVISOR_MODEL "
                 "(for example ollama:llama3.2, openai:gpt-4o-mini, or "
@@ -418,9 +440,15 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             model=model,
             language=language,
             timeout=resolved.timeout,
+            ollama_base_url=runtime.ollama_base_url,
+            api_key=runtime.api_key_for(model),
         )
         return {
-            "answer": public_error(RuntimeError(answer)) if _contains_secret(answer) else answer,
+            "answer": (
+                public_error(RuntimeError(answer))
+                if _contains_secret(answer, extra=runtime.secrets())
+                else answer
+            ),
             "language": language,
         }
 
@@ -487,6 +515,7 @@ def snapshot_payload(snapshot: AnalysisSnapshot) -> dict[str, Any]:
         "language": snapshot.language,
         "period_days": snapshot.deps.days,
         "ask_enabled": (not snapshot.no_llm) and llm_is_configured(snapshot.model),
+
         "metrics": {
             "period_days": metrics.period_days,
             "total_import_kwh": decimal_json(metrics.total_import_kwh),
@@ -554,6 +583,27 @@ def llm_is_configured(model: str | None = None) -> bool:
     return False
 
 
+def _model_ready(model: str | None, runtime: RuntimeLlm) -> bool:
+    raw = model if model is not None else runtime.model
+    if raw is None or not str(raw).strip() or ":" not in str(raw):
+        return False
+    prefix, _, model_id = str(raw).strip().partition(":")
+    prefix = prefix.strip().lower()
+    if not model_id.strip():
+        return False
+    if prefix == "ollama":
+        return True
+    if prefix == "openai":
+        return bool(runtime.openai_api_key)
+    if prefix == "anthropic":
+        return bool(runtime.anthropic_api_key)
+    return False
+
+
+def _ask_enabled(snapshot: AnalysisSnapshot | None, runtime: RuntimeLlm) -> bool:
+    return bool(snapshot is not None and not runtime.no_llm and llm_ready(runtime))
+
+
 def safe_ingress_path(value: str | None) -> str:
     """Return a safe Ingress prefix, or ``""`` when the header is unusable."""
     if value is None:
@@ -574,6 +624,8 @@ def error_response(exc: BaseException) -> JSONResponse:
         return JSONResponse({"error": "invalid request"}, status_code=422)
     if isinstance(exc, StarletteHTTPException):
         return JSONResponse({"error": public_error(exc)}, status_code=exc.status_code)
+    if isinstance(exc, LlmSetupError):
+        return JSONResponse(error_payload(exc), status_code=400)
     if isinstance(exc, _RUNTIME_ERRORS):
         return JSONResponse({"error": public_error(exc)}, status_code=400)
     _log_unexpected(exc)
@@ -647,9 +699,10 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def _contains_secret(text: str) -> bool:
-    return any(
+def _contains_secret(text: str, extra: tuple[str, ...] = ()) -> bool:
+    env_hit = any(
         secret in text
         for name in _SECRET_ENV_VARS
         if (secret := os.environ.get(name, "").strip())
     )
+    return env_hit or any(secret in text for secret in extra if secret)
