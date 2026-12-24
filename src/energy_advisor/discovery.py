@@ -201,12 +201,14 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
     if isinstance(devices, list) and devices:
         notes.append(
             "Device meters on the Energy Dashboard are not treated as an EV charger. "
-            "If one of those meters is your car charger, add it in the advisor settings."
+            "If one of those meters is your car charger, set entities.ev_charger in a "
+            "custom advisor YAML and point the config_path add-on option at that file."
         )
     else:
         notes.append(
             "The Energy Dashboard does not list an EV charger. "
-            "If you have one, add it in the advisor settings."
+            "If you have one, set entities.ev_charger in a custom advisor YAML and "
+            "point the config_path add-on option at that file."
         )
 
     _warn_external_statistics(

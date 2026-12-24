@@ -4,7 +4,7 @@
 
 - Wrap long Home Assistant entity IDs in the Ingress UI so mobile screens do not scroll sideways.
 - Keep real warnings at the top, and move informational discovery notes into a collapsed section below the headline metrics.
-- Compute self-consumption from the same solar and export period totals shown in the headline metrics, including weeks with missing hourly samples.
+- Compute self-consumption from hours where both solar and export samples exist, so a missing hour on one sensor no longer hides the ratio or mixes unmatched totals.
 
 ## 0.3.0
 

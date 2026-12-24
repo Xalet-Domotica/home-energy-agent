@@ -64,10 +64,12 @@ class EnergySummary(BaseModel):
     ``export_kwh``, ``solar_kwh``, and ``ev_charge_kwh`` are ``None`` when
     every point omitted that sensor. A present sensor that reports ``0``
     stays ``0``. ``self_consumption_ratio`` is ``(solar - export) / solar``
-    when both period totals are present and solar is above zero. Hours
-    with a missing solar or export sample are skipped in those totals, the
-    same way the headline kilowatt-hour figures are built. Otherwise the
-    ratio is ``None``. The ratio is not clamped.
+    over the hours where both solar and export samples are present, and
+    only when that paired solar total is above zero. Hours missing either
+    sample are left out of the ratio so a gap on one sensor cannot mix
+    with a reading from the other. Headline ``solar_kwh`` and
+    ``export_kwh`` still sum every present sample independently. The
+    ratio is ``None`` when no paired hour exists. It is not clamped.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -140,7 +142,7 @@ def calculate_energy_summary(
         export_kwh=_as_optional_energy(export_kwh),
         solar_kwh=_as_optional_energy(solar_kwh),
         ev_charge_kwh=_as_optional_energy(ev_kwh),
-        self_consumption_ratio=_self_consumption_ratio(points, solar_kwh, export_kwh),
+        self_consumption_ratio=_self_consumption_ratio(points),
         import_cost_eur=_as_float(import_cost_eur),
         export_credit_eur=_as_float(export_credit),
         net_energy_cost_eur=_as_float(_round(import_cost_eur - export_credit, _MONEY)),
@@ -198,12 +200,17 @@ def _sum_present(
     return total
 
 
-def _self_consumption_ratio(
-    points: Sequence[HourlyEnergyPoint],
-    solar_kwh: Decimal | None,
-    export_kwh: Decimal | None,
-) -> float | None:
-    if not points or solar_kwh is None or export_kwh is None or solar_kwh == 0:
+def _self_consumption_ratio(points: Sequence[HourlyEnergyPoint]) -> float | None:
+    solar_kwh = _ZERO
+    export_kwh = _ZERO
+    paired = False
+    for point in points:
+        if point.solar_production_kwh is None or point.grid_export_kwh is None:
+            continue
+        solar_kwh += _decimal(point.solar_production_kwh)
+        export_kwh += _decimal(point.grid_export_kwh)
+        paired = True
+    if not paired or solar_kwh == 0:
         return None
     ratio = _round((solar_kwh - export_kwh) / solar_kwh, _ENERGY)
     return _as_float(ratio)

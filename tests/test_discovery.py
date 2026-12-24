@@ -120,6 +120,8 @@ def test_full_solar_battery_grid_price_setup() -> None:
     assert all(message.get("type") != "energy/save_prefs" for message in socket.sent)
     assert socket.closed is True
     assert any("EV charger" in note for note in result.notes)
+    assert any("config_path" in note for note in result.notes)
+    assert all("advisor settings" not in note for note in result.notes)
 
 
 def test_minimal_grid_only_static_price() -> None:
@@ -225,8 +227,8 @@ def test_ignored_gas_and_water_sources_are_friendly_notes() -> None:
     result = map_energy_prefs(prefs)
 
     assert result.config is not None
-    assert any("gas" in note and "water" in note for note in result.notes)
-    assert all("entities." not in note for note in result.notes)
+    ignored = next(note for note in result.notes if "gas" in note and "water" in note)
+    assert "entities." not in ignored
 
 
 def test_battery_kwh_only_is_noted_and_soc_left_unset() -> None:
