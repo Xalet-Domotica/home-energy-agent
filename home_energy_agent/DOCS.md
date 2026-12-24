@@ -10,6 +10,8 @@ This add-on runs the read-only energy advisor inside Home Assistant Ingress. It 
 
 Supervisor injects `SUPERVISOR_TOKEN`. The add-on talks to Core through `http://supervisor/core` and does not need a long-lived access token.
 
+Supervisor pulls `ghcr.io/xalet-domotica/home-energy-agent-{arch}` for the `version` in `config.yaml`. When this repository is made public, set those GHCR packages to Public so installs can pull the images.
+
 ## Options
 
 | Option | Default | Meaning |

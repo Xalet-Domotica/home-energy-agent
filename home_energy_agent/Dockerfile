@@ -8,7 +8,7 @@ COPY pyproject.toml README.md ./
 RUN python -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])'
 
 COPY src ./src
-COPY run.sh /run.sh
+COPY home_energy_agent/run.sh /run.sh
 
 RUN pip install --no-cache-dir --no-deps . \
     && chmod a+x /run.sh

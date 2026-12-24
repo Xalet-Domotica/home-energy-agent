@@ -19,18 +19,9 @@ from energy_advisor.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDON = ROOT / "home_energy_agent"
-
-
-def _ignored_part(part: str) -> bool:
-    return part == "__pycache__" or part.endswith(".egg-info")
-
-
-def _copy_tree(source: Path) -> dict[str, bytes]:
-    files: dict[str, bytes] = {}
-    for path in sorted(source.rglob("*")):
-        if path.is_file() and not any(_ignored_part(part) for part in path.parts):
-            files[str(path.relative_to(source))] = path.read_bytes()
-    return files
+WORKFLOW = ROOT / ".github" / "workflows" / "addon-image.yml"
+IMAGE = "ghcr.io/xalet-domotica/home-energy-agent-{arch}"
+ARCH_PLATFORMS = {"amd64": "linux/amd64", "aarch64": "linux/arm64"}
 
 
 def test_repository_yaml_names_the_add_on_store() -> None:
@@ -60,14 +51,46 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert (ADDON / "CHANGELOG.md").is_file()
     dockerfile = (ADDON / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY src ./src" in dockerfile
+    assert "COPY home_energy_agent/run.sh /run.sh" in dockerfile
     run_sh = (ADDON / "run.sh").read_text(encoding="utf-8")
     assert "energy_advisor.addon" in run_sh
     assert "SUPERVISOR_TOKEN" not in run_sh
 
 
-def test_addon_package_copy_matches_repository_source() -> None:
-    assert (ADDON / "pyproject.toml").read_bytes() == (ROOT / "pyproject.toml").read_bytes()
-    assert _copy_tree(ADDON / "src") == _copy_tree(ROOT / "src")
+def test_addon_uses_ghcr_image_and_keeps_a_single_source_tree() -> None:
+    payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["image"] == IMAGE
+    assert not (ADDON / "src").exists()
+    assert not (ADDON / "pyproject.toml").exists()
+    assert (ROOT / "src" / "energy_advisor").is_dir()
+    assert (ROOT / "pyproject.toml").is_file()
+
+
+def test_ghcr_workflow_covers_every_declared_arch() -> None:
+    config = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert workflow["permissions"]["contents"] == "read"
+    publish = workflow["jobs"]["publish"]
+    assert publish["permissions"]["packages"] == "write"
+    mapped = {
+        item["arch"]: item["platform"] for item in publish["strategy"]["matrix"]["include"]
+    }
+    workflow_text = WORKFLOW.read_text(encoding="utf-8")
+    for arch in config["arch"]:
+        assert arch in mapped
+        assert mapped[arch] == ARCH_PLATFORMS[arch]
+    assert "ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}" in workflow_text
+    pull_request = workflow["jobs"]["pull_request"]
+    build_step = next(
+        step for step in pull_request["steps"] if step.get("uses") == "docker/build-push-action@v6"
+    )
+    assert build_step["with"]["push"] is False
+    assert build_step["with"]["file"] == "home_energy_agent/Dockerfile"
+    assert build_step["with"]["context"] == "."
+    assert "linux/amd64" in build_step["with"]["platforms"]
+    assert workflow["jobs"]["version"]["outputs"]["version"]
+    assert "latest" in workflow_text
+    assert "GITHUB_TOKEN" in workflow_text
 
 
 def test_default_options_start_auto_discover_without_llm() -> None:

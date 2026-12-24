@@ -1,0 +1,97 @@
+name: Add-on image
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read add-on version
+        id: read
+        run: |
+          version="$(python3 - <<'PY'
+          from pathlib import Path
+
+          for line in Path("home_energy_agent/config.yaml").read_text(encoding="utf-8").splitlines():
+              if line.startswith("version:"):
+                  print(line.split(":", 1)[1].strip().strip("\"'"))
+                  break
+          else:
+              raise SystemExit("home_energy_agent/config.yaml is missing version")
+          PY
+          )"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+  pull_request:
+    if: github.event_name == 'pull_request'
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build amd64 add-on image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: home_energy_agent/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: ghcr.io/xalet-domotica/home-energy-agent-amd64:pr
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.arch }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: home_energy_agent/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}:${{ needs.version.outputs.version }}
+            ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}:latest
