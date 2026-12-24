@@ -42,11 +42,13 @@ from energy_advisor.discovery import DiscoveryError, discover_from_env
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
 from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
+from energy_advisor.ha_env import SECRET_ENV_VARS
+from energy_advisor.ha_env import redact_secrets as redact_env_secrets
 
 SourceMode = Literal["demo", "live", "auto-discover"]
 Language = Literal["en", "es"]
 
-_SECRET_ENV_VARS = ("HA_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+_SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
 _MAX_QUESTION_CHARS = 4000
 _INGRESS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
@@ -503,14 +505,7 @@ def public_error(exc: BaseException) -> str:
 
 def redact_secrets(message: str) -> str:
     """Replace environment secrets in ``message`` with ``[REDACTED]``."""
-    secrets = [
-        value
-        for name in _SECRET_ENV_VARS
-        if (value := os.environ.get(name, "").strip())
-    ]
-    for secret in sorted(secrets, key=len, reverse=True):
-        message = message.replace(secret, "[REDACTED]")
-    return message
+    return redact_env_secrets(message)
 
 
 def _validate_settings(settings: ServeSettings) -> None:

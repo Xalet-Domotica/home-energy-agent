@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import bisect
 import math
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -38,6 +37,7 @@ from pydantic import BaseModel, ConfigDict
 
 from energy_advisor.config import EntityMapping
 from energy_advisor.engine.metrics import HourlyEnergyPoint
+from energy_advisor.ha_env import resolve_home_assistant_auth
 from energy_advisor.prices import normalize_price
 
 _ENERGY = Decimal("0.000001")
@@ -167,18 +167,13 @@ class HomeAssistantClient:
     ) -> HomeAssistantClient:
         """Build a client from ``HA_URL`` and ``HA_TOKEN``.
 
+        When those variables are unset and ``SUPERVISOR_TOKEN`` is present,
+        connect to the Supervisor Core proxy at ``http://supervisor/core``.
+        Explicit ``HA_URL`` and ``HA_TOKEN`` keep the standalone behaviour.
         Raises ``ValueError`` naming every missing variable. Blank values
         count as missing. These secrets are never read from YAML.
         """
-        url = os.environ.get("HA_URL", "").strip()
-        token = os.environ.get("HA_TOKEN", "").strip()
-        missing = [name for name, value in (("HA_URL", url), ("HA_TOKEN", token)) if not value]
-        if missing:
-            names = ", ".join(missing)
-            raise ValueError(
-                f"missing Home Assistant environment variable(s): {names}. "
-                "Set HA_URL and HA_TOKEN in the environment; they are not read from config YAML."
-            )
+        url, token = resolve_home_assistant_auth()
         return cls(url, token, transport, timeout)
 
     def close(self) -> None:

@@ -1,0 +1,175 @@
+"""Home Assistant add-on metadata and options.json translation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from energy_advisor.addon import (
+    AddonOptionsError,
+    apply_options_to_environ,
+    load_options,
+    public_options_summary,
+    serve_argv,
+)
+from energy_advisor.cli import main
+
+ROOT = Path(__file__).resolve().parents[1]
+ADDON = ROOT / "home_energy_agent"
+
+
+def _copy_tree(source: Path) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for path in sorted(source.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            files[str(path.relative_to(source))] = path.read_bytes()
+    return files
+
+
+def test_repository_yaml_names_the_add_on_store() -> None:
+    payload = yaml.safe_load((ROOT / "repository.yaml").read_text(encoding="utf-8"))
+    assert payload["name"]
+    assert payload["url"].startswith("https://github.com/")
+
+
+def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
+    payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["slug"] == "home_energy_agent"
+    assert payload["arch"] == ["amd64", "aarch64"]
+    assert payload["homeassistant_api"] is True
+    assert payload["ingress"] is True
+    assert payload["ingress_port"] == 8099
+    assert payload["panel_icon"]
+    assert payload["panel_title"]
+    assert "config:ro" in payload["map"]
+    assert payload["options"]["auto_discover"] is True
+    assert payload["options"]["no_llm"] is True
+    assert payload["schema"]["openai_api_key"] == "password?"
+    assert payload["schema"]["anthropic_api_key"] == "password?"
+    assert payload["schema"]["language"] == "list(en|es)"
+    assert (ADDON / "Dockerfile").is_file()
+    assert (ADDON / "run.sh").is_file()
+    assert (ADDON / "DOCS.md").is_file()
+    assert (ADDON / "CHANGELOG.md").is_file()
+    dockerfile = (ADDON / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY src ./src" in dockerfile
+    run_sh = (ADDON / "run.sh").read_text(encoding="utf-8")
+    assert "energy_advisor.addon" in run_sh
+    assert "SUPERVISOR_TOKEN" not in run_sh
+
+
+def test_addon_package_copy_matches_repository_source() -> None:
+    assert (ADDON / "pyproject.toml").read_bytes() == (ROOT / "pyproject.toml").read_bytes()
+    assert _copy_tree(ADDON / "src") == _copy_tree(ROOT / "src")
+
+
+def test_default_options_start_auto_discover_without_llm() -> None:
+    options = {
+        "auto_discover": True,
+        "demo": False,
+        "no_llm": True,
+        "language": "en",
+    }
+    argv = serve_argv(options)
+    assert argv[:5] == ["serve", "--host", "0.0.0.0", "--port", "8099"]
+    assert "--auto-discover" in argv
+    assert "--no-llm" in argv
+    assert "--demo" not in argv
+    assert "--model" not in argv
+
+
+def test_demo_mode_and_custom_config_path(tmp_path: Path) -> None:
+    demo_argv = serve_argv({"demo": True, "auto_discover": True, "no_llm": True, "language": "es"})
+    assert "--demo" in demo_argv
+    assert "--auto-discover" not in demo_argv
+    assert demo_argv[demo_argv.index("--language") + 1] == "es"
+
+    config = tmp_path / "advisor.yaml"
+    config.write_text("entities:\n  grid_import: sensor.grid\n", encoding="utf-8")
+    live_argv = serve_argv(
+        {
+            "auto_discover": True,
+            "demo": False,
+            "config_path": str(config),
+            "no_llm": False,
+            "model": "ollama:llama3.2",
+            "timeout": 12.5,
+            "timezone": "Europe/Madrid",
+            "language": "en",
+        }
+    )
+    assert "--config" in live_argv
+    assert str(config) in live_argv
+    assert "--auto-discover" not in live_argv
+    assert "--model" in live_argv
+    assert "--timeout" in live_argv
+    assert "--timezone" in live_argv
+
+
+def test_options_json_sets_env_without_logging_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    options = {
+        "auto_discover": True,
+        "demo": False,
+        "no_llm": False,
+        "model": "openai:gpt-4o-mini",
+        "openai_api_key": "sk-secret-openai",
+        "anthropic_api_key": "sk-secret-anthropic",
+        "ollama_base_url": "http://192.168.1.10:11434/v1",
+        "timeout": 30,
+        "language": "en",
+        "timezone": "Europe/Madrid",
+    }
+    path = tmp_path / "options.json"
+    path.write_text(json.dumps(options), encoding="utf-8")
+    loaded = load_options(path)
+    environ: dict[str, str] = {}
+    applied = apply_options_to_environ(loaded, environ)
+    assert applied["OPENAI_API_KEY"] == "sk-secret-openai"
+    assert applied["ANTHROPIC_API_KEY"] == "sk-secret-anthropic"
+    assert applied["ENERGY_ADVISOR_MODEL"] == "openai:gpt-4o-mini"
+    assert applied["OLLAMA_BASE_URL"] == "http://192.168.1.10:11434/v1"
+    assert applied["ENERGY_ADVISOR_TIMEOUT_SECONDS"] == "30"
+    assert applied["ENERGY_ADVISOR_TIMEZONE"] == "Europe/Madrid"
+    summary = public_options_summary(loaded)
+    assert "sk-secret-openai" not in summary
+    assert "sk-secret-anthropic" not in summary
+
+    monkeypatch.setenv("ENERGY_ADVISOR_OPTIONS", str(path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+
+    def boom(*_args: object, **_kwargs: object) -> int:
+        raise RuntimeError("provider rejected sk-secret-openai")
+
+    monkeypatch.setattr("energy_advisor.cli.main", boom)
+    from energy_advisor.addon import main as addon_main
+
+    code = addon_main()
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "sk-secret-openai" not in captured.out
+    assert "sk-secret-openai" not in captured.err
+    assert "[REDACTED]" in captured.err
+
+
+def test_invalid_options_are_rejected(tmp_path: Path) -> None:
+    with pytest.raises(AddonOptionsError, match="language"):
+        serve_argv({"language": "fr", "auto_discover": True})
+    with pytest.raises(AddonOptionsError, match="demo"):
+        serve_argv({"demo": True, "config_path": "/config/x.yaml"})
+    missing = tmp_path / "missing.json"
+    with pytest.raises(AddonOptionsError, match="not found"):
+        load_options(missing)
+
+
+def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["energy-advisor"]' in dockerfile
+    assert 'CMD ["analyze", "--demo", "--no-llm"]' in dockerfile
+    assert main(["analyze", "--demo", "--no-llm", "--format", "json"]) == 0

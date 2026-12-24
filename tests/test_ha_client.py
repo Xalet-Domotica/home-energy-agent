@@ -367,6 +367,7 @@ def test_http_errors_raise_without_including_the_token() -> None:
 def test_from_env_requires_url_and_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HA_URL", raising=False)
     monkeypatch.delenv("HA_TOKEN", raising=False)
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
     with pytest.raises(ValueError, match="HA_URL"):
         HomeAssistantClient.from_env()
 
