@@ -1,0 +1,213 @@
+name: Add-on image
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/xalet-domotica/home-energy-agent
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      publish: ${{ steps.read.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Read and validate add-on version
+        id: read
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          import yaml
+
+          SEMVER = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+          IMAGE_INPUTS = (
+              "src",
+              "pyproject.toml",
+              "home_energy_agent/Dockerfile",
+              "home_energy_agent/run.sh",
+          )
+
+          config = yaml.safe_load(Path("home_energy_agent/config.yaml").read_text(encoding="utf-8"))
+          version = str(config.get("version", "")).strip()
+          if not SEMVER.fullmatch(version):
+              raise SystemExit(f"invalid add-on version {version!r}")
+
+          publish = "true"
+          if os.environ["EVENT_NAME"] == "push":
+              previous = subprocess.run(
+                  ["git", "show", "HEAD^:home_energy_agent/config.yaml"],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+              previous_version = ""
+              if previous.returncode == 0:
+                  previous_config = yaml.safe_load(previous.stdout) or {}
+                  previous_version = str(previous_config.get("version", "")).strip()
+              if previous_version == version:
+                  changed = subprocess.run(
+                      ["git", "diff", "--name-only", "HEAD^", "HEAD", "--", *IMAGE_INPUTS],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  ).stdout.strip()
+                  if changed:
+                      raise SystemExit(
+                          "add-on image inputs changed without a version bump:\n" + changed
+                      )
+                  publish = "false"
+
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="utf-8") as handle:
+              handle.write(f"version={version}\n")
+              handle.write(f"publish={publish}\n")
+          PY
+
+  pull_request:
+    if: github.event_name == 'pull_request'
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.arch }} add-on image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: home_energy_agent/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: false
+          tags: home-energy-agent:pr
+
+  publish:
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to overwrite an existing version tag
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if docker buildx imagetools inspect "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
+            echo "refusing to replace existing tag ${IMAGE}:${VERSION}"
+            exit 1
+          fi
+
+      - name: Build and push ${{ matrix.arch }} image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: home_energy_agent/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Publish multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${VERSION}" \
+            --tag "${IMAGE}:latest" \
+            $(printf "${IMAGE}@sha256:%s " *)

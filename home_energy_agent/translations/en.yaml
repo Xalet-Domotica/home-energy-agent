@@ -1,0 +1,34 @@
+configuration:
+  auto_discover:
+    name: Auto-discover Energy Dashboard
+    description: Map grid, solar, battery, and price sensors from the Energy Dashboard.
+  demo:
+    name: Demo mode
+    description: Use the built-in 7-day demo home instead of live Home Assistant data.
+  config_path:
+    name: Config path
+    description: Optional advisor YAML under the read-only Home Assistant config mount, for example /config/energy-advisor.yaml.
+  no_llm:
+    name: Deterministic only
+    description: Start without a language model. The add-on boots even before an LLM is configured.
+  model:
+    name: Model
+    description: "Model spec: ollama:<model>, openai:<model>, or anthropic:<model>."
+  ollama_base_url:
+    name: Ollama base URL
+    description: OpenAI-compatible Ollama URL, for example http://192.168.1.10:11434/v1.
+  openai_api_key:
+    name: OpenAI API key
+    description: Required for openai: models. Never written to the add-on log.
+  anthropic_api_key:
+    name: Anthropic API key
+    description: Required for anthropic: models. Never written to the add-on log.
+  timeout:
+    name: LLM timeout
+    description: Language-model HTTP timeout in seconds.
+  language:
+    name: Language
+    description: UI and report language.
+  timezone:
+    name: Time zone
+    description: IANA time zone for live hour buckets, for example Europe/Madrid.

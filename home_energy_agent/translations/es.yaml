@@ -1,0 +1,34 @@
+configuration:
+  auto_discover:
+    name: Autodescubrir el panel de Energía
+    description: Mapear sensores de red, solar, batería y precio desde el panel de Energía.
+  demo:
+    name: Modo demo
+    description: Usar la vivienda demo de 7 días en lugar de datos reales de Home Assistant.
+  config_path:
+    name: Ruta de configuración
+    description: YAML opcional del asesor bajo el montaje de solo lectura, por ejemplo /config/energy-advisor.yaml.
+  no_llm:
+    name: Solo determinista
+    description: Arrancar sin modelo de lenguaje. El complemento inicia aunque aún no haya un LLM.
+  model:
+    name: Modelo
+    description: "Especificación: ollama:<modelo>, openai:<modelo> o anthropic:<modelo>."
+  ollama_base_url:
+    name: URL base de Ollama
+    description: URL compatible con OpenAI, por ejemplo http://192.168.1.10:11434/v1.
+  openai_api_key:
+    name: Clave API de OpenAI
+    description: Obligatoria para modelos openai:. Nunca se escribe en el registro.
+  anthropic_api_key:
+    name: Clave API de Anthropic
+    description: Obligatoria para modelos anthropic:. Nunca se escribe en el registro.
+  timeout:
+    name: Tiempo de espera del LLM
+    description: Tiempo de espera HTTP del modelo de lenguaje, en segundos.
+  language:
+    name: Idioma
+    description: Idioma de la interfaz y del informe.
+  timezone:
+    name: Zona horaria
+    description: Zona horaria IANA para las horas en vivo, por ejemplo Europe/Madrid.

@@ -249,6 +249,7 @@ def test_live_mode_requires_home_assistant_env(
 ) -> None:
     monkeypatch.delenv("HA_URL", raising=False)
     monkeypatch.delenv("HA_TOKEN", raising=False)
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
     code = main(["analyze", "--config", str(EXAMPLE), "--no-llm"])
     captured = capsys.readouterr()
     assert code != 0
@@ -374,11 +375,13 @@ def test_secret_values_are_redacted_from_stderr(
 ) -> None:
     token = "ha-live-token-value"
     api_key = "sk-openai-secret-value"
+    supervisor = "supervisor-secret-token-value"
     monkeypatch.setenv("HA_TOKEN", token)
     monkeypatch.setenv("OPENAI_API_KEY", api_key)
+    monkeypatch.setenv("SUPERVISOR_TOKEN", supervisor)
 
     def boom(*_args: object, **_kwargs: object) -> EnergyReport:
-        raise ValueError(f"provider rejected {token} and {api_key}")
+        raise ValueError(f"provider rejected {token} and {api_key} and {supervisor}")
 
     monkeypatch.setattr("energy_advisor.cli.run_analysis_sync", boom)
     code = main(["analyze", "--demo", "--model", "openai:gpt-4o-mini"])
@@ -386,6 +389,7 @@ def test_secret_values_are_redacted_from_stderr(
     assert code != 0
     assert token not in captured.err
     assert api_key not in captured.err
+    assert supervisor not in captured.err
     assert "[REDACTED]" in captured.err
     assert "Traceback" not in captured.err
 
