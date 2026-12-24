@@ -6,7 +6,7 @@ url: "https://github.com/Xalet-Domotica/home-energy-agent"
 arch:
   - amd64
   - aarch64
-image: ghcr.io/xalet-domotica/home-energy-agent-{arch}
+image: ghcr.io/xalet-domotica/home-energy-agent
 init: false
 homeassistant_api: true
 ingress: true

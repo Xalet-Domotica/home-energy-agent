@@ -20,7 +20,7 @@ from energy_advisor.cli import main
 ROOT = Path(__file__).resolve().parents[1]
 ADDON = ROOT / "home_energy_agent"
 WORKFLOW = ROOT / ".github" / "workflows" / "addon-image.yml"
-IMAGE = "ghcr.io/xalet-domotica/home-energy-agent-{arch}"
+IMAGE = "ghcr.io/xalet-domotica/home-energy-agent"
 ARCH_PLATFORMS = {"amd64": "linux/amd64", "aarch64": "linux/arm64"}
 
 
@@ -81,7 +81,13 @@ def test_ghcr_workflow_covers_every_declared_arch() -> None:
     for arch in config["arch"]:
         assert arch in mapped
         assert mapped[arch] == ARCH_PLATFORMS[arch]
-    assert "ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}" in workflow_text
+    assert workflow["env"]["IMAGE"] == IMAGE
+    assert "{arch}" not in str(config["image"])
+    assert "push-by-digest=true" in workflow_text
+    manifest = workflow["jobs"]["manifest"]
+    assert manifest["permissions"]["packages"] == "write"
+    assert "refs/heads/main" in manifest["if"]
+    assert "docker buildx imagetools create" in workflow_text
     pull_request = workflow["jobs"]["pull_request"]
     pr_mapped = {
         item["arch"]: item["platform"] for item in pull_request["strategy"]["matrix"]["include"]
