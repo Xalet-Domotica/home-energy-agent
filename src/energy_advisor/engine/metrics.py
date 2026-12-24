@@ -64,8 +64,10 @@ class EnergySummary(BaseModel):
     ``export_kwh``, ``solar_kwh``, and ``ev_charge_kwh`` are ``None`` when
     every point omitted that sensor. A present sensor that reports ``0``
     stays ``0``. ``self_consumption_ratio`` is ``(solar - export) / solar``
-    when solar and export are present on every point and solar is above
-    zero. Otherwise it is ``None``. The ratio is not clamped.
+    when both period totals are present and solar is above zero. Hours
+    with a missing solar or export sample are skipped in those totals, the
+    same way the headline kilowatt-hour figures are built. Otherwise the
+    ratio is ``None``. The ratio is not clamped.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -202,10 +204,6 @@ def _self_consumption_ratio(
     export_kwh: Decimal | None,
 ) -> float | None:
     if not points or solar_kwh is None or export_kwh is None or solar_kwh == 0:
-        return None
-    solar_complete = all(point.solar_production_kwh is not None for point in points)
-    export_complete = all(point.grid_export_kwh is not None for point in points)
-    if not solar_complete or not export_complete:
         return None
     ratio = _round((solar_kwh - export_kwh) / solar_kwh, _ENERGY)
     return _as_float(ratio)

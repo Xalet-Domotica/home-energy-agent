@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Wrap long Home Assistant entity IDs in the Ingress UI so mobile screens do not scroll sideways.
+- Keep real warnings at the top, and move informational discovery notes into a collapsed section below the headline metrics.
+- Compute self-consumption from the same solar and export period totals shown in the headline metrics, including weeks with missing hourly samples.
+
 ## 0.3.0
 
 - Let the Ingress UI configure and test Deterministic, Ollama, OpenAI, or Anthropic without a blind restart.

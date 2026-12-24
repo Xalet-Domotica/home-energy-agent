@@ -119,7 +119,7 @@ def test_full_solar_battery_grid_price_setup() -> None:
     assert socket.sent[1] == {"id": 1, "type": "energy/get_prefs"}
     assert all(message.get("type") != "energy/save_prefs" for message in socket.sent)
     assert socket.closed is True
-    assert any("EV charger" in note or "ev_charger" in note for note in result.notes)
+    assert any("EV charger" in note for note in result.notes)
 
 
 def test_minimal_grid_only_static_price() -> None:
@@ -205,6 +205,30 @@ def test_multiple_grid_flows_warn_and_use_the_first() -> None:
     assert any("multiple grid export flows" in warning for warning in result.warnings)
 
 
+def test_ignored_gas_and_water_sources_are_friendly_notes() -> None:
+    prefs = {
+        "energy_sources": [
+            {
+                "type": "grid",
+                "flow_from": [
+                    {
+                        "stat_energy_from": "sensor.grid_import_kwh",
+                        "number_energy_price": 0.15,
+                    }
+                ],
+                "flow_to": [],
+            },
+            {"type": "gas", "stat_energy_from": "sensor.gas"},
+            {"type": "water", "stat_energy_from": "sensor.water"},
+        ]
+    }
+    result = map_energy_prefs(prefs)
+
+    assert result.config is not None
+    assert any("gas" in note and "water" in note for note in result.notes)
+    assert all("entities." not in note for note in result.notes)
+
+
 def test_battery_kwh_only_is_noted_and_soc_left_unset() -> None:
     prefs = {
         "energy_sources": [
@@ -229,8 +253,10 @@ def test_battery_kwh_only_is_noted_and_soc_left_unset() -> None:
 
     assert result.config is not None
     assert result.config.entities.battery_soc is None
-    assert any("kWh energy meters" in note for note in result.notes)
-    assert any("battery_soc" in note for note in result.notes)
+    assert any("kWh" in note for note in result.notes)
+    assert any("sensor.battery_discharge_kwh" in note for note in result.notes)
+    assert any("sensor.battery_charge_kwh" in note for note in result.notes)
+    assert all("entities.battery_soc" not in note for note in result.notes)
 
 
 def test_auth_invalid_does_not_include_the_token() -> None:

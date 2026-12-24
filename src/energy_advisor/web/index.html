@@ -22,14 +22,16 @@
       --focus: #1d4ed8;
     }
     * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; }
+    html, body { margin: 0; padding: 0; max-width: 100%; }
     body {
       font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       color: var(--ink);
       background: var(--paper);
       line-height: 1.45;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
-    header, main { max-width: 1080px; margin: 0 auto; padding: 1.25rem; }
+    header, main { max-width: min(1080px, 100%); margin: 0 auto; padding: 1.25rem; }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -52,11 +54,13 @@
       font-weight: 600;
     }
     .status.live { border-color: var(--orange); color: var(--orange-dark); background: #fff7ed; }
-    .controls, .panel, .ask, .setup {
+    .controls, .panel, .ask, .setup, .discovery-notes {
       background: var(--card);
       border: 1px solid var(--line);
       padding: 1rem;
       margin: 1rem 0;
+      max-width: 100%;
+      min-width: 0;
     }
     .controls, .setup-row, .setup-actions {
       display: flex;
@@ -100,13 +104,16 @@
     }
     .kpis {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
       gap: 0.75rem;
+      min-width: 0;
     }
     .kpi {
       border: 2px solid var(--blue);
       background: #fff;
       padding: 0.75rem;
+      min-width: 0;
+      max-width: 100%;
     }
     .kpi.alt { border-color: var(--orange); }
     .kpi .label { color: var(--muted); font-size: 0.85rem; font-weight: 600; }
@@ -119,8 +126,32 @@
       padding: 0.65rem 0.8rem;
       margin: 1rem 0;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      max-width: 100%;
     }
     .banner.error { border-color: var(--orange-dark); }
+    .discovery-notes {
+      color: var(--ink);
+    }
+    .discovery-notes summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--blue-dark);
+    }
+    .discovery-notes ul {
+      margin: 0.75rem 0 0;
+    }
+    .discovery-notes li,
+    .item,
+    .meta,
+    .answer,
+    p,
+    li {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      max-width: 100%;
+    }
     .probe {
       display: inline-flex;
       align-items: center;
@@ -154,6 +185,8 @@
     textarea { width: 100%; min-height: 5.5rem; resize: vertical; }
     .answer {
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       border-top: 2px solid var(--line);
       margin-top: 0.75rem;
       padding-top: 0.75rem;
@@ -248,12 +281,17 @@
     </section>
 
     <div class="banner hidden" id="banner" role="status"></div>
-    <div class="banner hidden" id="notes" role="status"></div>
+    <div class="banner hidden" id="warnings" role="status"></div>
 
     <section class="panel hidden" id="report">
       <h2 id="kpi-heading">Headline metrics</h2>
       <div class="kpis" id="kpis"></div>
     </section>
+
+    <details class="discovery-notes hidden" id="discovery-notes">
+      <summary id="discovery-notes-heading">Discovery notes</summary>
+      <ul id="discovery-notes-list"></ul>
+    </details>
 
     <section class="panel hidden" id="summary-panel">
       <h2 id="summary-heading">Summary</h2>
@@ -307,6 +345,7 @@
         askPendingToggle: "Apply the language-model choice to enable or disable follow-up questions.",
         warning: "Warning",
         note: "Note",
+        discoveryNotes: "Discovery notes",
         askBtn: "Ask",
         none: "None",
         import: "Grid import",
@@ -395,6 +434,7 @@
         askPendingToggle: "Aplica el modelo de lenguaje para activar o desactivar las preguntas de seguimiento.",
         warning: "Aviso",
         note: "Nota",
+        discoveryNotes: "Notas de descubrimiento",
         askBtn: "Preguntar",
         none: "Ninguno",
         import: "Importación de red",
@@ -481,7 +521,10 @@
       language: document.getElementById("language"),
       languageLabel: document.getElementById("language-label"),
       banner: document.getElementById("banner"),
-      notes: document.getElementById("notes"),
+      warnings: document.getElementById("warnings"),
+      discoveryNotes: document.getElementById("discovery-notes"),
+      discoveryNotesHeading: document.getElementById("discovery-notes-heading"),
+      discoveryNotesList: document.getElementById("discovery-notes-list"),
       report: document.getElementById("report"),
       kpis: document.getElementById("kpis"),
       kpiHeading: document.getElementById("kpi-heading"),
@@ -616,6 +659,7 @@
       setText(els.run, t("run"));
       setText(els.languageLabel, t("language"));
       setText(els.kpiHeading, t("kpis"));
+      setText(els.discoveryNotesHeading, t("discoveryNotes"));
       setText(els.summaryHeading, t("summary"));
       setText(els.recsHeading, t("recs"));
       setText(els.findingsHeading, t("findings"));
@@ -692,20 +736,31 @@
     }
 
     function renderMessages(payload) {
-      const lines = [];
-      (payload.warnings || []).forEach(function (item) {
-        lines.push(t("warning") + ": " + item);
-      });
-      (payload.notes || []).forEach(function (item) {
-        lines.push(t("note") + ": " + item);
-      });
-      if (!lines.length) {
-        els.notes.classList.add("hidden");
-        setText(els.notes, "");
+      const warnings = payload.warnings || [];
+      if (!warnings.length) {
+        els.warnings.classList.add("hidden");
+        setText(els.warnings, "");
+      } else {
+        const lines = warnings.map(function (item) {
+          return t("warning") + ": " + item;
+        });
+        els.warnings.classList.remove("hidden");
+        setText(els.warnings, lines.join("\n"));
+      }
+
+      const notes = payload.notes || [];
+      clearNode(els.discoveryNotesList);
+      if (!notes.length) {
+        els.discoveryNotes.classList.add("hidden");
+        els.discoveryNotes.open = false;
         return;
       }
-      els.notes.classList.remove("hidden");
-      setText(els.notes, lines.join("\n"));
+      notes.forEach(function (item) {
+        const line = document.createElement("li");
+        setText(line, item);
+        els.discoveryNotesList.appendChild(line);
+      });
+      els.discoveryNotes.classList.remove("hidden");
     }
 
     function renderSnapshot(payload) {
