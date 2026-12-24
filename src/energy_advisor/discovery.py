@@ -1,9 +1,11 @@
 """Read-only Home Assistant Energy Dashboard discovery.
 
 The Energy Dashboard stores its meters in preferences that the HTTP REST API
-does not expose. This module opens ``/api/websocket``, authenticates with the
-existing bearer token, and sends only ``energy/get_prefs``. It never calls
-``energy/save_prefs`` or any other mutating command.
+does not expose. This module opens the Home Assistant WebSocket
+(``/api/websocket``, or ``/core/websocket`` through the Supervisor proxy),
+authenticates with the existing bearer token, and sends only
+``energy/get_prefs``. It never calls ``energy/save_prefs`` or any other
+mutating command.
 
 Home Assistant has two grid layouts:
 
@@ -19,7 +21,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ import yaml
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.ha_client import HomeAssistantError
+from energy_advisor.ha_env import resolve_home_assistant_auth
 
 _GET_PREFS = "energy/get_prefs"
 _AUTH = "auth"
@@ -71,7 +73,11 @@ def websocket_url(base_url: str) -> str:
         raise ValueError("base_url must start with http:// or https://")
     scheme = "wss" if parsed.scheme == "https" else "ws"
     path = parsed.path.rstrip("/")
-    if path.endswith("/api/websocket"):
+    host = parsed.hostname or ""
+    if host == "supervisor" and path in {"", "/core", "/core/api"}:
+        # Supervisor proxies Core WebSocket at /core/websocket, not /api/websocket.
+        websocket_path = "/core/websocket"
+    elif path.endswith("/api/websocket") or path.endswith("/core/websocket"):
         websocket_path = path
     elif path:
         websocket_path = f"{path}/api/websocket"
@@ -85,16 +91,13 @@ def discover_from_env(
     socket_factory: SocketFactory | None = None,
     timeout: float = 15.0,
 ) -> DiscoveryResult:
-    """Discover Energy Dashboard prefs using ``HA_URL`` and ``HA_TOKEN``."""
-    url = os.environ.get("HA_URL", "").strip()
-    token = os.environ.get("HA_TOKEN", "").strip()
-    missing = [name for name, value in (("HA_URL", url), ("HA_TOKEN", token)) if not value]
-    if missing:
-        names = ", ".join(missing)
-        raise ValueError(
-            f"missing Home Assistant environment variable(s): {names}. "
-            "Set HA_URL and HA_TOKEN in the environment; they are not read from config YAML."
-        )
+    """Discover Energy Dashboard prefs using the environment credentials.
+
+    Standalone installs use ``HA_URL`` and ``HA_TOKEN``. When those are unset
+    and ``SUPERVISOR_TOKEN`` is present, discovery talks to the Supervisor
+    Core proxy.
+    """
+    url, token = resolve_home_assistant_auth()
     return discover_energy_dashboard(
         url, token, socket_factory=socket_factory, timeout=timeout
     )

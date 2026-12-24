@@ -323,6 +323,18 @@ def test_ingress_header_and_subpath_routing() -> None:
     )
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+    analyze = client.post(
+        "/api/analyze",
+        json={"no_llm": True},
+        headers={"X-Ingress-Path": "/api/hassio_ingress/abc123"},
+    )
+    assert analyze.status_code == 200
+    ask = client.post(
+        "/api/ask",
+        json={"question": "How much did we import?"},
+        headers={"X-Ingress-Path": "/api/hassio_ingress/abc123"},
+    )
+    assert ask.status_code == 400
 
     root = FastAPI()
     root.mount("/api/hassio_ingress/abc123", create_app(_demo_settings()))
@@ -332,6 +344,16 @@ def test_ingress_header_and_subpath_routing() -> None:
     mounted_index = mounted.get("/api/hassio_ingress/abc123/")
     assert mounted_index.status_code == 200
     assert "./api/analyze" in mounted_index.text
+    mounted_analyze = mounted.post(
+        "/api/hassio_ingress/abc123/api/analyze",
+        json={"no_llm": True},
+    )
+    assert mounted_analyze.status_code == 200
+    mounted_ask = mounted.post(
+        "/api/hassio_ingress/abc123/api/ask",
+        json={"question": "How much did we import?"},
+    )
+    assert mounted_ask.status_code == 400
 
 
 def test_xss_payload_is_not_executed_by_the_ui() -> None:
@@ -356,12 +378,14 @@ def test_xss_payload_is_not_executed_by_the_ui() -> None:
 def test_secret_redaction_in_error_responses(monkeypatch: pytest.MonkeyPatch) -> None:
     token = "ha-live-token-value"
     api_key = "sk-openai-secret-value"
+    supervisor = "supervisor-secret-token-value"
     monkeypatch.setenv("HA_TOKEN", token)
     monkeypatch.setenv("OPENAI_API_KEY", api_key)
+    monkeypatch.setenv("SUPERVISOR_TOKEN", supervisor)
     monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "openai:gpt-4o-mini")
 
     def boom(*_args: object, **_kwargs: object) -> EnergyReport:
-        raise ValueError(f"provider rejected {token} and {api_key}")
+        raise ValueError(f"provider rejected {token} and {api_key} and {supervisor}")
 
     monkeypatch.setattr("energy_advisor.web.app.run_analysis", boom)
     client = _client(_demo_settings(no_llm=False, model="openai:gpt-4o-mini"))
@@ -369,6 +393,7 @@ def test_secret_redaction_in_error_responses(monkeypatch: pytest.MonkeyPatch) ->
     assert response.status_code == 400
     assert token not in response.text
     assert api_key not in response.text
+    assert supervisor not in response.text
     assert "[REDACTED]" in response.text
     assert "Traceback" not in response.text
 

@@ -89,7 +89,7 @@ def test_websocket_url_uses_ws_and_wss() -> None:
     assert websocket_url("http://ha.local:8123/") == "ws://ha.local:8123/api/websocket"
     assert websocket_url("https://ha.example:8123") == "wss://ha.example:8123/api/websocket"
     assert websocket_url("https://example.com/ha") == "wss://example.com/ha/api/websocket"
-    assert websocket_url("http://supervisor/core") == "ws://supervisor/core/api/websocket"
+    assert websocket_url("http://supervisor/core") == "ws://supervisor/core/websocket"
     assert (
         websocket_url("http://ha.local:8123/api/websocket")
         == "ws://ha.local:8123/api/websocket"

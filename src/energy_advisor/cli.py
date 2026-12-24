@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -38,8 +37,8 @@ from energy_advisor.formatters import (
     format_energy_report,
 )
 from energy_advisor.ha_client import HomeAssistantClient, HomeAssistantError
+from energy_advisor.ha_env import redact_secrets
 
-_SECRET_ENV_VARS = ("HA_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 _RUNTIME_ERRORS = (
     HomeAssistantError,
     DiscoveryError,
@@ -436,14 +435,7 @@ def _emit_discovery_messages(result: DiscoveryResult) -> None:
 def _public_error(exc: BaseException) -> str:
     """Return an error string that does not include environment secrets."""
     message = str(exc).strip() or exc.__class__.__name__
-    secrets = [
-        value
-        for name in _SECRET_ENV_VARS
-        if (value := os.environ.get(name, "").strip())
-    ]
-    for secret in sorted(secrets, key=len, reverse=True):
-        message = message.replace(secret, "[REDACTED]")
-    return message
+    return redact_secrets(message)
 
 
 if __name__ == "__main__":

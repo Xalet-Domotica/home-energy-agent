@@ -76,7 +76,7 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. The HTTP client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
+`HA_URL` and `HA_TOKEN` are read from the environment. Inside the Home Assistant add-on, `SUPERVISOR_TOKEN` is enough: the client then uses `http://supervisor/core`. The HTTP client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
 
 ### Dynamic price sensors
 
@@ -176,6 +176,14 @@ docker run --rm \
   home-energy-agent analyze --config /config.yaml --no-llm
 ```
 
+## Home Assistant add-on
+
+This repository is also a Home Assistant add-on store. Add `https://github.com/Xalet-Domotica/home-energy-agent` in **Settings → Add-ons → Add-on store → Repositories**, install **Home Energy Advisor**, and open the Ingress panel.
+
+The add-on defaults to Energy Dashboard auto-discovery and deterministic mode, so it starts before you configure a language model. Supervisor provides `SUPERVISOR_TOKEN`; you do not paste a long-lived access token. Home Assistant configuration is mounted read-only at `/config` for an optional `config_path`. See `home_energy_agent/DOCS.md` for every option.
+
+Standalone Docker users keep the root `Dockerfile`.
+
 ## Roadmap
 
 1. **Engine** — validated config and deterministic kWh/€ calculations. *(done)*
@@ -183,7 +191,8 @@ docker run --rm \
 3. **LLM advisor** — a Pydantic AI harness that explains the summary and suggests what to look at. No arithmetic in the model. Raw JSON never reaches the user. *(done)*
 4. **Evals** — Inspect AI checks for the advisor, wired into CI. *(done)*
 5. **CLI and packaging** — load a config, pull a date window, print the summary, and ship a Docker image. *(done)*
-6. **Local web UI** — `energy-advisor serve` on port 8099, Ingress-ready. *(this release)*
+6. **Local web UI** — `energy-advisor serve` on port 8099, Ingress-ready. *(done)*
+7. **Home Assistant add-on** — Supervisor repository, Ingress panel, and Energy Dashboard auto-discovery. *(this release)*
 
 ## Development
 
