@@ -20,7 +20,6 @@ from energy_advisor.ha_env import redact_secrets
 DEFAULT_OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8099
-_SECRET_OPTIONS = ("openai_api_key", "anthropic_api_key")
 _ENV_FROM_OPTIONS = {
     "model": "ENERGY_ADVISOR_MODEL",
     "ollama_base_url": "OLLAMA_BASE_URL",
@@ -169,21 +168,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return cli_main(serve_argv(options))
     except Exception as exc:
-        message = redact_secrets(str(exc).strip() or exc.__class__.__name__, extra=_secret_values())
+        message = redact_secrets(str(exc).strip() or exc.__class__.__name__)
         print(message, file=sys.stderr)
         return 1
-
-
-def _secret_values() -> tuple[str, ...]:
-    values: list[str] = []
-    for name in _SECRET_OPTIONS:
-        raw = os.environ.get(
-            {"openai_api_key": "OPENAI_API_KEY", "anthropic_api_key": "ANTHROPIC_API_KEY"}[name],
-            "",
-        )
-        if raw.strip():
-            values.append(raw.strip())
-    return tuple(values)
 
 
 def _as_bool(value: object, *, default: bool) -> bool:

@@ -21,7 +21,7 @@ Supervisor pulls `ghcr.io/xalet-domotica/home-energy-agent-{arch}` for the `vers
 | `config_path` | unset | Optional YAML under the read-only Home Assistant config mount, for example `/config/energy-advisor.yaml`. When set, auto-discovery is skipped. |
 | `no_llm` | `true` | Start in deterministic mode so the add-on boots before an LLM is configured. The UI can still request the advisor later if a model is set. |
 | `model` | unset | `ollama:<model>`, `openai:<model>`, or `anthropic:<model>`. |
-| `ollama_base_url` | unset | Ollama OpenAI-compatible URL. From the add-on, `http://host.docker.internal:11434/v1` or the host LAN address is typical. |
+| `ollama_base_url` | unset | Ollama OpenAI-compatible URL. Use the host LAN address, for example `http://192.168.1.10:11434/v1`, or `http://<ollama-addon-hostname>:11434/v1` when Ollama runs as another add-on. |
 | `openai_api_key` | unset | OpenAI key. Stored as a password option and never written to the log. |
 | `anthropic_api_key` | unset | Anthropic key. Stored as a password option and never written to the log. |
 | `timeout` | unset | LLM HTTP timeout in seconds. |

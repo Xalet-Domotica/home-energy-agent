@@ -50,6 +50,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert (ADDON / "DOCS.md").is_file()
     assert (ADDON / "CHANGELOG.md").is_file()
     dockerfile = (ADDON / "Dockerfile").read_text(encoding="utf-8")
+    assert dockerfile.startswith("FROM python:3.11-slim@sha256:")
     assert "COPY src ./src" in dockerfile
     assert "COPY home_energy_agent/run.sh /run.sh" in dockerfile
     run_sh = (ADDON / "run.sh").read_text(encoding="utf-8")
@@ -72,6 +73,7 @@ def test_ghcr_workflow_covers_every_declared_arch() -> None:
     assert workflow["permissions"]["contents"] == "read"
     publish = workflow["jobs"]["publish"]
     assert publish["permissions"]["packages"] == "write"
+    assert "refs/heads/main" in publish["if"]
     mapped = {
         item["arch"]: item["platform"] for item in publish["strategy"]["matrix"]["include"]
     }
@@ -81,14 +83,19 @@ def test_ghcr_workflow_covers_every_declared_arch() -> None:
         assert mapped[arch] == ARCH_PLATFORMS[arch]
     assert "ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}" in workflow_text
     pull_request = workflow["jobs"]["pull_request"]
+    pr_mapped = {
+        item["arch"]: item["platform"] for item in pull_request["strategy"]["matrix"]["include"]
+    }
+    assert pr_mapped == mapped
     build_step = next(
         step for step in pull_request["steps"] if step.get("uses") == "docker/build-push-action@v6"
     )
     assert build_step["with"]["push"] is False
     assert build_step["with"]["file"] == "home_energy_agent/Dockerfile"
     assert build_step["with"]["context"] == "."
-    assert "linux/amd64" in build_step["with"]["platforms"]
+    assert build_step["with"]["platforms"] == "${{ matrix.platform }}"
     assert workflow["jobs"]["version"]["outputs"]["version"]
+    assert "yaml.safe_load" in workflow_text
     assert "latest" in workflow_text
     assert "GITHUB_TOKEN" in workflow_text
 
@@ -197,6 +204,7 @@ def test_invalid_options_are_rejected(tmp_path: Path) -> None:
 
 def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert dockerfile.startswith("FROM python:3.11-slim@sha256:")
     assert 'ENTRYPOINT ["energy-advisor"]' in dockerfile
     assert 'CMD ["analyze", "--demo", "--no-llm"]' in dockerfile
     assert main(["analyze", "--demo", "--no-llm", "--format", "json"]) == 0

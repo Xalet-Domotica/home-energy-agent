@@ -19,45 +19,103 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      publish: ${{ steps.read.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      - name: Read add-on version
+      - name: Read and validate add-on version
         id: read
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          version="$(python3 - <<'PY'
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
           from pathlib import Path
 
-          for line in Path("home_energy_agent/config.yaml").read_text(encoding="utf-8").splitlines():
-              if line.startswith("version:"):
-                  print(line.split(":", 1)[1].strip().strip("\"'"))
-                  break
-          else:
-              raise SystemExit("home_energy_agent/config.yaml is missing version")
+          import yaml
+
+          SEMVER = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+          IMAGE_INPUTS = (
+              "src",
+              "pyproject.toml",
+              "home_energy_agent/Dockerfile",
+              "home_energy_agent/run.sh",
+          )
+
+          config = yaml.safe_load(Path("home_energy_agent/config.yaml").read_text(encoding="utf-8"))
+          version = str(config.get("version", "")).strip()
+          if not SEMVER.fullmatch(version):
+              raise SystemExit(f"invalid add-on version {version!r}")
+
+          publish = "true"
+          if os.environ["EVENT_NAME"] == "push":
+              previous = subprocess.run(
+                  ["git", "show", "HEAD^:home_energy_agent/config.yaml"],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+              previous_version = ""
+              if previous.returncode == 0:
+                  previous_config = yaml.safe_load(previous.stdout) or {}
+                  previous_version = str(previous_config.get("version", "")).strip()
+              if previous_version == version:
+                  changed = subprocess.run(
+                      ["git", "diff", "--name-only", "HEAD^", "HEAD", "--", *IMAGE_INPUTS],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  ).stdout.strip()
+                  if changed:
+                      raise SystemExit(
+                          "add-on image inputs changed without a version bump:\n" + changed
+                      )
+                  publish = "false"
+
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="utf-8") as handle:
+              handle.write(f"version={version}\n")
+              handle.write(f"publish={publish}\n")
           PY
-          )"
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
   pull_request:
     if: github.event_name == 'pull_request'
     needs: version
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
     steps:
       - uses: actions/checkout@v4
 
+      - uses: docker/setup-qemu-action@v3
+
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build amd64 add-on image
+      - name: Build ${{ matrix.arch }} add-on image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: home_energy_agent/Dockerfile
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           push: false
-          tags: ghcr.io/xalet-domotica/home-energy-agent-amd64:pr
+          tags: ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}:pr
 
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
     needs: version
     runs-on: ubuntu-latest
     permissions:
@@ -84,6 +142,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to overwrite an existing version tag
+        env:
+          IMAGE: ghcr.io/xalet-domotica/home-energy-agent-${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if docker buildx imagetools inspect "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
+            echo "refusing to replace existing tag ${IMAGE}:${VERSION}"
+            exit 1
+          fi
 
       - name: Build and push ${{ matrix.arch }} image
         uses: docker/build-push-action@v6
