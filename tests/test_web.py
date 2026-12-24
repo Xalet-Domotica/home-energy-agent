@@ -125,6 +125,12 @@ def test_index_serves_self_contained_ui() -> None:
     assert "./api/analyze" in body
     assert "./api/ask" in body
     assert "./api/health" in body
+    assert "./api/llm" in body
+    assert "./api/llm/ollama/discover" in body
+    assert "./api/llm/test" in body
+    assert "./api/llm/apply" in body
+    assert "Test connection &amp; detect models" in body
+    assert "Deterministic (No LLM)" in body
     assert "cdn." not in body.lower()
     assert "innerHTML" not in body
     assert "textContent" in body
@@ -474,3 +480,271 @@ def test_existing_analyze_cli_still_works(capsys: pytest.CaptureFixture[str]) ->
     captured = capsys.readouterr()
     assert code == 0
     assert '"mode": "deterministic"' in captured.out
+
+
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+def _mock_http_client(handler):  # type: ignore[no-untyped-def]
+    transport = httpx.MockTransport(handler)
+
+    def factory(*_args: object, **_kwargs: object) -> httpx.Client:
+        return _REAL_HTTPX_CLIENT(transport=transport, follow_redirects=False)
+
+    return factory
+
+
+def test_llm_status_hides_configured_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret-anthropic")
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "openai:gpt-4o-mini")
+    client = _client(_demo_settings(no_llm=False, model="openai:gpt-4o-mini"))
+    response = client.get("/api/llm")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "openai"
+    assert payload["model"] == "gpt-4o-mini"
+    assert payload["openai_key_configured"] is True
+    assert payload["anthropic_key_configured"] is True
+    dumped = response.text
+    assert "sk-secret-openai" not in dumped
+    assert "sk-secret-anthropic" not in dumped
+    health = client.get("/api/health")
+    assert "sk-secret-openai" not in health.text
+    assert health.json()["llm"]["openai_key_configured"] is True
+
+
+def test_ollama_discover_lists_models_and_normalizes_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        assert request.url.path == "/api/tags"
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "llama3.2:latest"}, {"name": "mistral"}]},
+        )
+
+    monkeypatch.setattr("energy_advisor.web.llm_setup.httpx.Client", _mock_http_client(handler))
+    client = _client()
+    with_v1 = client.post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://ollama.local:11434/v1"},
+    )
+    assert with_v1.status_code == 200
+    payload = with_v1.json()
+    assert payload["ok"] is True
+    assert payload["models"] == ["llama3.2:latest", "mistral"]
+    assert payload["base_url"] == "http://ollama.local:11434/v1"
+    without_v1 = client.post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://ollama.local:11434"},
+    )
+    assert without_v1.status_code == 200
+    assert without_v1.json()["base_url"] == "http://ollama.local:11434/v1"
+    assert seen == [
+        "http://ollama.local:11434/api/tags",
+        "http://ollama.local:11434/api/tags",
+    ]
+
+
+def test_ollama_discover_unreachable_and_timeout_are_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    monkeypatch.setattr(
+        "energy_advisor.web.llm_setup.httpx.Client",
+        _mock_http_client(unreachable),
+    )
+    client = _client()
+    refused = client.post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://192.168.1.10:11434"},
+    )
+    assert refused.status_code == 400
+    error = refused.json()["error"]
+    assert "192.168.1.10:11434" in error
+    assert "OLLAMA_HOST=0.0.0.0" in error
+    assert "Traceback" not in refused.text
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    monkeypatch.setattr("energy_advisor.web.llm_setup.httpx.Client", _mock_http_client(timeout))
+    timed = client.post(
+        "/api/llm/ollama/discover",
+        json={"base_url": "http://192.168.1.10:11434/v1"},
+    )
+    assert timed.status_code == 400
+    assert "Timed out" in timed.json()["error"]
+    assert "192.168.1.10:11434" in timed.json()["error"]
+
+
+def test_ollama_discover_rejects_invalid_urls() -> None:
+    client = _client()
+    for url in (
+        "file:///etc/passwd",
+        "ftp://ollama.local:11434",
+        "javascript:alert(1)",
+        "http://user:secret@ollama.local:11434",
+        "not-a-url",
+        "http://",
+    ):
+        response = client.post("/api/llm/ollama/discover", json={"base_url": url})
+        assert response.status_code == 400
+        assert "http://" in response.json()["error"] or "Ollama URL" in response.json()["error"]
+        assert "secret" not in response.text
+        assert "Traceback" not in response.text
+
+
+def test_openai_and_anthropic_connection_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_key = "sk-openai-live-secret"
+    anthropic_key = "sk-anthropic-live-secret"
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization") or request.headers.get("x-api-key") or ""
+        seen.append((str(request.url), auth))
+        if "openai.com" in str(request.url):
+            if openai_key not in auth and "env-openai-key" not in auth:
+                return httpx.Response(401, json={"error": {"message": f"bad {openai_key}"}})
+            return httpx.Response(200, json={"data": []})
+        if anthropic_key not in auth and "env-anthropic-key" not in auth:
+            return httpx.Response(401, json={"error": {"message": f"bad {anthropic_key}"}})
+        return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr("energy_advisor.web.llm_setup.httpx.Client", _mock_http_client(handler))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    client = _client()
+
+    openai_ok = client.post(
+        "/api/llm/test",
+        json={"provider": "openai", "api_key": openai_key, "model": "gpt-4o-mini"},
+    )
+    assert openai_ok.status_code == 200
+    assert openai_ok.json()["ok"] is True
+    assert openai_key not in openai_ok.text
+
+    anthropic_ok = client.post(
+        "/api/llm/test",
+        json={"provider": "anthropic", "api_key": anthropic_key},
+    )
+    assert anthropic_ok.status_code == 200
+    assert anthropic_key not in anthropic_ok.text
+
+    openai_bad = client.post(
+        "/api/llm/test",
+        json={"provider": "openai", "api_key": "wrong-openai-key"},
+    )
+    assert openai_bad.status_code == 400
+    assert "rejected the API key" in openai_bad.json()["error"]
+    assert "wrong-openai-key" not in openai_bad.text
+    assert openai_key not in openai_bad.text
+
+    monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-anthropic-key")
+    env_openai = client.post("/api/llm/test", json={"provider": "openai"})
+    env_anthropic = client.post("/api/llm/test", json={"provider": "anthropic"})
+    assert env_openai.status_code == 200
+    assert env_anthropic.status_code == 200
+    assert "env-openai-key" not in env_openai.text
+    assert "env-anthropic-key" not in env_anthropic.text
+    assert any("env-openai-key" in auth for _url, auth in seen)
+    assert any("env-anthropic-key" in auth for _url, auth in seen)
+
+
+def test_cloud_test_requires_a_key_without_echoing_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    response = _client().post("/api/llm/test", json={"provider": "openai"})
+    assert response.status_code == 400
+    assert "API key" in response.json()["error"]
+    assert "Traceback" not in response.text
+
+
+def test_apply_runtime_llm_config_switches_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda model_name=None, timeout=None: _offline_report_model(),
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ENERGY_ADVISOR_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    client = _client(_demo_settings(no_llm=True))
+
+    deterministic = client.post("/api/analyze", json={"no_llm": True})
+    assert deterministic.status_code == 200
+    assert deterministic.json()["mode"] == "deterministic"
+
+    applied_ollama = client.post(
+        "/api/llm/apply",
+        json={
+            "provider": "ollama",
+            "model": "llama3.2",
+            "ollama_base_url": "http://ollama.local:11434",
+        },
+    )
+    assert applied_ollama.status_code == 200
+    ollama_status = applied_ollama.json()
+    assert ollama_status["no_llm"] is False
+    assert ollama_status["model_spec"] == "ollama:llama3.2"
+    assert ollama_status["ollama_base_url"] == "http://ollama.local:11434/v1"
+    assert ollama_status["session_applied"] is True
+    health = client.get("/api/health").json()
+    assert health["no_llm"] is False
+    assert health["llm_configured"] is True
+
+    llm_run = client.post("/api/analyze", json={"no_llm": False, "language": "en"})
+    assert llm_run.status_code == 200
+    assert llm_run.json()["mode"] == "llm"
+    assert llm_run.json()["ask_enabled"] is True
+
+    applied_none = client.post("/api/llm/apply", json={"provider": "none"})
+    assert applied_none.status_code == 200
+    assert applied_none.json()["no_llm"] is True
+    deterministic_again = client.post("/api/analyze", json={"no_llm": True})
+    assert deterministic_again.status_code == 200
+    assert deterministic_again.json()["mode"] == "deterministic"
+    ask = client.post("/api/ask", json={"question": "What happened overnight?"})
+    assert ask.status_code == 400
+    assert "--no-llm" in ask.json()["error"]
+
+
+def test_apply_openai_uses_env_key_and_never_returns_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk-openai-apply-secret"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    client = _client(_demo_settings(no_llm=True))
+    applied = client.post(
+        "/api/llm/apply",
+        json={"provider": "openai", "model": "gpt-4o-mini"},
+    )
+    assert applied.status_code == 200
+    payload = applied.json()
+    assert payload["provider"] == "openai"
+    assert payload["model_spec"] == "openai:gpt-4o-mini"
+    assert payload["openai_key_configured"] is True
+    assert secret not in applied.text
+
+    pasted = "sk-pasted-openai-secret"
+    pasted_apply = client.post(
+        "/api/llm/apply",
+        json={"provider": "openai", "model": "gpt-4o", "api_key": pasted},
+    )
+    assert pasted_apply.status_code == 200
+    assert pasted not in pasted_apply.text
+    assert secret not in pasted_apply.text
+    status = client.get("/api/llm")
+    assert pasted not in status.text
+    assert secret not in status.text

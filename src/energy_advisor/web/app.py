@@ -44,6 +44,14 @@ from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
+from energy_advisor.web.llm_setup import (
+    LlmSetupError,
+    apply_runtime_config,
+    discover_ollama_models,
+    llm_status,
+    scrub_payload,
+    test_cloud_connection,
+)
 
 SourceMode = Literal["demo", "live", "auto-discover"]
 Language = Literal["en", "es"]
@@ -60,6 +68,7 @@ _RUNTIME_ERRORS = (
     httpx.HTTPError,
     httpx2.HTTPError,
     ValueError,
+    LlmSetupError,
     ValidationError,
     yaml.YAMLError,
     OSError,
@@ -86,6 +95,35 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=_MAX_QUESTION_CHARS)
     language: Language | None = None
     model: str | None = None
+
+
+class OllamaDiscoverRequest(BaseModel):
+    """Probe an Ollama host and list installed models."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str | None = None
+
+
+class CloudTestRequest(BaseModel):
+    """Check OpenAI or Anthropic connectivity without echoing the key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["openai", "anthropic"]
+    api_key: str | None = None
+    model: str | None = None
+
+
+class LlmApplyRequest(BaseModel):
+    """Apply a provider and model to the current UI session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["none", "ollama", "openai", "anthropic"]
+    model: str | None = None
+    ollama_base_url: str | None = None
+    api_key: str | None = None
 
 
 @dataclass
@@ -125,6 +163,7 @@ class SessionState:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     snapshot: AnalysisSnapshot | None = None
+    llm_applied: bool = False
 
 
 class IngressPathMiddleware:
@@ -235,7 +274,67 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 and not snapshot.no_llm
                 and llm_is_configured(snapshot.model or resolved.model)
             ),
+            "llm": llm_status(
+                no_llm=resolved.no_llm,
+                model=resolved.model,
+                session_applied=state.llm_applied,
+            ),
         }
+
+    @app.get("/api/llm")
+    async def llm_config() -> dict[str, Any]:
+        return llm_status(
+            no_llm=resolved.no_llm,
+            model=resolved.model,
+            session_applied=state.llm_applied,
+        )
+
+    @app.post("/api/llm/ollama/discover")
+    async def ollama_discover(payload: OllamaDiscoverRequest | None = None) -> dict[str, Any]:
+        body = payload or OllamaDiscoverRequest()
+        result = await asyncio.to_thread(discover_ollama_models, body.base_url)
+        return scrub_payload(result)
+
+    @app.post("/api/llm/test")
+    async def llm_test(payload: CloudTestRequest) -> dict[str, Any]:
+        extra = (payload.api_key,) if payload.api_key else ()
+        try:
+            result = await asyncio.to_thread(
+                test_cloud_connection,
+                payload.provider,
+                api_key=payload.api_key,
+            )
+        except LlmSetupError as exc:
+            raise LlmSetupError(redact_secrets(str(exc), extra=extra)) from exc
+        return scrub_payload(result, extra=extra)
+
+    @app.post("/api/llm/apply")
+    async def llm_apply(payload: LlmApplyRequest) -> dict[str, Any]:
+        extra = (payload.api_key,) if payload.api_key else ()
+        try:
+            applied = apply_runtime_config(
+                provider=payload.provider,
+                model=payload.model,
+                ollama_base_url=payload.ollama_base_url,
+                api_key=payload.api_key,
+            )
+        except LlmSetupError as exc:
+            raise LlmSetupError(redact_secrets(str(exc), extra=extra)) from exc
+        resolved.no_llm = bool(applied["no_llm"])
+        resolved.model = applied["model_spec"]
+        with state.lock:
+            state.llm_applied = True
+        status = llm_status(
+            no_llm=resolved.no_llm,
+            model=resolved.model,
+            session_applied=True,
+        )
+        status["message"] = (
+            "Deterministic mode is active for this session."
+            if resolved.no_llm
+            else f"Using {applied['model_spec']} for Analyze and Ask in this session."
+        )
+        return scrub_payload(status, extra=extra)
 
     @app.post("/api/analyze")
     async def analyze(payload: AnalyzeRequest | None = None) -> dict[str, Any]:
@@ -503,9 +602,10 @@ def public_error(exc: BaseException) -> str:
     return message
 
 
-def redact_secrets(message: str) -> str:
+def redact_secrets(message: str, extra: tuple[str | None, ...] = ()) -> str:
     """Replace environment secrets in ``message`` with ``[REDACTED]``."""
-    return redact_env_secrets(message)
+    extras = tuple(item for item in extra if item)
+    return redact_env_secrets(message, extra=extras)
 
 
 def _validate_settings(settings: ServeSettings) -> None:
