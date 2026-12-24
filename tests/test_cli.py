@@ -213,7 +213,7 @@ def test_llm_mode_runs_an_offline_function_model(
 ) -> None:
     monkeypatch.setattr(
         "energy_advisor.agent.advisor.resolve_model",
-        lambda model_name=None, timeout=None: _offline_model(),
+            lambda *args, **kwargs: _offline_model(),
     )
     code = main(["analyze", "--demo", "--model", "ollama:llama3.2", "--format", "markdown"])
     captured = capsys.readouterr()
