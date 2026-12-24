@@ -139,6 +139,16 @@ def test_index_serves_self_contained_ui() -> None:
     assert "#ea580c" in body
     assert "dashed" not in body
     assert "dotted" not in body
+    assert "overflow-wrap: anywhere" in body
+    assert "word-break: break-word" in body
+    assert 'id="discovery-notes"' in body
+    assert "Discovery notes" in body
+    assert "Notas de descubrimiento" in body
+    assert 'id="warnings"' in body
+    assert 'id="notes"' not in body
+    report_at = body.index('id="report"')
+    notes_at = body.index('id="discovery-notes"')
+    assert report_at < notes_at
 
 
 def test_health_reports_mode_without_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,6 +183,7 @@ def test_analyze_demo_no_llm() -> None:
     assert payload["metrics"]["total_import_kwh"] == format(metrics.total_import_kwh, "f")
     assert payload["metrics"]["total_cost_eur"] == format(metrics.total_cost_eur, "f")
     assert payload["metrics"]["solar_kwh"] is not None
+    assert payload["metrics"]["self_consumption_pct"] is not None
     assert payload["findings"]
     assert payload["sensor_health"]["unavailable_sensors"]
     assert payload["report"] is None
@@ -234,7 +245,17 @@ def test_analyze_live_and_auto_discover_modes(monkeypatch: pytest.MonkeyPatch) -
     )
     monkeypatch.setattr(
         "energy_advisor.web.app.discover_from_env",
-        lambda: DiscoveryResult(config=config, yaml_text="unused"),
+        lambda: DiscoveryResult(
+            config=config,
+            yaml_text="unused",
+            warnings=("Grid import has no price entity.",),
+            notes=(
+                "The battery sensors on the Energy Dashboard measure energy in kWh "
+                "(sensor.fsp_ne_188218898_module_1_total_discharge_energy, "
+                "sensor.fsp_ne_188218898_module_1_total_charge_energy), "
+                "not charge percent.",
+            ),
+        ),
     )
     discovered = TestClient(
         create_app(
@@ -252,6 +273,9 @@ def test_analyze_live_and_auto_discover_modes(monkeypatch: pytest.MonkeyPatch) -
     auto_payload = auto_response.json()
     assert auto_payload["source"] == "auto-discover"
     assert auto_payload["mode"] == "deterministic"
+    assert auto_payload["warnings"] == ["Grid import has no price entity."]
+    assert auto_payload["notes"]
+    assert "sensor.fsp_ne_188218898_module_1_total_discharge_energy" in auto_payload["notes"][0]
     assert "test-token" not in auto_response.text
 
 

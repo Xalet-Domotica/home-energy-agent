@@ -176,8 +176,8 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
     ]
     if others:
         notes.append(
-            "Energy Dashboard sources ignored because this advisor does not model them: "
-            + ", ".join(sorted(set(others)))
+            "These Energy Dashboard sources are skipped because this advisor only "
+            "reads electricity: " + ", ".join(sorted(set(others))) + "."
         )
 
     grid_import, import_price_entity, import_static, import_notes = _map_grid_import(grids)
@@ -192,7 +192,7 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
             f"using {solar!r} and ignoring the rest."
         )
     if solar is None:
-        notes.append("No solar production sensor is configured on the Energy Dashboard.")
+        notes.append("No solar production sensor is set on the Energy Dashboard.")
 
     battery_soc, battery_notes = _map_battery(batteries)
     notes.extend(battery_notes)
@@ -200,13 +200,15 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
     devices = prefs.get("device_consumption") or []
     if isinstance(devices, list) and devices:
         notes.append(
-            "Energy Dashboard device consumption meters are not mapped to ev_charger. "
-            "Set entities.ev_charger yourself if one of those meters is the vehicle charger."
+            "Device meters on the Energy Dashboard are not treated as an EV charger. "
+            "If one of those meters is your car charger, set entities.ev_charger in a "
+            "custom advisor YAML and set config_path in Add-on Options to that file."
         )
     else:
         notes.append(
-            "The Energy Dashboard does not identify an EV charger. "
-            "Set entities.ev_charger yourself if you have one."
+            "The Energy Dashboard does not list an EV charger. "
+            "If you have one, set entities.ev_charger in a custom advisor YAML and "
+            "set config_path in Add-on Options to that file."
         )
 
     _warn_external_statistics(
@@ -480,12 +482,12 @@ def _export_flows(grids: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def _map_battery(batteries: Sequence[Mapping[str, Any]]) -> tuple[str | None, list[str]]:
     notes: list[str] = []
     if not batteries:
-        notes.append("No battery is configured on the Energy Dashboard.")
+        notes.append("No battery is set on the Energy Dashboard.")
         return None, notes
     if len(batteries) > 1:
         notes.append(
-            f"Energy Dashboard has {len(batteries)} batteries; "
-            "using the first state-of-charge sensor."
+            f"The Energy Dashboard has {len(batteries)} batteries. "
+            "The first charge-percent sensor is used."
         )
     soc = None
     energy_ids: list[str] = []
@@ -504,18 +506,20 @@ def _map_battery(batteries: Sequence[Mapping[str, Any]]) -> tuple[str | None, li
             if value:
                 energy_ids.append(value)
     if soc:
-        notes.append(f"Mapped battery state of charge from Energy Dashboard stat_soc {soc!r}.")
+        notes.append(f"Battery charge percent is taken from {soc}.")
         return soc, notes
     if energy_ids:
         notes.append(
-            "Energy Dashboard battery sensors are kWh energy meters ("
+            "The battery sensors on the Energy Dashboard measure energy in kWh ("
             + ", ".join(energy_ids)
-            + "), not a battery_soc percent sensor. Leave entities.battery_soc unset "
-            "or point it at a state-of-charge sensor yourself."
+            + "), not charge percent. To use a battery percentage sensor, set "
+            "entities.battery_soc in a custom advisor YAML and set config_path in "
+            "Add-on Options to that file."
         )
         return None, notes
     notes.append(
-        "Energy Dashboard battery source has neither stat_soc nor kWh energy sensors."
+        "The battery on the Energy Dashboard has neither a charge-percent sensor "
+        "nor kWh energy meters."
     )
     return None, notes
 
