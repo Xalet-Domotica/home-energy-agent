@@ -69,7 +69,9 @@ class EnergySummary(BaseModel):
     sample are left out of the ratio so a gap on one sensor cannot mix
     with a reading from the other. Headline ``solar_kwh`` and
     ``export_kwh`` still sum every present sample independently. The
-    ratio is ``None`` when no paired hour exists. It is not clamped.
+    ratio is ``None`` when no paired hour exists. The ratio is clamped to
+    ``[0, 1]`` so export above solar, for example a battery discharging to
+    the grid, does not produce a negative self-consumption figure.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -212,8 +214,9 @@ def _self_consumption_ratio(points: Sequence[HourlyEnergyPoint]) -> float | None
         paired = True
     if not paired or solar_kwh == 0:
         return None
-    ratio = _round((solar_kwh - export_kwh) / solar_kwh, _ENERGY)
-    return _as_float(ratio)
+    ratio = (solar_kwh - export_kwh) / solar_kwh
+    clamped = max(_ZERO, min(Decimal("1"), ratio))
+    return _as_float(_round(clamped, _ENERGY))
 
 
 def _as_optional_energy(value: Decimal | None) -> float | None:

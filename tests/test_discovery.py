@@ -258,7 +258,7 @@ def test_battery_kwh_only_is_noted_and_soc_left_unset() -> None:
     assert any("kWh" in note for note in result.notes)
     assert any("sensor.battery_discharge_kwh" in note for note in result.notes)
     assert any("sensor.battery_charge_kwh" in note for note in result.notes)
-    assert all("entities.battery_soc" not in note for note in result.notes)
+    assert any("entities.battery_soc" in note and "config_path" in note for note in result.notes)
 
 
 def test_auth_invalid_does_not_include_the_token() -> None:

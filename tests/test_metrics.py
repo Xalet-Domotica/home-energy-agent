@@ -181,13 +181,13 @@ def test_self_consumption_is_none_without_a_paired_hour() -> None:
     assert summary.self_consumption_ratio is None
 
 
-def test_export_above_solar_keeps_an_unclamped_ratio() -> None:
+def test_export_above_solar_clamps_self_consumption_to_zero() -> None:
     summary = calculate_energy_summary(
         [_point(0, grid_import_kwh=1, solar_production_kwh=4, grid_export_kwh=6)],
         _flat(0.10, export_rate=0.05, cap=False),
     )
 
-    assert summary.self_consumption_ratio == -0.5  # (4 - 6) / 4
+    assert summary.self_consumption_ratio == 0  # clamp (4 - 6) / 4
 
 
 def test_live_like_totals_compute_self_consumption_when_hours_are_gappy() -> None:
