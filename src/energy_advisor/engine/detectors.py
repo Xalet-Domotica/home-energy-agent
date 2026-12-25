@@ -12,7 +12,14 @@ produce the same findings, in this order:
    an import reading, and only when at least three such nights exist. A
    daylight-saving fall-back keeps both repeated local hours in that average
    and in the extra-cost total. A missing repeated hour leaves the night
-   incomplete.
+   incomplete. When hourly ``ev_charge_kwh`` readings exist, overnight
+   import is reduced by EV charging before the spike test, so intentional
+   overnight charging is not treated as unexplained baseload. The euro
+   impact is extra overnight electricity cost, never savings.
+3b. ``overnight_ev_charging`` — info. A night whose raw overnight import
+    would have looked like a baseload spike, but the residual after
+    subtracting EV charging does not. The overnight load is attributed to
+    the EV charger.
 4. ``ev_charging_expensive_hours`` — info, time-of-use and sensor tariffs.
    Grid-backed EV energy in hours priced above the cheapest rate, when that
    energy totals at least 1 kWh. Savings are the gap versus the cheapest rate.
@@ -93,6 +100,7 @@ def detect_findings(
     if price_gap is not None:
         findings.append(price_gap)
     findings.extend(_overnight_baseload(points, tariff))
+    findings.extend(_overnight_ev_charging(points, tariff))
     expensive = _ev_expensive_hours(points, tariff)
     if expensive is not None:
         findings.append(expensive)
@@ -178,33 +186,41 @@ def _overnight_baseload(
     Extra cost is the sum of ``(hourly import - median) * that hour's rate``
     for overnight hours above the median. Hours at or below the median add
     nothing, so a mixed night is not credited for its quiet hours.
-    """
-    nights = _complete_nights(points)
-    if len(nights) < _MIN_BASELINE_NIGHTS:
-        return []
 
-    averages = {
-        day: _mean([_decimal(kwh) for _stamp, _hour, kwh in readings])
-        for day, readings in nights.items()
-    }
-    baseline = _median(list(averages.values()))
+    When EV hourly readings exist, the spike test uses import minus EV
+    charging so intentional overnight charging is not flagged.
+    """
+    ev_present = _ev_readings_present(points)
+    nights = _complete_nights(points, residual=ev_present)
+    spiked = _spiking_nights(nights)
     findings: list[Finding] = []
-    for day in sorted(averages):
-        average = averages[day]
-        if average < baseline * _SPIKE_RATIO or average - baseline < _SPIKE_ABSOLUTE_KWH:
-            continue
+    if ev_present:
+        note = (
+            "Extra overnight electricity cost, not savings. "
+            "The EV charger does not explain the remaining overnight cost. "
+            "A water heater or heat pump may explain it."
+        )
+    else:
+        note = (
+            "Extra overnight electricity cost, not savings. "
+            "An intentional overnight load such as an EV charger, "
+            "water heater, or heat pump may explain it."
+        )
+    for day, average, baseline in spiked:
         excess_kwh, cost = _excess_cost(nights[day], baseline, tariff, points)
         findings.append(
             Finding(
                 code="high_overnight_baseload",
                 severity="warning",
-                title=f"Overnight baseload spiked on {day.isoformat()}",
+                title=f"Extra overnight electricity cost on {day.isoformat()}",
                 evidence={
                     "date": day.isoformat(),
                     "overnight_avg_kwh": _as_energy(average),
                     "baseline_median_kwh": _as_energy(baseline),
                     "excess_kwh": _as_energy(excess_kwh),
                     "hours_observed": len(nights[day]),
+                    "impact_kind": "extra_cost",
+                    "note": note,
                 },
                 estimated_impact_eur=_as_money(cost),
             )
@@ -212,8 +228,79 @@ def _overnight_baseload(
     return findings
 
 
+def _overnight_ev_charging(
+    points: Sequence[HourlyEnergyPoint],
+    tariff: TariffConfig,
+) -> list[Finding]:
+    """Attribute a raw overnight spike to EV charging when residual is quiet."""
+    del tariff
+    if not _ev_readings_present(points):
+        return []
+    raw_nights = _complete_nights(points, residual=False)
+    residual_nights = _complete_nights(points, residual=True)
+    raw_spikes = {day for day, _average, _baseline in _spiking_nights(raw_nights)}
+    residual_spikes = {day for day, _average, _baseline in _spiking_nights(residual_nights)}
+    findings: list[Finding] = []
+    by_stamp = {hour_key(point.timestamp): point for point in points}
+    for day in sorted(raw_spikes - residual_spikes):
+        ev_kwh = Decimal("0")
+        import_kwh = Decimal("0")
+        for stamp, _hour, raw_import in raw_nights[day]:
+            import_kwh += _decimal(raw_import)
+            point = by_stamp.get(hour_key(stamp))
+            if point is not None and point.ev_charge_kwh is not None:
+                ev_kwh += _decimal(point.ev_charge_kwh)
+        if ev_kwh <= 0:
+            continue
+        findings.append(
+            Finding(
+                code="overnight_ev_charging",
+                severity="info",
+                title=f"Overnight EV charging on {day.isoformat()}",
+                evidence={
+                    "date": day.isoformat(),
+                    "overnight_import_kwh": _as_energy(import_kwh),
+                    "overnight_ev_kwh": _as_energy(ev_kwh),
+                    "hours_observed": len(raw_nights[day]),
+                    "impact_kind": "ev_charging_cost",
+                    "note": (
+                        "Overnight grid import rose because the EV charger was "
+                        "running. This is charging cost, not an unexplained "
+                        "baseload spike and not savings."
+                    ),
+                },
+            )
+        )
+    return findings
+
+
+def _spiking_nights(
+    nights: dict[date, list[tuple[datetime, int, float]]],
+) -> list[tuple[date, Decimal, Decimal]]:
+    if len(nights) < _MIN_BASELINE_NIGHTS:
+        return []
+    averages = {
+        day: _mean([_decimal(kwh) for _stamp, _hour, kwh in readings])
+        for day, readings in nights.items()
+    }
+    baseline = _median(list(averages.values()))
+    spiked: list[tuple[date, Decimal, Decimal]] = []
+    for day in sorted(averages):
+        average = averages[day]
+        if average < baseline * _SPIKE_RATIO or average - baseline < _SPIKE_ABSOLUTE_KWH:
+            continue
+        spiked.append((day, average, baseline))
+    return spiked
+
+
+def _ev_readings_present(points: Sequence[HourlyEnergyPoint]) -> bool:
+    return any(point.ev_charge_kwh is not None for point in points)
+
+
 def _complete_nights(
     points: Sequence[HourlyEnergyPoint],
+    *,
+    residual: bool = False,
 ) -> dict[date, list[tuple[datetime, int, float]]]:
     """Per-night overnight readings, including both hours of a fall-back fold.
 
@@ -222,6 +309,10 @@ def _complete_nights(
     readings stay separate so the extra elapsed hour is averaged and priced.
     A fall-back night missing one of those repeated hours is incomplete, and
     a spring-forward night that never reaches hour 2 is incomplete.
+
+    When ``residual`` is true, each hour uses grid import minus EV charging
+    when that hour has an EV reading. A missing EV reading leaves the raw
+    import in place so a gap cannot hide a spike.
     """
     by_night: dict[date, list[tuple[datetime, int, float]]] = {}
     incomplete: set[date] = set()
@@ -234,10 +325,11 @@ def _complete_nights(
         day = point.timestamp.date()
         if point.timestamp.tzinfo is not None:
             zones.setdefault(day, point.timestamp.tzinfo)
-        if point.grid_import_kwh is None:
+        imported = _overnight_kwh(point, residual=residual)
+        if imported is None:
             incomplete.add(day)
             continue
-        by_night.setdefault(day, []).append((point.timestamp, hour, point.grid_import_kwh))
+        by_night.setdefault(day, []).append((point.timestamp, hour, imported))
         hours_seen.setdefault(day, set()).add(hour)
     required = set(OVERNIGHT_HOURS)
     complete: dict[date, list[tuple[datetime, int, float]]] = {}
@@ -443,6 +535,16 @@ def _window_export_rate(
     if exported <= 0:
         return None
     return weighted / exported
+
+
+def _overnight_kwh(point: HourlyEnergyPoint, *, residual: bool) -> float | None:
+    imported = point.grid_import_kwh
+    if imported is None:
+        return None
+    if not residual or point.ev_charge_kwh is None:
+        return imported
+    leftover = imported - point.ev_charge_kwh
+    return leftover if leftover > 0 else 0.0
 
 
 def _grid_backed_ev(point: HourlyEnergyPoint) -> Decimal | None:

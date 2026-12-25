@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- Give Analyze and Ask the hourly import, export, solar, and EV series so a question about one night can cite those kilowatt-hours.
+- Subtract EV charging from overnight import before flagging `high_overnight_baseload`, and attribute an explained night to `overnight_ev_charging`.
+- Add optional `ev_charger_entity` and `battery_soc_entity` Add-on Options that layer on Energy Dashboard auto-discovery.
+- Tell the language model that net cost and overnight extra cost are money paid, never savings, and round euro figures in model payloads to two decimals.
+- Replace the generic fallback recommendation with finding-specific actions and stop repeating the finding date in the evidence line.
+
 ## 0.3.1
 
 - Wrap long Home Assistant entity IDs in the Ingress UI so mobile screens do not scroll sideways.

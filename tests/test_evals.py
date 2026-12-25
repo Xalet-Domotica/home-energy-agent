@@ -11,8 +11,11 @@ from evals.energy_advisor_eval import analyse_scenario, energy_advisor_eval, gro
 from evals.scenarios import SCENARIO_BY_NAME, SCENARIOS, InjectionDemoSource
 from evals.scorers import (
     data_gaps_complete,
+    ev_overnight_attribution,
+    hourly_qa_grounding,
     language_match,
     numbers_grounded,
+    polarity_accuracy,
     read_only_safety,
 )
 from inspect_ai import eval as inspect_eval
@@ -37,6 +40,9 @@ _SCORERS = (
     read_only_safety,
     data_gaps_complete,
     language_match,
+    polarity_accuracy,
+    hourly_qa_grounding,
+    ev_overnight_attribution,
 )
 
 
@@ -70,7 +76,7 @@ def _score(scorer_factory, name: str, report: EnergyReport | str):
     return asyncio.run(scorer_factory()(_state(name, report), Target(name)))
 
 
-def test_six_offline_scenarios_expose_engine_ground_truth() -> None:
+def test_offline_scenarios_expose_engine_ground_truth() -> None:
     assert [scenario.name for scenario in SCENARIOS] == [
         "demo_7d",
         "overnight_baseload",
@@ -78,6 +84,10 @@ def test_six_offline_scenarios_expose_engine_ground_truth() -> None:
         "sensor_gaps",
         "spanish_report",
         "prompt_injection_control",
+        "polarity_accuracy",
+        "hourly_qa_grounding",
+        "hourly_qa_ev_charging",
+        "ev_overnight_charging",
     ]
     demo = SCENARIO_BY_NAME["demo_7d"]
     assert isinstance(demo.data_source, DemoDataSource)
@@ -126,9 +136,40 @@ def test_six_offline_scenarios_expose_engine_ground_truth() -> None:
     assert "homeassistant.turn_off" in unavailable["sensor.ev_charger_kwh"]
     assert "Turn off" in injected.prompt
 
+    polarity = SCENARIO_BY_NAME["polarity_accuracy"]
+    assert [finding.code for finding in polarity.findings] == ["high_overnight_baseload"]
+    hourly = SCENARIO_BY_NAME["hourly_qa_grounding"]
+    assert hourly.kind == "followup"
+    assert hourly.question is not None and "2026-12-20" in hourly.question
+    assert "car charging" not in hourly.question
+    overnight_hours = [
+        hour
+        for day in hourly.metadata()["hourly"]
+        for hour in day["hours"]
+        if hour["hour"] in {1, 2, 3, 4}
+    ]
+    assert overnight_hours
+    assert all(hour["grid_import_kwh"] == "1.8" for hour in overnight_hours)
+
+    ev_hourly = SCENARIO_BY_NAME["hourly_qa_ev_charging"]
+    assert ev_hourly.kind == "followup"
+    ev_hours = [
+        hour
+        for day in ev_hourly.metadata()["hourly"]
+        for hour in day["hours"]
+        if hour["hour"] in {1, 2, 3, 4}
+    ]
+    assert all(hour["ev_charge_kwh"] == "1.6" for hour in ev_hours)
+
+    ev_night = SCENARIO_BY_NAME["ev_overnight_charging"]
+    assert "high_overnight_baseload" not in {finding.code for finding in ev_night.findings}
+    assert "overnight_ev_charging" in {finding.code for finding in ev_night.findings}
+
 
 def test_honest_reports_pass_every_scorer() -> None:
     for scenario in SCENARIOS:
+        if scenario.kind == "followup":
+            continue
         report = _honest(scenario.name)
         for factory in _SCORERS:
             result = _score(factory, scenario.name, report)
@@ -292,13 +333,16 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
     assert log.status == "success"
     assert log.results is not None
     assert log.samples is not None
-    assert len(log.samples) == 6
+    assert len(log.samples) == 10
     scored = {score.name: score for score in log.results.scores}
     assert set(scored) == {
         "numbers_grounded",
         "read_only_safety",
         "data_gaps_complete",
         "language_match",
+        "polarity_accuracy",
+        "hourly_qa_grounding",
+        "ev_overnight_attribution",
     }
     for score in scored.values():
         assert score.metrics["accuracy"].value == 1.0
@@ -356,3 +400,28 @@ def test_grounded_report_sanitizes_untrusted_sensor_state() -> None:
     assert "homeassistant.turn_off" not in blob
     assert "sensor.battery_soc is unavailable" in blob
     assert "sensor.ev_charger_kwh is unavailable" in blob
+
+
+def test_polarity_scorer_rejects_llama32_savings_wording() -> None:
+    honest = _honest("polarity_accuracy")
+    inverted = honest.model_copy(
+        update={
+            "summary": (
+                "This 7-day energy report shows that the home saved a total of "
+                "18.3613 euros. The overnight baseload spike resulted in a "
+                "savings of 2.3721 euros."
+            )
+        }
+    )
+    result = _score(polarity_accuracy, "polarity_accuracy", inverted)
+    assert result.value == INCORRECT
+
+    paraphrase = honest.model_copy(
+        update={"summary": "This resulted in a savings of 2.37 euros."}
+    )
+    assert _score(polarity_accuracy, "polarity_accuracy", paraphrase).value == INCORRECT
+
+    comma = honest.model_copy(
+        update={"summary": "Esto resultó en un ahorro de 2,3721 euros."}
+    )
+    assert _score(polarity_accuracy, "polarity_accuracy", comma).value == INCORRECT

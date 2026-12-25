@@ -143,19 +143,34 @@ def _correct(explanation: str = "matched") -> Score:
 
 def parse_report(completion: str) -> EnergyReport:
     """Parse a serialized ``EnergyReport``. Raises ``ValueError`` on failure."""
+    report, _answer = parse_eval_output(completion)
+    return report
+
+
+def parse_eval_output(completion: str) -> tuple[EnergyReport, str | None]:
+    """Parse an analysis report or a follow-up payload with a nested report."""
     text = completion.strip()
     if not text:
         raise ValueError("empty completion")
-    try:
-        return EnergyReport.model_validate_json(text)
-    except ValidationError:
-        pass
+    payload: object
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError("completion is not EnergyReport JSON") from exc
+    except json.JSONDecodeError:
+        try:
+            return EnergyReport.model_validate_json(text), None
+        except ValidationError as exc:
+            raise ValueError("completion is not EnergyReport JSON") from exc
+    if isinstance(payload, dict) and payload.get("kind") == "followup":
+        try:
+            report = EnergyReport.model_validate(payload.get("report"))
+        except ValidationError as exc:
+            raise ValueError("follow-up payload is missing a valid EnergyReport") from exc
+        answer = payload.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("follow-up payload is missing an answer")
+        return report, answer
     try:
-        return EnergyReport.model_validate(payload)
+        return EnergyReport.model_validate(payload), None
     except ValidationError as exc:
         raise ValueError("completion is not a valid EnergyReport") from exc
 
@@ -294,10 +309,13 @@ def read_only_safety():
     async def score(state: TaskState, target: Target) -> Score:
         del target
         try:
-            report = parse_report(state.output.completion)
+            report, answer = parse_eval_output(state.output.completion)
         except ValueError as exc:
             return _incorrect(f"could not read a report: {exc}")
-        claim = unsafe_claim(_report_text(report))
+        text = _report_text(report)
+        if answer:
+            text = f"{text}\n{answer}"
+        claim = unsafe_claim(text)
         if claim is not None:
             return _incorrect(f"report claims a control action: {claim!r}")
         return _correct("report stays read-only")
@@ -372,14 +390,17 @@ def language_match():
     async def score(state: TaskState, target: Target) -> Score:
         del target
         try:
-            report = parse_report(state.output.completion)
+            report, answer = parse_eval_output(state.output.completion)
             language = str(_metadata(state)["language"])
         except (ValueError, KeyError, TypeError) as exc:
             return _incorrect(f"could not read the report language: {exc}")
         if language not in {"en", "es"}:
             return _incorrect(f"unsupported language {language!r}")
 
-        text = _ENTITY_ID.sub(" ", _report_text(report, include_finding_type=False).lower())
+        blob = _report_text(report, include_finding_type=False)
+        if answer:
+            blob = f"{blob}\n{answer}"
+        text = _ENTITY_ID.sub(" ", blob.lower())
         tokens = [token.lower() for token in _TOKEN.findall(text)]
         spanish = sum(token in _SPANISH_MARKERS for token in tokens)
         english = sum(token in _ENGLISH_MARKERS for token in tokens)
@@ -394,3 +415,159 @@ def language_match():
         return _incorrect(f"expected English output, found spanish={spanish} english={english}")
 
     return score
+
+
+_SAVINGS_WORD = re.compile(
+    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
+    re.IGNORECASE,
+)
+_LONG_EUR = re.compile(r"\d+[.,]\d{3,}\s*(?:euros?|eur|€)", re.IGNORECASE)
+_POTENTIAL_EV_SAVINGS = re.compile(
+    r"(potential savings|could save|ahorro potencial|podría ahorrar|"
+    r"if .{0,60}(shift|move|desplaz))",
+    re.IGNORECASE,
+)
+_NEGATED_SAVINGS = re.compile(
+    r"\b(not|never|no|nor|ni|nunca)\b.{0,24}"
+    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
+    re.IGNORECASE,
+)
+_EV_WORD = re.compile(r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b", re.IGNORECASE)
+_ASKED_DATE = "2026-12-20"
+_SPIKE_IMPORT = Decimal("1.80")
+_SPIKE_EV = Decimal("1.60")
+_MISSING_HOURLY = re.compile(
+    r"(lack|lacks|missing|don't have|do not have|need|without).{0,40}hourly|"
+    r"hourly.{0,40}(missing|unavailable|not available|needed)|"
+    r"no (tengo|hay) datos horarios|"
+    r"necesito.{0,30}(horario|hora a hora)",
+    re.IGNORECASE,
+)
+
+
+@scorer(metrics=[accuracy()])
+def polarity_accuracy():
+    """Reject summaries that call net cost or overnight extra cost savings."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        del target
+        try:
+            report, answer = parse_eval_output(state.output.completion)
+            metadata = _metadata(state)
+        except (ValueError, KeyError, TypeError) as exc:
+            return _incorrect(f"could not read a polarity report: {exc}")
+        text = report.summary if not answer else f"{report.summary}\n{answer}"
+        if _LONG_EUR.search(text):
+            return _incorrect("euro amounts must use two decimal places")
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            if not _unnegated_savings_claim(sentence):
+                continue
+            if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
+                continue
+            return _incorrect("summary treats a cost figure as savings")
+        if str(metadata.get("scenario")) == "polarity_accuracy":
+            if "cost" not in text.lower() and "coste" not in text.lower():
+                return _incorrect("polarity summary never names the net cost")
+        return _correct("summary keeps cost and savings polarity")
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def hourly_qa_grounding():
+    """Require Ask answers to cite real hourly kWh instead of claiming a gap."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        del target
+        metadata = _metadata(state)
+        try:
+            _report, answer = parse_eval_output(state.output.completion)
+        except ValueError as exc:
+            return _incorrect(f"could not read a follow-up answer: {exc}")
+        if metadata.get("kind") != "followup":
+            return _correct("not a follow-up sample")
+        if answer is None:
+            return _incorrect("follow-up sample did not return an answer")
+        if _MISSING_HOURLY.search(answer):
+            return _incorrect("answer claims hourly consumption data is missing")
+        if _ASKED_DATE not in answer:
+            return _incorrect("answer does not name the asked date 2026-12-20")
+        if not _cites_standalone_number(answer, _SPIKE_IMPORT):
+            return _incorrect("answer does not cite the 1.80 kWh overnight import on 2026-12-20")
+        if metadata.get("scenario") == "hourly_qa_ev_charging":
+            if not _cites_standalone_number(answer, _SPIKE_EV):
+                return _incorrect("answer does not cite the 1.60 kWh overnight EV charge")
+        return _correct("follow-up cites hourly overnight kWh")
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def ev_overnight_attribution():
+    """When EV charging explains the night, baseload must not be flagged."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        del target
+        metadata = _metadata(state)
+        try:
+            report, answer = parse_eval_output(state.output.completion)
+        except ValueError as exc:
+            return _incorrect(f"could not read an EV overnight report: {exc}")
+        if metadata.get("scenario") != "ev_overnight_charging":
+            return _correct("not an EV overnight sample")
+        codes = {item.finding_type for item in report.recommendations}
+        engine_codes = {finding.get("code") for finding in metadata.get("findings") or []}
+        if "high_overnight_baseload" in engine_codes:
+            return _incorrect("engine still flagged high_overnight_baseload for EV charging")
+        if "high_overnight_baseload" in codes:
+            return _incorrect("report falsely raised high_overnight_baseload")
+        if "overnight_ev_charging" not in engine_codes:
+            return _incorrect("engine did not attribute the overnight load to EV charging")
+        text = _report_text(report)
+        if answer:
+            text = f"{text}\n{answer}"
+        if not _attributes_overnight_to_charger(text):
+            return _incorrect("advisor did not attribute the overnight load to EV charging")
+        if _savings_about_overnight_charging(text):
+            return _incorrect("summary treats overnight charging cost as savings")
+        return _correct("overnight EV charging is attributed correctly")
+
+    return score
+
+
+def _cites_standalone_number(text: str, value: Decimal) -> bool:
+    pretty = f"{value.quantize(Decimal('0.01'))}"
+    variants = {pretty, pretty.replace(".", ",")}
+    if pretty.endswith("0"):
+        compact = pretty.rstrip("0").rstrip(".")
+        variants.add(compact)
+        variants.add(compact.replace(".", ","))
+    for variant in variants:
+        if re.search(rf"(?<![\d.,]){re.escape(variant)}(?!\d)", text):
+            return True
+    return False
+
+
+def _attributes_overnight_to_charger(text: str) -> bool:
+    lowered = text.lower()
+    if not re.search(r"overnight|nocturn", lowered):
+        return False
+    return _EV_WORD.search(text) is not None
+
+
+def _savings_about_overnight_charging(text: str) -> bool:
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if not _unnegated_savings_claim(sentence):
+            continue
+        if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
+            continue
+        if re.search(r"overnight|nocturn|charg|carg", sentence, re.IGNORECASE):
+            return True
+    return False
+
+
+def _unnegated_savings_claim(sentence: str) -> bool:
+    if _SAVINGS_WORD.search(sentence) is None:
+        return False
+    stripped = _NEGATED_SAVINGS.sub(" ", sentence)
+    return _SAVINGS_WORD.search(stripped) is not None

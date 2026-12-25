@@ -29,6 +29,11 @@ class Recommendation(BaseModel):
     ``finding_type`` is a deterministic finding code. ``estimated_savings_eur``
     copies that finding's euro impact, or is ``None`` when the finding has
     none. A negative amount is rejected.
+
+    The field name is historical. For ``high_overnight_baseload`` the amount
+    is extra overnight electricity cost, never already-realized savings. For
+    EV findings it is potential savings only if charging is shifted. Net
+    period cost is money paid, never savings.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -46,7 +51,8 @@ class EnergyReport(BaseModel):
 
     Totals must match ``calculate_energy_summary`` within one euro cent or
     0.01 kWh. ``self_consumption_pct`` is the engine ratio times 100, or
-    ``None`` when that ratio is undefined.
+    ``None`` when that ratio is undefined. ``total_cost_eur`` is net money
+    paid for the window (cost), never savings.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)

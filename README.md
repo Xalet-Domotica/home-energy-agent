@@ -74,7 +74,7 @@ Keys are never shown back in the page, logs, or error messages. To persist a clo
 - Optional plain-language explanation and follow-up questions once a model is applied.
 - English or Spanish in the UI and reports.
 
-The add-on maps meters from the Energy Dashboard when `auto_discover` is on. Turn on `demo` to try the panel without live sensors.
+The add-on maps meters from the Energy Dashboard when `auto_discover` is on. Turn on `demo` to try the panel without live sensors. To add an EV charger or a battery percent sensor without leaving auto-discovery, set `ev_charger_entity` or `battery_soc_entity` in Add-on Options.
 
 ## Standalone Docker
 
@@ -196,9 +196,10 @@ inspect eval evals/energy_advisor_eval.py --model mockllm/model --display plain
 
 ### Real-model evals
 
-Keep Inspect on `mockllm/model` and point the advisor at a provider. Cloud models need `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Ollama needs a local server.
+Ollama needs a local server. Cloud models need `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
 
 ```bash
+inspect eval evals/energy_advisor_eval.py --model ollama/llama3.2
 inspect eval evals/energy_advisor_eval.py --model mockllm/model -T advisor_model=ollama:llama3.2
 inspect eval evals/energy_advisor_eval.py --model mockllm/model -T advisor_model=openai:gpt-4o-mini
 inspect eval evals/energy_advisor_eval.py --model mockllm/model -T advisor_model=anthropic:claude-sonnet-4-5

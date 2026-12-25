@@ -8,6 +8,12 @@ configuration:
   config_path:
     name: Ruta de configuración
     description: YAML opcional del asesor bajo el montaje de solo lectura, por ejemplo /config/energy-advisor.yaml.
+  ev_charger_entity:
+    name: Sensor de energía del cargador VE
+    description: Sensor opcional de kWh acumulados del cargador del VE. Se suma al autodescubrimiento del panel de Energía. Use un contador de energía total_increasing, no un sensor de potencia (W).
+  battery_soc_entity:
+    name: Sensor de porcentaje de batería
+    description: Sensor opcional de carga de batería en porcentaje (0-100). Se suma al autodescubrimiento. No use un contador de carga o descarga en kWh.
   no_llm:
     name: Solo determinista
     description: Arrancar sin modelo de lenguaje. El complemento inicia aunque aún no haya un LLM.
