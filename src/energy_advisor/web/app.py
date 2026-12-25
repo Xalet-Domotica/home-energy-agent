@@ -228,7 +228,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     resolved = settings or ServeSettings(demo=True, no_llm=True)
     _validate_settings(resolved)
     app = FastAPI(
-        title="Home Energy Advisor",
+        title="Xalet Energy",
         version=__version__,
         docs_url=None,
         redoc_url=None,
@@ -493,7 +493,10 @@ def load_runtime_config(
         )
         return config, result.warnings, notes
     if settings.config_path is None:
-        return _apply_settings_overrides(demo_advisor_config(), settings), (), ()
+        notes = (
+            "Demo mode uses the built-in 7-day home. Energy Dashboard discovery did not run.",
+        )
+        return _apply_settings_overrides(demo_advisor_config(), settings), (), notes
     path = settings.config_path
     if not path.is_file():
         raise ValueError(f"config file not found: {path}")

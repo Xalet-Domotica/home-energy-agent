@@ -26,19 +26,20 @@ ARCH_PLATFORMS = {"amd64": "linux/amd64", "aarch64": "linux/arm64"}
 
 def test_repository_yaml_names_the_add_on_store() -> None:
     payload = yaml.safe_load((ROOT / "repository.yaml").read_text(encoding="utf-8"))
-    assert payload["name"]
+    assert payload["name"] == "Xalet Energy"
     assert payload["url"].startswith("https://github.com/")
 
 
 def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["name"] == "Xalet Energy"
     assert payload["slug"] == "home_energy_agent"
     assert payload["arch"] == ["amd64", "aarch64"]
     assert payload["homeassistant_api"] is True
     assert payload["ingress"] is True
     assert payload["ingress_port"] == 8099
     assert payload["panel_icon"]
-    assert payload["panel_title"]
+    assert payload["panel_title"] == "Xalet Energy"
     assert "config:ro" in payload["map"]
     assert payload["options"]["auto_discover"] is True
     assert payload["options"]["no_llm"] is True
@@ -47,7 +48,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["language"] == "list(en|es)"
     assert payload["schema"]["ev_charger_entity"] == "str?"
     assert payload["schema"]["battery_soc_entity"] == "str?"
-    assert payload["version"] == "0.3.5"
+    assert payload["version"] == "0.3.6"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()

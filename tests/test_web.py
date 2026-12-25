@@ -122,6 +122,9 @@ def test_index_serves_self_contained_ui() -> None:
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     body = response.text
+    assert "<title>Xalet Energy</title>" in body
+    assert 'id="title">Xalet Energy</h1>' in body
+    assert "Home Energy Advisor" not in body
     assert "Run / Refresh Analysis" in body
     assert "./api/analyze" in body
     assert "./api/ask" in body
@@ -185,6 +188,9 @@ def test_analyze_demo_no_llm() -> None:
     assert payload["metrics"]["solar_kwh"] is not None
     assert payload["metrics"]["self_consumption_pct"] is not None
     assert payload["findings"]
+    assert payload["notes"] == [
+        "Demo mode uses the built-in 7-day home. Energy Dashboard discovery did not run."
+    ]
     assert payload["sensor_health"]["unavailable_sensors"]
     assert payload["report"] is None
     health = client.get("/api/health").json()
