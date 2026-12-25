@@ -1,4 +1,4 @@
-# Home Energy Advisor
+# Xalet Energy
 
 This add-on runs the read-only energy advisor inside Home Assistant Ingress. It never calls Home Assistant services and never writes Energy Dashboard preferences.
 
@@ -7,8 +7,8 @@ The engine computes kilowatt-hours and euros. An optional language model only ex
 ## Install
 
 1. Add this repository in **Settings → Add-ons → Add-on store → Repositories**.
-2. Install **Home Energy Advisor**.
-3. Start the add-on and open the **Energy Advisor** panel.
+2. Install **Xalet Energy**.
+3. Start the add-on and open the **Xalet Energy** panel.
 
 Supervisor injects `SUPERVISOR_TOKEN`. The add-on talks to Core through `http://supervisor/core` and does not need a long-lived access token.
 

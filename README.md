@@ -1,4 +1,4 @@
-# Home Energy Advisor
+# Xalet Energy
 
 Read-only energy analyst for Home Assistant. It reads your Energy Dashboard meters, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
 
@@ -10,13 +10,17 @@ This project is released under the [MIT License](LICENSE).
 
 The add-on is the fastest way to use the advisor. It opens as an Ingress panel, discovers Energy Dashboard meters, and starts in deterministic mode so you can run a report before any LLM is configured.
 
-[![Add the Home Energy Agent repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FXalet-Domotica%2Fhome-energy-agent)
+[![Add the Xalet Energy repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FXalet-Domotica%2Fhome-energy-agent)
+
+![Xalet Energy dashboard with headline metrics, findings, and collapsed Discovery notes](docs/images/xalet-energy-dashboard.png)
+
+![Xalet Energy model setup with Deterministic, Ollama, OpenAI, and Anthropic options](docs/images/xalet-energy-model-setup.png)
 
 Manual install:
 
 1. In Home Assistant, open **Settings → Add-ons → Add-on store → ⋮ → Repositories**.
 2. Add `https://github.com/Xalet-Domotica/home-energy-agent`.
-3. Install **Home Energy Advisor**, start it, and open the **Energy Advisor** panel.
+3. Install **Xalet Energy**, start it, and open the **Xalet Energy** panel.
 
 Supervisor injects `SUPERVISOR_TOKEN`. You do not paste a long-lived access token. Full option notes live in [`home_energy_agent/DOCS.md`](home_energy_agent/DOCS.md).
 
@@ -75,6 +79,10 @@ Keys are never shown back in the page, logs, or error messages. To persist a clo
 - English or Spanish in the UI and reports.
 
 The add-on maps meters from the Energy Dashboard when `auto_discover` is on, then looks up a battery percent sensor and a single high-confidence EV charger meter. Turn on `demo` to try the panel without live sensors. Set `ev_charger_entity` or `battery_soc_entity` in Add-on Options to override those sensors, or when more than one EV charger is found.
+
+## Roadmap
+
+`v0.3` covers electricity, solar, battery `%`, and EV charging in `EUR`. Next up: **Multi-currency**, a **Gas + Hybrid Gas-vs-AC Heat-Pump advisor**, and **Tomorrow's Savings Plan**. Open a [GitHub issue](https://github.com/Xalet-Domotica/home-energy-agent/issues) for the tariffs, inverters, and EV chargers you want supported.
 
 ## Standalone Docker
 
