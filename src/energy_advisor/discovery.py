@@ -944,6 +944,7 @@ def _detect_ev_charger(
     state_map: Mapping[str, Mapping[str, Any]],
 ) -> tuple[str | None, tuple[str, ...]]:
     dashboard_ids = _device_consumption_ids(prefs)
+    dashboard_device_ids = _dashboard_device_ids(dashboard_ids, entity_map)
     grouped: dict[str, list[tuple[int, str]]] = {}
     for entity_id, state in state_map.items():
         entry = entity_map.get(entity_id, {})
@@ -964,13 +965,16 @@ def _detect_ev_charger(
         device_id = _text(entry.get("device_id")) if entry else None
         device = device_map.get(device_id) if device_id else None
         haystack = _entity_haystack(entity_id, entry, state, device)
+        on_dashboard = entity_id in dashboard_ids or (
+            device_id is not None and device_id in dashboard_device_ids
+        )
         if not _looks_like_ev_charger(
             haystack,
             entry=entry,
             device=device,
             state=state,
             entity_id=entity_id,
-            on_dashboard=entity_id in dashboard_ids,
+            on_dashboard=on_dashboard,
         ):
             continue
         score = _ev_rank(entity_id, entry, state, entity_id in dashboard_ids)
@@ -1145,10 +1149,7 @@ def _dashboard_charger_model(device: Mapping[str, Any] | None) -> bool:
     model = _text(device.get("model"))
     if not model or _label_is_non_ev_charger(model):
         return False
-    normalized = _normalize_label(model)
-    if normalized in _CHARGER_MODELS:
-        return True
-    return bool(_CHARGER_WORD.search(model))
+    return _normalize_label(model) in _CHARGER_MODELS
 
 
 def _label_is_non_ev_charger(value: str) -> bool:
@@ -1182,6 +1183,19 @@ def _battery_energy_ids(batteries: Sequence[Mapping[str, Any]]) -> list[str]:
             value = _text(battery.get(key))
             if value and value not in found:
                 found.append(value)
+    return found
+
+
+def _dashboard_device_ids(
+    dashboard_ids: set[str],
+    entity_map: Mapping[str, Mapping[str, Any]],
+) -> set[str]:
+    found: set[str] = set()
+    for entity_id in dashboard_ids:
+        entry = entity_map.get(entity_id)
+        device_id = _text(entry.get("device_id")) if entry else None
+        if device_id:
+            found.add(device_id)
     return found
 
 

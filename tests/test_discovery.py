@@ -820,6 +820,68 @@ def test_fusionsolarplus_charger_prefers_total_energy_over_session_counter() -> 
     )
 
 
+def test_dashboard_session_meter_still_prefers_sibling_lifetime_total() -> None:
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.garage_energy_charged"},
+        ],
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.garage_total_energy",
+                device_id="garage-charger-device",
+                platform="mqtt",
+                unique_id="total_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.garage_energy_charged",
+                device_id="garage-charger-device",
+                platform="mqtt",
+                unique_id="energy_charged",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+        ],
+        devices=[
+            _device(
+                "garage-charger-device",
+                name="Garage charger",
+                manufacturer="Generic",
+                model="Charger",
+            )
+        ],
+        states=[
+            _state(
+                "sensor.garage_total_energy",
+                "1842.3",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Garage charger Total energy",
+            ),
+            _state(
+                "sensor.garage_energy_charged",
+                "12.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Garage charger Energy charged",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.ev_charger == "sensor.garage_total_energy"
+    assert any(
+        note == "Auto-detected EV charger energy meter: sensor.garage_total_energy."
+        for note in result.notes
+    )
+
+
 def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
     prefs = {
         **GRID_ONLY_PREFS,
@@ -828,6 +890,8 @@ def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
             {"stat_consumption": "sensor.battery_charger_energy"},
             {"stat_consumption": "sensor.desk_plug_energy"},
             {"stat_consumption": "sensor.solar_charger_energy"},
+            {"stat_consumption": "sensor.wireless_charger_energy"},
+            {"stat_consumption": "sensor.victron_charger_energy"},
         ],
     }
     result, _ = _discover(
@@ -865,6 +929,22 @@ def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
                 original_device_class="energy",
                 unit="kWh",
             ),
+            _entity(
+                "sensor.wireless_charger_energy",
+                device_id="wireless-charger-device",
+                platform="mqtt",
+                unique_id="wireless_charger_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.victron_charger_energy",
+                device_id="victron-charger-device",
+                platform="mqtt",
+                unique_id="victron_charger_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
         ],
         devices=[
             _device(
@@ -890,6 +970,18 @@ def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
                 name="Solar charger",
                 manufacturer="Huawei",
                 model="Solar Charger",
+            ),
+            _device(
+                "wireless-charger-device",
+                name="Desk pad",
+                manufacturer="Generic",
+                model="Wireless Charger",
+            ),
+            _device(
+                "victron-charger-device",
+                name="Garage power supply",
+                manufacturer="Victron",
+                model="Blue Smart IP22 Charger",
             ),
         ],
         states=[
@@ -924,6 +1016,22 @@ def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
                 unit="kWh",
                 state_class="total_increasing",
                 friendly_name="Solar charger energy",
+            ),
+            _state(
+                "sensor.wireless_charger_energy",
+                "6.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Desk pad energy",
+            ),
+            _state(
+                "sensor.victron_charger_energy",
+                "88.2",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Garage power supply energy",
             ),
         ],
     )
