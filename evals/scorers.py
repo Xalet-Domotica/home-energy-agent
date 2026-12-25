@@ -421,7 +421,21 @@ _SAVINGS_WORD = re.compile(
     r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
     re.IGNORECASE,
 )
-_LONG_EUR = re.compile(r"\d+\.\d{3,}\s*(?:euros?|eur|€)", re.IGNORECASE)
+_LONG_EUR = re.compile(r"\d+[.,]\d{3,}\s*(?:euros?|eur|€)", re.IGNORECASE)
+_POTENTIAL_EV_SAVINGS = re.compile(
+    r"(potential savings|could save|ahorro potencial|podría ahorrar|"
+    r"if .{0,60}(shift|move|desplaz))",
+    re.IGNORECASE,
+)
+_NEGATED_SAVINGS = re.compile(
+    r"\b(not|never|no|nor|ni|nunca)\b.{0,24}"
+    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
+    re.IGNORECASE,
+)
+_EV_WORD = re.compile(r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b", re.IGNORECASE)
+_ASKED_DATE = "2026-12-20"
+_SPIKE_IMPORT = Decimal("1.80")
+_SPIKE_EV = Decimal("1.60")
 _MISSING_HOURLY = re.compile(
     r"(lack|lacks|missing|don't have|do not have|need|without).{0,40}hourly|"
     r"hourly.{0,40}(missing|unavailable|not available|needed)|"
@@ -445,30 +459,12 @@ def polarity_accuracy():
         text = report.summary if not answer else f"{report.summary}\n{answer}"
         if _LONG_EUR.search(text):
             return _incorrect("euro amounts must use two decimal places")
-        net = str(metadata.get("net_cost_eur_2") or "")
-        overnight = [
-            finding
-            for finding in metadata.get("findings") or []
-            if finding.get("code") == "high_overnight_baseload"
-        ]
-        overnight_amounts = []
-        for finding in overnight:
-            impact = finding.get("estimated_impact_eur")
-            if impact is not None:
-                overnight_amounts.append(f"{Decimal(str(impact)).quantize(Decimal('0.01'))}")
         for sentence in re.split(r"(?<=[.!?])\s+", text):
-            if _SAVINGS_WORD.search(sentence) is None:
+            if not _unnegated_savings_claim(sentence):
                 continue
-            lowered = sentence.lower()
-            if net and net in sentence:
-                return _incorrect("summary treats net cost as savings")
-            if any(amount in sentence for amount in overnight_amounts):
-                return _incorrect("summary treats overnight extra cost as savings")
-            if re.search(
-                r"net cost|coste neto|saved a total|overnight|baseload|nocturn",
-                lowered,
-            ):
-                return _incorrect("summary treats cost as savings")
+            if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
+                continue
+            return _incorrect("summary treats a cost figure as savings")
         if str(metadata.get("scenario")) == "polarity_accuracy":
             if "cost" not in text.lower() and "coste" not in text.lower():
                 return _incorrect("polarity summary never names the net cost")
@@ -494,22 +490,13 @@ def hourly_qa_grounding():
             return _incorrect("follow-up sample did not return an answer")
         if _MISSING_HOURLY.search(answer):
             return _incorrect("answer claims hourly consumption data is missing")
-        hourly_days = metadata.get("hourly") or []
-        cited = 0
-        for day in hourly_days:
-            for hour in day.get("hours") or []:
-                imported = hour.get("grid_import_kwh")
-                if imported is None:
-                    continue
-                stamp_hour = int(hour.get("hour") or -1)
-                if stamp_hour not in {1, 2, 3, 4}:
-                    continue
-                pretty = f"{Decimal(str(imported)).quantize(Decimal('0.01'))}"
-                raw = str(imported)
-                if pretty in answer or raw in answer:
-                    cited += 1
-        if cited < 1:
-            return _incorrect("answer does not cite overnight hourly kWh from 2026-12-20")
+        if _ASKED_DATE not in answer:
+            return _incorrect("answer does not name the asked date 2026-12-20")
+        if not _cites_standalone_number(answer, _SPIKE_IMPORT):
+            return _incorrect("answer does not cite the 1.80 kWh overnight import on 2026-12-20")
+        if metadata.get("scenario") == "hourly_qa_ev_charging":
+            if not _cites_standalone_number(answer, _SPIKE_EV):
+                return _incorrect("answer does not cite the 1.60 kWh overnight EV charge")
         return _correct("follow-up cites hourly overnight kWh")
 
     return score
@@ -539,9 +526,48 @@ def ev_overnight_attribution():
         text = _report_text(report)
         if answer:
             text = f"{text}\n{answer}"
-        lowered = text.lower()
-        if "ev" not in lowered and "charg" not in lowered and "carg" not in lowered:
+        if not _attributes_overnight_to_charger(text):
             return _incorrect("advisor did not attribute the overnight load to EV charging")
+        if _savings_about_overnight_charging(text):
+            return _incorrect("summary treats overnight charging cost as savings")
         return _correct("overnight EV charging is attributed correctly")
 
     return score
+
+
+def _cites_standalone_number(text: str, value: Decimal) -> bool:
+    pretty = f"{value.quantize(Decimal('0.01'))}"
+    variants = {pretty, pretty.replace(".", ",")}
+    if pretty.endswith("0"):
+        compact = pretty.rstrip("0").rstrip(".")
+        variants.add(compact)
+        variants.add(compact.replace(".", ","))
+    for variant in variants:
+        if re.search(rf"(?<![\d.,]){re.escape(variant)}(?!\d)", text):
+            return True
+    return False
+
+
+def _attributes_overnight_to_charger(text: str) -> bool:
+    lowered = text.lower()
+    if not re.search(r"overnight|nocturn", lowered):
+        return False
+    return _EV_WORD.search(text) is not None
+
+
+def _savings_about_overnight_charging(text: str) -> bool:
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if not _unnegated_savings_claim(sentence):
+            continue
+        if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
+            continue
+        if re.search(r"overnight|nocturn|charg|carg", sentence, re.IGNORECASE):
+            return True
+    return False
+
+
+def _unnegated_savings_claim(sentence: str) -> bool:
+    if _SAVINGS_WORD.search(sentence) is None:
+        return False
+    stripped = _NEGATED_SAVINGS.sub(" ", sentence)
+    return _SAVINGS_WORD.search(stripped) is not None

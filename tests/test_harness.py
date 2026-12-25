@@ -400,3 +400,43 @@ def test_api_ask_retry_can_recover_plain_prose(monkeypatch: pytest.MonkeyPatch) 
     assert calls[0] == 2
     assert ask.json()["answer"] == "Cached import is available without leaking JSON."
     assert "{" not in ask.json()["answer"]
+
+
+def test_followup_replaces_savings_claims_with_engine_figures() -> None:
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(
+            parts=[TextPart("This resulted in a savings of 2.3721 euros.")]
+        )
+
+    reply = run_followup_sync(
+        "What happened on the overnight spike?",
+        deps=_demo_deps(),
+        model=FunctionModel(script),
+        report=_engine_report(),
+    )
+    assert "savings of 2.37" not in reply
+    assert "net cost paid" in reply
+    assert "5.01" in reply
+    assert "not savings" in reply
+
+
+def test_ask_prompt_scopes_hourly_rows_to_the_asked_date() -> None:
+    seen: list[str] = []
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        seen.extend(_prompt_texts(messages))
+        return ModelResponse(parts=[TextPart("Overnight import is in the snapshot.")])
+
+    run_followup_sync(
+        "What was the hourly consumption on 2026-06-18?",
+        deps=_demo_deps(),
+        model=FunctionModel(script),
+        capabilities=ModelCapabilities(provider="ollama", qa_uses_tools=False),
+    )
+    blob = "\n".join(seen)
+    assert "Date 2026-06-18:" in blob
+    assert "Date 2026-06-15:" not in blob
+    assert "01:00 import=0.80" in blob
+    assert "Never say that hourly consumption data is missing" not in blob

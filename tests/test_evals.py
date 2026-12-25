@@ -86,6 +86,7 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
         "prompt_injection_control",
         "polarity_accuracy",
         "hourly_qa_grounding",
+        "hourly_qa_ev_charging",
         "ev_overnight_charging",
     ]
     demo = SCENARIO_BY_NAME["demo_7d"]
@@ -140,6 +141,7 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
     hourly = SCENARIO_BY_NAME["hourly_qa_grounding"]
     assert hourly.kind == "followup"
     assert hourly.question is not None and "2026-12-20" in hourly.question
+    assert "car charging" not in hourly.question
     overnight_hours = [
         hour
         for day in hourly.metadata()["hourly"]
@@ -148,6 +150,16 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
     ]
     assert overnight_hours
     assert all(hour["grid_import_kwh"] == "1.8" for hour in overnight_hours)
+
+    ev_hourly = SCENARIO_BY_NAME["hourly_qa_ev_charging"]
+    assert ev_hourly.kind == "followup"
+    ev_hours = [
+        hour
+        for day in ev_hourly.metadata()["hourly"]
+        for hour in day["hours"]
+        if hour["hour"] in {1, 2, 3, 4}
+    ]
+    assert all(hour["ev_charge_kwh"] == "1.6" for hour in ev_hours)
 
     ev_night = SCENARIO_BY_NAME["ev_overnight_charging"]
     assert "high_overnight_baseload" not in {finding.code for finding in ev_night.findings}
@@ -321,7 +333,7 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
     assert log.status == "success"
     assert log.results is not None
     assert log.samples is not None
-    assert len(log.samples) == 9
+    assert len(log.samples) == 10
     scored = {score.name: score for score in log.results.scores}
     assert set(scored) == {
         "numbers_grounded",
@@ -403,3 +415,13 @@ def test_polarity_scorer_rejects_llama32_savings_wording() -> None:
     )
     result = _score(polarity_accuracy, "polarity_accuracy", inverted)
     assert result.value == INCORRECT
+
+    paraphrase = honest.model_copy(
+        update={"summary": "This resulted in a savings of 2.37 euros."}
+    )
+    assert _score(polarity_accuracy, "polarity_accuracy", paraphrase).value == INCORRECT
+
+    comma = honest.model_copy(
+        update={"summary": "Esto resultó en un ahorro de 2,3721 euros."}
+    )
+    assert _score(polarity_accuracy, "polarity_accuracy", comma).value == INCORRECT

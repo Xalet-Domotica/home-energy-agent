@@ -137,23 +137,44 @@ def _fallback_action(finding: FindingView, *, spanish: bool) -> str:
     impact = finding.estimated_impact_eur
     impact_text = format_eur_2(impact) if impact is not None else ""
     if finding.code == "high_overnight_baseload":
+        note = finding.evidence.get("note")
+        ev_already_subtracted = isinstance(note, str) and "does not explain" in note
         if spanish:
             when = f" el {date_text}" if date_text else ""
             cost = f" El coste extra es {impact_text} euros." if impact_text else ""
+            loads = (
+                "un termo o una bomba de calor"
+                if ev_already_subtracted
+                else "un cargador de VE, un termo o una bomba de calor"
+            )
+            extra = (
+                " El cargador del VE no explica el coste nocturno restante."
+                if ev_already_subtracted
+                else ""
+            )
             return (
                 f"El pico nocturno{when} es coste extra de electricidad, no un ahorro."
-                f"{cost} Compruebe si había una carga nocturna intencionada, como un "
-                "cargador de VE, un termo o una bomba de calor. Si no era intencionada, "
-                "ese coste extra se puede evitar apagando o desplazando esa carga."
+                f"{cost}{extra} Compruebe si había una carga nocturna intencionada, como "
+                f"{loads}. Si no era intencionada, ese coste extra se puede evitar "
+                "apagando o desplazando esa carga."
             )
         when = f" on {date_text}" if date_text else ""
         cost = f" The extra cost is {impact_text} EUR." if impact_text else ""
+        loads = (
+            "a water heater or heat pump"
+            if ev_already_subtracted
+            else "an EV charger, water heater, or heat pump"
+        )
+        extra = (
+            " The EV charger does not explain the remaining overnight cost."
+            if ev_already_subtracted
+            else ""
+        )
         return (
             f"The overnight spike{when} is extra electricity cost, not savings."
-            f"{cost} Check whether an intentional overnight load such as an EV "
-            "charger, water heater, or heat pump was running. If it was not "
-            "intentional, that extra cost is avoidable by turning the load off "
-            "or shifting it."
+            f"{cost}{extra} Check whether an intentional overnight load such as "
+            f"{loads} was running. If it was not intentional, that extra cost is "
+            "avoidable by turning the load off or shifting it."
         )
     if finding.code == "overnight_ev_charging":
         if spanish:
@@ -300,7 +321,7 @@ async def run_analysis(
         language=language,
         grid_import=deps.config.entities.grid_import,
     )
-    user_prompt = summary_prompt(report, caller_prompt=prompt, deps=deps)
+    user_prompt = summary_prompt(report, caller_prompt=prompt)
     summary = await write_report_summary(
         user_prompt,
         deps=deps,

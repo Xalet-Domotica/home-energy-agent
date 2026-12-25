@@ -670,3 +670,12 @@ def test_fallback_recommendation_does_not_duplicate_the_date() -> None:
     assert "savings" in overnight.action
     assert "5.01" in report.summary
     assert "5.012" not in report.summary
+
+
+def test_summary_prompt_omits_hourly_rows() -> None:
+    from energy_advisor.agent.harness import summary_prompt
+
+    prompt = summary_prompt(_engine_report(), caller_prompt=None)
+    assert "Hourly consumption" not in prompt
+    assert "01:00 import=" not in prompt
+    assert "money paid, never savings" in prompt

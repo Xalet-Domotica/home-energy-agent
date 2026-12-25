@@ -207,6 +207,7 @@ def test_overnight_baseload_spike_estimates_extra_cost() -> None:
     assert finding.evidence["hours_observed"] == 4
     assert finding.evidence["impact_kind"] == "extra_cost"
     assert "not savings" in str(finding.evidence["note"])
+    assert "EV charger" in str(finding.evidence["note"])
     assert finding.estimated_impact_eur == 0.3
 
 
@@ -509,3 +510,7 @@ def test_unexplained_overnight_spike_still_flags_when_ev_is_idle() -> None:
 
     findings = detect_findings(points, _flat(0.25))
     assert [finding.code for finding in findings] == ["high_overnight_baseload"]
+    note = str(findings[0].evidence["note"])
+    assert "does not explain" in note
+    assert "water heater or heat pump" in note
+    assert "EV charger, water heater" not in note

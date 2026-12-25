@@ -115,7 +115,7 @@ def _offline_summary(prompt: str, language: str) -> str:
         f"electricity cost, not savings."
     )
     if "overnight_ev_charging" in prompt:
-        text += " The overnight load is EV charging."
+        text += " The overnight load is EV charging by the charger."
     return text
 
 
@@ -132,15 +132,23 @@ def _offline_followup(prompt: str, language: str) -> str:
         if in_day and overnight and "import=" in stripped:
             hours.append(stripped)
     cited = "; ".join(hours[:4]) if hours else "hourly import values from the snapshot"
+    ev_bits = [line for line in hours if "ev=" in line]
+    ev_cited = "; ".join(ev_bits[:4])
     if language == "es":
-        return (
+        text = (
             f"El {date or 'día pedido'} el consumo horario nocturno fue {cited}. "
             "Esas cifras salen del desglose horario del análisis."
         )
-    return (
+        if ev_cited:
+            text += f" La carga nocturna del VE fue {ev_cited}."
+        return text
+    text = (
         f"On {date or 'the requested night'} the hourly overnight consumption was "
         f"{cited}. Those kilowatt-hour values come from the hourly breakdown."
     )
+    if ev_cited:
+        text += f" Overnight EV charging was {ev_cited}."
+    return text
 
 
 def _line_value(prompt: str, prefix: str) -> str:

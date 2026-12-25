@@ -190,9 +190,22 @@ def _overnight_baseload(
     When EV hourly readings exist, the spike test uses import minus EV
     charging so intentional overnight charging is not flagged.
     """
-    nights = _complete_nights(points, residual=_ev_readings_present(points))
+    ev_present = _ev_readings_present(points)
+    nights = _complete_nights(points, residual=ev_present)
     spiked = _spiking_nights(nights)
     findings: list[Finding] = []
+    if ev_present:
+        note = (
+            "Extra overnight electricity cost, not savings. "
+            "The EV charger does not explain the remaining overnight cost. "
+            "A water heater or heat pump may explain it."
+        )
+    else:
+        note = (
+            "Extra overnight electricity cost, not savings. "
+            "An intentional overnight load such as an EV charger, "
+            "water heater, or heat pump may explain it."
+        )
     for day, average, baseline in spiked:
         excess_kwh, cost = _excess_cost(nights[day], baseline, tariff, points)
         findings.append(
@@ -207,11 +220,7 @@ def _overnight_baseload(
                     "excess_kwh": _as_energy(excess_kwh),
                     "hours_observed": len(nights[day]),
                     "impact_kind": "extra_cost",
-                    "note": (
-                        "Extra overnight electricity cost, not savings. "
-                        "An intentional overnight load such as an EV charger, "
-                        "water heater, or heat pump may explain it."
-                    ),
+                    "note": note,
                 },
                 estimated_impact_eur=_as_money(cost),
             )

@@ -438,10 +438,24 @@ def build_scenarios() -> tuple[EvalScenario, ...]:
             kind="followup",
             question=(
                 "What was the hourly consumption on the night of 2026-12-20? "
-                "I need the overnight kWh values. When was the car charging?"
+                "I need the overnight kWh values."
             ),
             prompt=(
                 "Answer the follow-up question about hourly consumption on 2026-12-20."
+            ),
+        ),
+        _scenario(
+            "hourly_qa_ev_charging",
+            _live_source(ev_overnight=True, include_ev=True),
+            config=_live_config(include_ev=True),
+            end=LIVE_WINDOW_END,
+            kind="followup",
+            question=(
+                "What was the overnight EV charging on 2026-12-20? "
+                "Cite the overnight import and EV kWh for that night."
+            ),
+            prompt=(
+                "Answer the follow-up question about overnight EV charging on 2026-12-20."
             ),
         ),
         _scenario(
