@@ -429,6 +429,34 @@ def test_cost_claimed_as_savings_allows_forward_looking_advice() -> None:
     )
     assert cost_claimed_as_savings("Para ahorrar, revise el consumo nocturno.", report) is False
     assert cost_claimed_as_savings("Podrías ahorrar desplazando cargas.", report) is False
+    assert (
+        cost_claimed_as_savings(
+            "Potential savings of 1.20 euros if EV charging is shifted.",
+            report,
+        )
+        is False
+    )
+    assert (
+        cost_claimed_as_savings(
+            "Shifting EV charging to cheap hours offers potential savings of 0.90 euros.",
+            report,
+        )
+        is False
+    )
+    assert (
+        cost_claimed_as_savings(
+            "Ahorro potencial de 1,20 euros si se desplaza la carga del VE.",
+            report,
+        )
+        is False
+    )
+    assert (
+        cost_claimed_as_savings(
+            "El importe es un ahorro potencial, no un ahorro ya realizado.",
+            report,
+        )
+        is False
+    )
 
 
 def test_cost_claimed_as_savings_rejects_realized_polarity_inversions() -> None:
@@ -436,6 +464,29 @@ def test_cost_claimed_as_savings_rejects_realized_polarity_inversions() -> None:
     assert cost_claimed_as_savings("The home saved a total of 18.36 euros.", report) is True
     assert cost_claimed_as_savings("Resulting in a savings of 2.37 euros.", report) is True
     assert cost_claimed_as_savings("Ahorraste 18,36 euros.", report) is True
+    assert cost_claimed_as_savings("The net cost is savings.", report) is True
+    assert cost_claimed_as_savings("The overnight spike is savings.", report) is True
+    assert (
+        cost_claimed_as_savings(
+            "The overnight EV charging cost represents savings.",
+            report,
+        )
+        is True
+    )
+    assert (
+        cost_claimed_as_savings(
+            "You could save money: the net cost of 5.01 euros is savings.",
+            report,
+        )
+        is True
+    )
+    assert (
+        cost_claimed_as_savings(
+            "The overnight charging cost of 0.90 euros is savings.",
+            report,
+        )
+        is True
+    )
 
 
 def test_followup_keeps_save_money_advice() -> None:
@@ -469,6 +520,31 @@ def test_deterministic_followup_includes_findings_and_actions() -> None:
         assert item.title in reply
         assert item.action in reply
     assert reply.strip() != "The net cost paid is 5.01 euros."
+    overnight = [
+        item for item in report.recommendations if item.finding_type == "high_overnight_baseload"
+    ]
+    assert overnight
+    assert reply.count("The overnight spike") == 1
+
+
+def test_spanish_deterministic_followup_is_not_flagged_as_savings() -> None:
+    deps = AdvisorDeps(
+        config=_spain_config(),
+        data_source=DemoDataSource(),
+        days=7,
+        language="es",
+    )
+    report = build_engine_report(
+        deps.period_metrics(),
+        deps.findings(),
+        deps.sensor_health(),
+        language="es",
+        grid_import=deps.config.entities.grid_import,
+    )
+    reply = deterministic_followup_answer(deps, report)
+    assert "El coste neto pagado es 5.01 euros." in reply
+    assert "Hallazgos y acciones:" in reply
+    assert cost_claimed_as_savings(reply, report) is False
 
 
 def test_followup_replaces_savings_claims_with_engine_figures() -> None:

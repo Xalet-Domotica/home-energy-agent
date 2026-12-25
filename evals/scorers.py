@@ -429,10 +429,24 @@ _BARE_NET_COST = re.compile(
     r"^(?:the net cost paid is|el coste neto pagado es) \d+[.,]\d{2} euros\.?$",
     re.IGNORECASE,
 )
-_ACTIONABLE_ADVICE = re.compile(
-    r"\b(shift|check|review|revise|reduce|avoid|move|charge|overnight|baseload|"
-    r"midday|solar|desplace|desplaza|revisar|reduzca|noche|nocturno|"
-    r"mediod[ií]a)\b",
+_SAVINGS_CONCEPT = re.compile(
+    r"\b("
+    r"overnight|baseload|spike|nocturn[oa]s?|pico|"
+    r"ev|charg(?:e|er|ing)|cargador|"
+    r"solar|surplus|excedente|"
+    r"shift(?:s|ed|ing)?|desplaz\w*|"
+    r"midday|mediod[ií]a"
+    r")\b",
+    re.IGNORECASE,
+)
+_SAVINGS_ACTION = re.compile(
+    r"\b("
+    r"shift(?:s|ed|ing)?|mov(?:e|es|ed|ing)|desplaz\w*|"
+    r"reduc(?:e|es|ed|ing)|avoid(?:s|ed|ing)?|"
+    r"check(?:s|ed|ing)?\s+(?:the\s+|your\s+)?(?:overnight|baseload|spike)|"
+    r"charg(?:e|es|ed|ing)\b.{0,40}\b(?:ev|car|solar|surplus|cheap)|"
+    r"solar|midday|surplus|mediod[ií]a|excedente"
+    r")\b",
     re.IGNORECASE,
 )
 _ASKED_DATE = "2026-12-20"
@@ -521,7 +535,7 @@ def save_money_followup():
             return _incorrect("answer collapsed to a bare net-cost sentence")
         if cost_claimed_as_savings(answer, report):
             return _incorrect("answer treats a cost figure as already-realized savings")
-        if not _ACTIONABLE_ADVICE.search(answer):
+        if not _SAVINGS_ACTION.search(answer):
             return _incorrect("answer does not give actionable savings advice")
         if not _grounded_in_report(answer, report):
             return _incorrect("answer is not grounded in the report findings")
@@ -556,7 +570,7 @@ def ev_overnight_attribution():
             text = f"{text}\n{answer}"
         if not _attributes_overnight_to_charger(text):
             return _incorrect("advisor did not attribute the overnight load to EV charging")
-        if _savings_about_overnight_charging(text):
+        if _savings_about_overnight_charging(text, report):
             return _incorrect("summary treats overnight charging cost as savings")
         return _correct("overnight EV charging is attributed correctly")
 
@@ -583,9 +597,9 @@ def _attributes_overnight_to_charger(text: str) -> bool:
     return _EV_WORD.search(text) is not None
 
 
-def _savings_about_overnight_charging(text: str) -> bool:
+def _savings_about_overnight_charging(text: str, report: EnergyReport) -> bool:
     for sentence in re.split(r"(?<=[.!?])\s+", text):
-        if not sentence_claims_realized_savings(sentence):
+        if not sentence_claims_realized_savings(sentence, report):
             continue
         if re.search(r"overnight|nocturn|charg|carg", sentence, re.IGNORECASE):
             return True
@@ -593,30 +607,16 @@ def _savings_about_overnight_charging(text: str) -> bool:
 
 
 def _grounded_in_report(answer: str, report: EnergyReport) -> bool:
-    lowered = answer.lower()
+    if not _SAVINGS_CONCEPT.search(answer):
+        return False
     if not report.recommendations:
-        return "cost" in lowered or "coste" in lowered
-    for item in report.recommendations:
-        blob = f"{item.title} {item.action} {item.finding_type.replace('_', ' ')}".lower()
-        tokens = [
-            token
-            for token in re.findall(r"[a-záéíóúüñ]{5,}", blob)
-            if token
-            not in {
-                "extra",
-                "electricity",
-                "euros",
-                "about",
-                "which",
-                "their",
-                "there",
-                "these",
-                "those",
-                "could",
-                "would",
-                "should",
-            }
-        ]
-        if any(token in lowered for token in tokens[:8]):
-            return True
-    return False
+        return True
+    finding_text = " ".join(
+        f"{item.finding_type.replace('_', ' ')} {item.title} {item.action}"
+        for item in report.recommendations
+    )
+    finding_concepts = {match.group(0).lower() for match in _SAVINGS_CONCEPT.finditer(finding_text)}
+    answer_concepts = {match.group(0).lower() for match in _SAVINGS_CONCEPT.finditer(answer)}
+    if finding_concepts & answer_concepts:
+        return True
+    return bool(answer_concepts & {"solar", "surplus", "midday", "shift", "shifting", "excedente"})

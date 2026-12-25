@@ -90,18 +90,21 @@ _FORWARD_LOOKING_SAVINGS = re.compile(
 _REALIZED_SAVINGS = re.compile(
     r"(?:"
     r"\b(?:already\s+)?saved\b|"
-    r"\bsavings of\b|"
+    r"(?<!potential )\bsavings of\b|"
     r"\b(?:a|the)\s+savings\b|"
     r"\bin savings\b|"
     r"\bas savings\b|"
     r"\bresult(?:ed|ing) in (?:a )?savings\b|"
+    r"\b(?:is|are|was|were|represents?)\s+(?:a\s+)?savings?\b|"
     r"\bahorraste\b|"
-    r"\bahorr[oó]\b|"
+    r"\bahorró\b|"
     r"\bahorraron\b|"
     r"\bahorrad[oa]s?\b|"
     r"\b(?:un |el )?ahorro de\b|"
     r"\bahorros de\b|"
-    r"\bresult[oó] en un ahorro\b"
+    r"\bresult[oó] en un ahorro\b|"
+    r"\bes un ahorro\b(?!\s+potencial)|"
+    r"\bson ahorros\b(?!\s+potencial)"
     r")",
     re.IGNORECASE,
 )
@@ -655,8 +658,6 @@ def _unnegated_realized_savings(sentence: str) -> bool:
 def _mentions_report_cost_figure(sentence: str, report: EnergyReport) -> bool:
     figures = [format_eur_2(report.total_cost_eur)]
     for item in report.recommendations:
-        if item.finding_type != "high_overnight_baseload":
-            continue
         if item.estimated_savings_eur is None:
             continue
         figures.append(format_eur_2(item.estimated_savings_eur))
@@ -671,36 +672,11 @@ def _mentions_report_cost_figure(sentence: str, report: EnergyReport) -> bool:
 def deterministic_followup_answer(deps: AdvisorDeps, report: EnergyReport) -> str:
     """Return a polarity-safe follow-up built from engine figures and findings."""
     cost = format_eur_2(report.total_cost_eur)
-    overnight = [
-        item
-        for item in report.recommendations
-        if item.finding_type == "high_overnight_baseload"
-    ]
     spanish = deps.language == "es"
     if spanish:
         parts = [f"El coste neto pagado es {cost} euros."]
     else:
         parts = [f"The net cost paid is {cost} euros."]
-    for item in overnight:
-        extra = (
-            format_eur_2(item.estimated_savings_eur)
-            if item.estimated_savings_eur is not None
-            else None
-        )
-        date = ""
-        match = _DATE_IN_TEXT.search(item.title + " " + item.evidence)
-        if match:
-            date = match.group(1)
-        if spanish:
-            when = f" el {date}" if date else ""
-            amount = f" de {extra} euros" if extra else ""
-            parts.append(f"El pico nocturno{when} es coste extra{amount}, no un ahorro.")
-        else:
-            when = f" on {date}" if date else ""
-            amount = f" of {extra} EUR" if extra else ""
-            parts.append(
-                f"The overnight spike{when} is extra electricity cost{amount}, not savings."
-            )
     recommendations = report.recommendations[:_MAX_FINDINGS]
     if recommendations:
         if spanish:
