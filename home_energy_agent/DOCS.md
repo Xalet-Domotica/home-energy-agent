@@ -6,7 +6,7 @@ The engine computes kilowatt-hours and euros. An optional language model only ex
 
 ## Install
 
-1. Add this repository in **Settings → Add-ons → Add-on store → Repositories**.
+1. Add this repository in **Settings → Apps → Install app → ⋮ → Repositories**.
 2. Install **Xalet Energy**.
 3. Start the add-on and open the **Xalet Energy** panel.
 

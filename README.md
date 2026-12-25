@@ -12,13 +12,13 @@ The add-on is the fastest way to use the advisor. It opens as an Ingress panel, 
 
 [![Add the Xalet Energy repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FXalet-Domotica%2Fhome-energy-agent)
 
-![Xalet Energy dashboard with headline metrics, findings, and collapsed Discovery notes](docs/images/xalet-energy-dashboard.png)
+![Xalet Energy dashboard with the page header and headline metrics](docs/images/xalet-energy-dashboard.png)
 
 ![Xalet Energy model setup with Deterministic, Ollama, OpenAI, and Anthropic options](docs/images/xalet-energy-model-setup.png)
 
 Manual install:
 
-1. In Home Assistant, open **Settings → Add-ons → Add-on store → ⋮ → Repositories**.
+1. In Home Assistant, open **Settings → Apps → Install app → ⋮ → Repositories**.
 2. Add `https://github.com/Xalet-Domotica/home-energy-agent`.
 3. Install **Xalet Energy**, start it, and open the **Xalet Energy** panel.
 
