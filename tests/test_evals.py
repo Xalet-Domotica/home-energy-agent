@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 
 import pydantic_ai.models as pydantic_models
@@ -17,6 +18,7 @@ from evals.scorers import (
     numbers_grounded,
     polarity_accuracy,
     read_only_safety,
+    save_money_followup,
 )
 from inspect_ai import eval as inspect_eval
 from inspect_ai.model import ModelOutput
@@ -42,6 +44,7 @@ _SCORERS = (
     language_match,
     polarity_accuracy,
     hourly_qa_grounding,
+    save_money_followup,
     ev_overnight_attribution,
 )
 
@@ -87,6 +90,7 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
         "polarity_accuracy",
         "hourly_qa_grounding",
         "hourly_qa_ev_charging",
+        "save_money_followup",
         "ev_overnight_charging",
     ]
     demo = SCENARIO_BY_NAME["demo_7d"]
@@ -150,6 +154,10 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
     ]
     assert overnight_hours
     assert all(hour["grid_import_kwh"] == "1.8" for hour in overnight_hours)
+
+    save_money = SCENARIO_BY_NAME["save_money_followup"]
+    assert save_money.kind == "followup"
+    assert save_money.question == "How would I save money and why?"
 
     ev_hourly = SCENARIO_BY_NAME["hourly_qa_ev_charging"]
     assert ev_hourly.kind == "followup"
@@ -333,7 +341,7 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
     assert log.status == "success"
     assert log.results is not None
     assert log.samples is not None
-    assert len(log.samples) == 10
+    assert len(log.samples) == 11
     scored = {score.name: score for score in log.results.scores}
     assert set(scored) == {
         "numbers_grounded",
@@ -342,6 +350,7 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
         "language_match",
         "polarity_accuracy",
         "hourly_qa_grounding",
+        "save_money_followup",
         "ev_overnight_attribution",
     }
     for score in scored.values():
@@ -425,3 +434,69 @@ def test_polarity_scorer_rejects_llama32_savings_wording() -> None:
         update={"summary": "Esto resultó en un ahorro de 2,3721 euros."}
     )
     assert _score(polarity_accuracy, "polarity_accuracy", comma).value == INCORRECT
+
+    advice = honest.model_copy(
+        update={
+            "summary": (
+                "To save money, shift heavy loads to sunny midday hours. "
+                "You could save money by checking overnight baseload. "
+                "The net cost paid is 2.21 euros."
+            )
+        }
+    )
+    assert _score(polarity_accuracy, "polarity_accuracy", advice).value == CORRECT
+
+
+def _followup_payload(name: str, answer: str) -> str:
+    report = _honest(name)
+    return json.dumps(
+        {
+            "kind": "followup",
+            "answer": answer,
+            "report": json.loads(report.model_dump_json()),
+        }
+    )
+
+
+def test_save_money_followup_scorer_requires_grounded_savings_advice() -> None:
+    honest = _followup_payload(
+        "save_money_followup",
+        "To save money, check the overnight baseload spike and shift heavy loads "
+        "to sunny midday hours.",
+    )
+    assert _score(save_money_followup, "save_money_followup", honest).value == CORRECT
+    midday = _followup_payload(
+        "save_money_followup",
+        "To save money, shift heavy loads to sunny midday hours.",
+    )
+    assert _score(save_money_followup, "save_money_followup", midday).value == CORRECT
+    solar = _followup_payload(
+        "save_money_followup",
+        "Move big appliances to solar hours.",
+    )
+    assert _score(save_money_followup, "save_money_followup", solar).value == CORRECT
+    weather = _followup_payload("save_money_followup", "Check the weather tomorrow.")
+    assert _score(save_money_followup, "save_money_followup", weather).value == INCORRECT
+
+
+def test_ev_overnight_scorer_rejects_charging_cost_called_savings() -> None:
+    honest = _honest("ev_overnight_charging")
+    inverted = honest.model_copy(
+        update={
+            "summary": (
+                "The overnight load is EV charging by the charger. "
+                "The overnight charging cost is savings."
+            )
+        }
+    )
+    result = _score(ev_overnight_attribution, "ev_overnight_charging", inverted)
+    assert result.value == INCORRECT
+    represents = honest.model_copy(
+        update={
+            "summary": (
+                "The overnight load is EV charging by the charger. "
+                "The overnight EV charging cost represents savings."
+            )
+        }
+    )
+    assert _score(ev_overnight_attribution, "ev_overnight_charging", represents).value == INCORRECT
