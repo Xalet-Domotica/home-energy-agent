@@ -108,6 +108,48 @@ _EV_FALSE_POSITIVES = (
     "smartplug",
     "battery_charger",
     "battery charger",
+    "batterycharger",
+)
+_NON_EV_CHARGER_LABELS = (
+    "solar_charger",
+    "solar charger",
+    "solarcharger",
+    "inverter_charger",
+    "inverter charger",
+    "invertercharger",
+    "battery_charger",
+    "battery charger",
+    "batterycharger",
+    "phone charger",
+    "phone_charger",
+    "laptop charger",
+    "laptop_charger",
+)
+_SOLAR_EV_INTEGRATIONS = (
+    "fusionsolarplus",
+    "fusion_solar_plus",
+    "fusion solar plus",
+    "fusionsolar",
+    "fusion_solar",
+    "fusion solar",
+    "huawei_solar",
+    "huawei solar",
+    "huaweisolar",
+    "fusioncharge",
+    "fusion_charge",
+    "fusion charge",
+)
+_CHARGER_WORD = re.compile(r"(?<![a-z0-9])charger(?![a-z0-9])", re.IGNORECASE)
+_CHARGER_MODELS = frozenset(
+    {
+        "charger",
+        "ev charger",
+        "evcharger",
+        "car charger",
+        "carcharger",
+        "wall charger",
+        "home charger",
+    }
 )
 
 
@@ -922,7 +964,14 @@ def _detect_ev_charger(
         device_id = _text(entry.get("device_id")) if entry else None
         device = device_map.get(device_id) if device_id else None
         haystack = _entity_haystack(entity_id, entry, state, device)
-        if not _looks_like_ev_charger(haystack):
+        if not _looks_like_ev_charger(
+            haystack,
+            entry=entry,
+            device=device,
+            state=state,
+            entity_id=entity_id,
+            on_dashboard=entity_id in dashboard_ids,
+        ):
             continue
         score = _ev_rank(entity_id, entry, state, entity_id in dashboard_ids)
         group_key = device_id or entity_id
@@ -986,11 +1035,132 @@ def _ev_rank(
     return score
 
 
-def _looks_like_ev_charger(haystack: str) -> bool:
+def _looks_like_ev_charger(
+    haystack: str,
+    *,
+    entry: Mapping[str, Any] | None = None,
+    device: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+    entity_id: str = "",
+    on_dashboard: bool = False,
+) -> bool:
+    lowered = haystack.lower()
+    if _is_non_ev_charger(lowered, entry=entry, device=device, state=state, entity_id=entity_id):
+        return False
+    if any(token in lowered for token in _EV_PATTERNS):
+        return True
+    if _solar_ev_integration_charger(entry or {}, device):
+        return True
+    return on_dashboard and _dashboard_charger_model(device)
+
+
+def _is_non_ev_charger(
+    haystack: str,
+    *,
+    entry: Mapping[str, Any] | None = None,
+    device: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+    entity_id: str = "",
+) -> bool:
     lowered = haystack.lower()
     if any(token in lowered for token in _EV_FALSE_POSITIVES):
+        return True
+    identity = _charger_identity_text(entity_id, entry or {}, state or {}, device)
+    if any(token in identity for token in _EV_FALSE_POSITIVES):
+        return True
+    normalized = _normalize_label(identity)
+    return any(_normalize_label(token) in normalized for token in _NON_EV_CHARGER_LABELS)
+
+
+def _charger_identity_text(
+    entity_id: str,
+    entry: Mapping[str, Any],
+    state: Mapping[str, Any],
+    device: Mapping[str, Any] | None,
+) -> str:
+    parts = [entity_id]
+    for key in ("unique_id", "name", "original_name"):
+        value = _text(entry.get(key))
+        if value:
+            parts.append(value)
+    attributes = state.get("attributes")
+    if isinstance(attributes, dict):
+        friendly = _text(attributes.get("friendly_name"))
+        if friendly:
+            parts.append(friendly)
+    if device:
+        for key in ("name", "name_by_user", "model"):
+            value = _text(device.get(key))
+            if value:
+                parts.append(value)
+    return " ".join(parts).lower()
+
+
+def _solar_ev_integration_charger(
+    entry: Mapping[str, Any],
+    device: Mapping[str, Any] | None,
+) -> bool:
+    if not _is_solar_ev_integration(entry, device):
         return False
-    return any(token in lowered for token in _EV_PATTERNS)
+    return _device_has_charger_label(device)
+
+
+def _is_solar_ev_integration(
+    entry: Mapping[str, Any],
+    device: Mapping[str, Any] | None,
+) -> bool:
+    parts: list[str] = []
+    platform = _text(entry.get("platform"))
+    if platform:
+        parts.append(platform)
+    if device:
+        for key in ("manufacturer", "model", "name", "name_by_user"):
+            value = _text(device.get(key))
+            if value:
+                parts.append(value)
+        identifiers = device.get("identifiers")
+        if isinstance(identifiers, list):
+            parts.append(json.dumps(identifiers))
+    blob = _normalize_label(" ".join(parts))
+    return any(_normalize_label(token) in blob for token in _SOLAR_EV_INTEGRATIONS)
+
+
+def _device_has_charger_label(device: Mapping[str, Any] | None) -> bool:
+    if not device:
+        return False
+    for key in ("model", "name", "name_by_user"):
+        value = _text(device.get(key))
+        if not value:
+            continue
+        if _label_is_non_ev_charger(value):
+            continue
+        if _CHARGER_WORD.search(value) or "scharger" in value.lower():
+            return True
+    return False
+
+
+def _dashboard_charger_model(device: Mapping[str, Any] | None) -> bool:
+    if not device:
+        return False
+    model = _text(device.get("model"))
+    if not model or _label_is_non_ev_charger(model):
+        return False
+    normalized = _normalize_label(model)
+    if normalized in _CHARGER_MODELS:
+        return True
+    return bool(_CHARGER_WORD.search(model))
+
+
+def _label_is_non_ev_charger(value: str) -> bool:
+    lowered = value.lower()
+    if any(token in lowered for token in _EV_FALSE_POSITIVES):
+        return True
+    normalized = _normalize_label(lowered)
+    return any(_normalize_label(token) in normalized for token in _NON_EV_CHARGER_LABELS)
+
+
+def _normalize_label(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
 
 def _first_battery_energy_ids(prefs: Mapping[str, Any]) -> list[str]:

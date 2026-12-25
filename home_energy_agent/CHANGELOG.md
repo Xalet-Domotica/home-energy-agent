@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Auto-detect Huawei FusionSolarPlus EV chargers whose device model or name is `Charger`, including Energy Dashboard kWh meters that 0.3.3 missed because the entity ID had no `scharger`, `ev`, or `wallbox` token.
+- Prefer the cumulative lifetime `total_energy` meter over a sibling session `energy_charged` counter on the same charger device.
+- Keep ignoring phone, laptop, battery, solar, and inverter chargers, and generic smart-plug meters.
+
 ## 0.3.3
 
 - Auto-detect a battery charge-percent sensor from the same Home Assistant device as the Energy Dashboard battery kWh meters, preferring the primary `state_of_charge` reading over module or pack duplicates.

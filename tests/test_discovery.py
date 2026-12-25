@@ -469,6 +469,8 @@ def _entity(
     unique_id: str,
     disabled_by: str | None = None,
     original_device_class: str | None = None,
+    original_name: str | None = None,
+    hidden_by: str | None = None,
     unit: str | None = None,
 ) -> dict[str, object]:
     return {
@@ -477,7 +479,9 @@ def _entity(
         "platform": platform,
         "unique_id": unique_id,
         "disabled_by": disabled_by,
+        "hidden_by": hidden_by,
         "original_device_class": original_device_class,
+        "original_name": original_name,
         "unit_of_measurement": unit,
     }
 
@@ -488,13 +492,17 @@ def _device(
     name: str,
     manufacturer: str,
     model: str,
+    identifiers: list[list[str]] | None = None,
 ) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "id": device_id,
         "name": name,
         "manufacturer": manufacturer,
         "model": model,
     }
+    if identifiers is not None:
+        payload["identifiers"] = identifiers
+    return payload
 
 
 def _state(
@@ -739,6 +747,191 @@ def test_huawei_scharger_prefers_total_energy_over_session_counter() -> None:
         note == "Auto-detected EV charger energy meter: sensor.scharger_total_energy."
         for note in result.notes
     )
+
+
+def test_fusionsolarplus_charger_prefers_total_energy_over_session_counter() -> None:
+    device_id = "80980bb8ac0effec1bf825406f1698f9"
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.fsp_ne_188219516_total_energy"},
+        ],
+    }
+    entities = [
+        {
+            "entity_id": "sensor.fsp_ne_188219516_total_energy",
+            "platform": "fusionsolarplus",
+            "device_id": device_id,
+            "original_device_class": "energy",
+            "original_name": "Total Energy",
+            "disabled_by": None,
+            "hidden_by": None,
+            "unique_id": "total_energy",
+            "unit_of_measurement": "kWh",
+        },
+        {
+            "entity_id": "sensor.fsp_ne_188219516_energy_charged",
+            "platform": "fusionsolarplus",
+            "device_id": device_id,
+            "original_device_class": "energy",
+            "original_name": "Energy charged",
+            "disabled_by": None,
+            "hidden_by": None,
+            "unique_id": "energy_charged",
+            "unit_of_measurement": "kWh",
+        },
+    ]
+    devices = [
+        {
+            "id": device_id,
+            "manufacturer": "FusionSolar",
+            "model": "Charger",
+            "name": "Charger (ID: NE=188219516)",
+            "identifiers": [["fusionsolarplus", "NE=188219516"]],
+        }
+    ]
+    states = [
+        {
+            "entity_id": "sensor.fsp_ne_188219516_total_energy",
+            "state": "4951.418",
+            "attributes": {
+                "device_class": "energy",
+                "state_class": "total_increasing",
+                "unit_of_measurement": "kWh",
+                "friendly_name": "Charger (ID: NE=188219516) Total Energy",
+            },
+        },
+        _state(
+            "sensor.fsp_ne_188219516_energy_charged",
+            "12.4",
+            device_class="energy",
+            unit="kWh",
+            state_class="total_increasing",
+            friendly_name="Charger (ID: NE=188219516) Energy charged",
+        ),
+    ]
+    result, _ = _discover(prefs, entities=entities, devices=devices, states=states)
+
+    assert result.config is not None
+    assert result.config.entities.ev_charger == "sensor.fsp_ne_188219516_total_energy"
+    assert any(
+        note == "Auto-detected EV charger energy meter: sensor.fsp_ne_188219516_total_energy."
+        for note in result.notes
+    )
+
+
+def test_phone_battery_and_generic_plug_meters_are_not_ev_chargers() -> None:
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.phone_charger_energy"},
+            {"stat_consumption": "sensor.battery_charger_energy"},
+            {"stat_consumption": "sensor.desk_plug_energy"},
+            {"stat_consumption": "sensor.solar_charger_energy"},
+        ],
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.phone_charger_energy",
+                device_id="phone-device",
+                platform="shelly",
+                unique_id="phone_charger_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.battery_charger_energy",
+                device_id="battery-charger-device",
+                platform="mqtt",
+                unique_id="battery_charger_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.desk_plug_energy",
+                device_id="plug-device",
+                platform="shelly",
+                unique_id="desk_plug_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.solar_charger_energy",
+                device_id="solar-charger-device",
+                platform="huawei_solar",
+                unique_id="solar_charger_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+        ],
+        devices=[
+            _device(
+                "phone-device",
+                name="Phone charger",
+                manufacturer="Shelly",
+                model="Plus Plug",
+            ),
+            _device(
+                "battery-charger-device",
+                name="Battery charger",
+                manufacturer="Victron",
+                model="Charger",
+            ),
+            _device(
+                "plug-device",
+                name="Desk plug",
+                manufacturer="Shelly",
+                model="Plus Plug",
+            ),
+            _device(
+                "solar-charger-device",
+                name="Solar charger",
+                manufacturer="Huawei",
+                model="Solar Charger",
+            ),
+        ],
+        states=[
+            _state(
+                "sensor.phone_charger_energy",
+                "3.2",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Phone charger energy",
+            ),
+            _state(
+                "sensor.battery_charger_energy",
+                "18.0",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Battery charger energy",
+            ),
+            _state(
+                "sensor.desk_plug_energy",
+                "44.1",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Desk plug energy",
+            ),
+            _state(
+                "sensor.solar_charger_energy",
+                "210.0",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Solar charger energy",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "Auto-detected EV charger energy meter" not in notes
+    assert "Multiple EV charger energy meters were found" not in notes
 
 
 def test_wallbox_and_ocpp_chargers_are_auto_detected() -> None:
