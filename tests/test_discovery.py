@@ -11,6 +11,7 @@ from energy_advisor.config import apply_entity_overrides
 from energy_advisor.discovery import (
     DiscoveryError,
     _command,
+    _connect,
     discover_energy_dashboard,
     map_energy_prefs,
     notes_after_entity_overrides,
@@ -1173,6 +1174,12 @@ def test_registry_or_states_failure_keeps_basic_energy_discovery() -> None:
     assert result.config.entities.battery_soc == "sensor.battery_soc"
     assert result.config.entities.ev_charger is None
     assert socket.sent[1]["type"] == "energy/get_prefs"
+    notes = " ".join(result.notes)
+    assert "entity registry could not be read" in notes
+    assert "device registry could not be read" in notes
+    assert "current states could not be read" in notes
+    assert "secret-token" not in notes
+    assert "secret-token" not in result.yaml_text
 
     kwh_only, _ = _discover(
         HUAWEI_BATTERY_PREFS,
@@ -1182,6 +1189,7 @@ def test_registry_or_states_failure_keeps_basic_energy_discovery() -> None:
     assert kwh_only.config is not None
     assert kwh_only.config.entities.battery_soc is None
     assert any("battery_soc_entity" in note for note in kwh_only.notes)
+    assert any("entity registry could not be read" in note for note in kwh_only.notes)
 
 
 def test_explicit_overrides_take_precedence_over_auto_detected_sensors() -> None:
@@ -1365,6 +1373,8 @@ def test_entity_registry_failure_skips_ev_detection_when_states_exist() -> None:
     notes = " ".join(result.notes)
     assert "Multiple EV charger energy meters were found" not in notes
     assert "Auto-detected EV charger energy meter" not in notes
+    assert "entity registry could not be read" in notes
+    assert "secret-token" not in notes
 
 
 def test_dashboard_session_meter_keeps_charger_when_another_charger_exists() -> None:
@@ -1523,3 +1533,133 @@ def test_two_batteries_use_the_first_battery_source_soc() -> None:
         note == "Auto-detected battery charge percent sensor: sensor.zzz_state_of_charge."
         for note in result.notes
     )
+
+
+def test_connect_passes_websocket_max_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_connect(url: str, **kwargs: object) -> object:
+        captured["url"] = url
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("websockets.sync.client.connect", fake_connect)
+    socket = _connect("ws://ha.local:8123/api/websocket", 5.0)
+
+    assert socket is not None
+    assert captured["url"] == "ws://ha.local:8123/api/websocket"
+    assert captured["proxy"] is None
+    max_size = captured["max_size"]
+    assert isinstance(max_size, int)
+    assert max_size >= 32 * 1024 * 1024
+
+
+def test_failed_optional_lookups_record_redacted_notes() -> None:
+    socket = FakeSocket(
+        [
+            {"type": "auth_required"},
+            {"type": "auth_ok"},
+            {"id": 1, "type": "result", "success": True, "result": GRID_ONLY_PREFS},
+            {
+                "id": 2,
+                "type": "result",
+                "success": False,
+                "error": {
+                    "code": "unauthorized",
+                    "message": "registry blocked secret-token",
+                },
+            },
+            {
+                "id": 3,
+                "type": "result",
+                "success": False,
+                "error": {
+                    "code": "unauthorized",
+                    "message": "devices blocked secret-token",
+                },
+            },
+        ]
+    )
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        states_fetcher=lambda: (_ for _ in ()).throw(
+            RuntimeError("states down secret-token")
+        ),
+    )
+
+    assert result.config is not None
+    assert result.config.entities.grid_import == "sensor.grid_import_kwh"
+    notes = " ".join(result.notes)
+    assert "entity registry could not be read" in notes
+    assert "device registry could not be read" in notes
+    assert "current states could not be read" in notes
+    assert "unauthorized" in notes or "registry blocked" in notes
+    assert "secret-token" not in notes
+    assert "secret-token" not in result.yaml_text
+    assert "[REDACTED]" in notes
+
+
+def test_http_states_failure_records_redacted_note() -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/states"
+        return httpx.Response(401, json={"message": "unauthorized secret-token"})
+
+    socket = _auth_ok_prefs(GRID_ONLY_PREFS, entities=[], devices=[])
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    assert result.config is not None
+    assert result.config.entities.grid_import == "sensor.grid_import_kwh"
+    notes = " ".join(result.notes)
+    assert "current states could not be read" in notes
+    assert "401" in notes
+    assert "secret-token" not in notes
+    assert "secret-token" not in result.yaml_text
+
+
+def test_payload_too_big_skips_duplicate_device_registry_error() -> None:
+    from websockets.exceptions import PayloadTooBig
+
+    class OversizedSocket(FakeSocket):
+        def send(self, message: str) -> None:
+            parsed = json.loads(message)
+            if parsed.get("type") == "config/device_registry/list":
+                raise AssertionError("device registry requested after closed socket")
+            super().send(message)
+
+        def recv(self, timeout: float | None = None) -> str:
+            if not self.incoming:
+                raise PayloadTooBig(2_000_000, 1_048_576)
+            return super().recv(timeout)
+
+    socket = OversizedSocket(
+        [
+            {"type": "auth_required"},
+            {"type": "auth_ok"},
+            {"id": 1, "type": "result", "success": True, "result": GRID_ONLY_PREFS},
+        ]
+    )
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        states_fetcher=_offline_states,
+    )
+
+    assert result.config is not None
+    lookup_notes = [note for note in result.notes if "could not be read" in note]
+    assert len(lookup_notes) == 1
+    assert "entity registry" in lookup_notes[0]
+    assert "PayloadTooBig" in lookup_notes[0]
+    assert all("device registry" not in note for note in result.notes)
+    assert {"id": 3, "type": "config/device_registry/list"} not in socket.sent
+    assert "secret-token" not in " ".join(result.notes)

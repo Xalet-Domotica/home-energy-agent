@@ -17,12 +17,14 @@ Home Assistant has two grid layouts:
 
 Both layouts are accepted. Secrets stay in the environment and are stripped
 from every error string. Registry or ``/api/states`` failures never abort
-basic Energy Dashboard discovery.
+basic Energy Dashboard discovery. Those optional lookup failures are logged
+and recorded as short, secret-redacted Discovery notes.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import time
@@ -36,7 +38,9 @@ import yaml
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.ha_client import HomeAssistantError
-from energy_advisor.ha_env import resolve_home_assistant_auth
+from energy_advisor.ha_env import redact_secrets, resolve_home_assistant_auth
+
+logger = logging.getLogger(__name__)
 
 _GET_PREFS = "energy/get_prefs"
 _ENTITY_REGISTRY = "config/entity_registry/list"
@@ -44,7 +48,20 @@ _DEVICE_REGISTRY = "config/device_registry/list"
 _AUTH = "auth"
 _READ_ONLY_COMMANDS = frozenset({_GET_PREFS, _ENTITY_REGISTRY, _DEVICE_REGISTRY})
 _STATES_PATH = "/api/states"
+_MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
+_MAX_DIAGNOSTIC_REASON_CHARS = 120
 _UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
+_CONNECTION_LOST_NAMES = frozenset(
+    {
+        "PayloadTooBig",
+        "ConnectionClosed",
+        "ConnectionClosedError",
+        "ConnectionClosedOK",
+        "BrokenPipeError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+    }
+)
 _BATTERY_ENERGY_KEYS = (
     "stat_energy_from",
     "stat_energy_to",
@@ -187,6 +204,14 @@ class _RegistrySnapshot:
     prefs: dict[str, Any]
     entities: tuple[Mapping[str, Any], ...] | None = None
     devices: tuple[Mapping[str, Any], ...] | None = None
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _OptionalRead:
+    items: tuple[Mapping[str, Any], ...] | None = None
+    reason: str | None = None
+    connection_lost: bool = False
 
 
 def websocket_url(base_url: str) -> str:
@@ -253,7 +278,7 @@ def discover_energy_dashboard(
         socket_factory=socket_factory,
         timeout=timeout,
     )
-    states = _load_states(
+    states_read = _load_states(
         base_url,
         cleaned_token,
         timeout=timeout,
@@ -261,12 +286,18 @@ def discover_energy_dashboard(
         http_transport=http_transport,
     )
     mapped = map_energy_prefs(snapshot.prefs)
-    return enrich_discovery(
+    enriched = enrich_discovery(
         mapped,
         entity_registry=snapshot.entities,
         device_registry=snapshot.devices,
-        states=states,
+        states=states_read.items,
     )
+    extra_notes = list(snapshot.notes)
+    if states_read.reason:
+        extra_notes.append(
+            _optional_skip_note("Home Assistant current states", states_read.reason)
+        )
+    return _with_extra_notes(enriched, extra_notes)
 
 
 def fetch_energy_prefs(
@@ -301,13 +332,35 @@ def fetch_discovery_snapshot(
     deadline = time.monotonic() + timeout
     entities: tuple[Mapping[str, Any], ...] | None = None
     devices: tuple[Mapping[str, Any], ...] | None = None
+    notes: list[str] = []
     try:
         socket = factory(url)
         _authenticate(socket, token, deadline)
         result = _command(socket, 1, _GET_PREFS, token, deadline)
         if include_registries:
-            entities = _optional_registry(socket, 2, _ENTITY_REGISTRY, token, deadline)
-            devices = _optional_registry(socket, 3, _DEVICE_REGISTRY, token, deadline)
+            entity_read = _optional_registry(socket, 2, _ENTITY_REGISTRY, token, deadline)
+            entities = entity_read.items
+            if entity_read.reason:
+                notes.append(
+                    _record_optional_failure(
+                        "Home Assistant entity registry",
+                        entity_read.reason,
+                    )
+                )
+            # A closed socket (PayloadTooBig, broken pipe, timeout) cannot
+            # answer a second registry command without a duplicate failure.
+            if not entity_read.connection_lost:
+                device_read = _optional_registry(
+                    socket, 3, _DEVICE_REGISTRY, token, deadline
+                )
+                devices = device_read.items
+                if device_read.reason:
+                    notes.append(
+                        _record_optional_failure(
+                            "Home Assistant device registry",
+                            device_read.reason,
+                        )
+                    )
     except DiscoveryError as exc:
         raise DiscoveryError(_redact(str(exc), token)) from None
     except Exception as exc:
@@ -320,7 +373,12 @@ def fetch_discovery_snapshot(
                 pass
     if not isinstance(result, dict):
         raise DiscoveryError("energy/get_prefs result must be an object")
-    return _RegistrySnapshot(prefs=result, entities=entities, devices=devices)
+    return _RegistrySnapshot(
+        prefs=result,
+        entities=entities,
+        devices=devices,
+        notes=tuple(notes),
+    )
 
 
 def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
@@ -572,7 +630,13 @@ def config_to_yaml(
 def _connect(url: str, timeout: float) -> JsonSocket:
     from websockets.sync.client import connect
 
-    return connect(url, open_timeout=timeout, close_timeout=timeout, proxy=None)
+    return connect(
+        url,
+        open_timeout=timeout,
+        close_timeout=timeout,
+        proxy=None,
+        max_size=_MAX_WS_MESSAGE_BYTES,
+    )
 
 
 def _authenticate(socket: JsonSocket, token: str, deadline: float) -> None:
@@ -622,12 +686,18 @@ def _optional_registry(
     command: str,
     token: str,
     deadline: float,
-) -> tuple[Mapping[str, Any], ...] | None:
+) -> _OptionalRead:
     try:
         result = _command(socket, message_id, command, token, deadline)
-    except Exception:
-        return None
-    return _as_mapping_tuple(result)
+    except Exception as exc:
+        return _OptionalRead(
+            reason=_short_redacted_reason(exc, token),
+            connection_lost=_websocket_unusable(exc),
+        )
+    items = _as_mapping_tuple(result)
+    if items is None:
+        return _OptionalRead(reason="unexpected payload")
+    return _OptionalRead(items=items)
 
 
 def _load_states(
@@ -637,15 +707,24 @@ def _load_states(
     timeout: float,
     states_fetcher: StatesFetcher | None,
     http_transport: httpx.BaseTransport | None,
-) -> tuple[Mapping[str, Any], ...] | None:
+) -> _OptionalRead:
     try:
         if states_fetcher is not None:
             payload = states_fetcher()
         else:
             payload = _fetch_states(base_url, token, timeout, http_transport)
-    except Exception:
-        return None
-    return _as_mapping_tuple(payload)
+    except Exception as exc:
+        reason = _short_redacted_reason(exc, token)
+        _record_optional_failure("Home Assistant current states", reason)
+        return _OptionalRead(reason=reason)
+    if payload is None:
+        return _OptionalRead()
+    items = _as_mapping_tuple(payload)
+    if items is None:
+        reason = "unexpected payload"
+        _record_optional_failure("Home Assistant current states", reason)
+        return _OptionalRead(reason=reason)
+    return _OptionalRead(items=items)
 
 
 def _fetch_states(
@@ -1416,3 +1495,65 @@ def _redact(message: str, token: str) -> str:
     if token and token in message:
         return message.replace(token, "[REDACTED]")
     return message
+
+
+def _short_redacted_reason(exc: BaseException, token: str) -> str:
+    name = type(exc).__name__
+    raw = str(exc).strip() or name
+    if name not in raw and name in {"PayloadTooBig", "TimeoutError"}:
+        raw = f"{name}: {raw}"
+    cleaned = redact_secrets(_redact(raw, token), extra=(token,))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > _MAX_DIAGNOSTIC_REASON_CHARS:
+        cleaned = cleaned[: _MAX_DIAGNOSTIC_REASON_CHARS - 3] + "..."
+    return cleaned
+
+
+def _websocket_unusable(exc: BaseException) -> bool:
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        ident = id(current)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if type(current).__name__ in _CONNECTION_LOST_NAMES:
+            return True
+        if isinstance(
+            current,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError),
+        ):
+            return True
+        text = str(current).lower()
+        if "timed out" in text or "broken pipe" in text or "connection closed" in text:
+            return True
+        if "payload" in text and "too" in text:
+            return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
+
+
+def _optional_skip_note(source: str, reason: str) -> str:
+    return (
+        "Skipped automatic EV/battery sensor lookup because "
+        f"{source} could not be read ({reason})."
+    )
+
+
+def _record_optional_failure(source: str, reason: str) -> str:
+    logger.warning("%s could not be read: %s", source, reason)
+    return _optional_skip_note(source, reason)
+
+
+def _with_extra_notes(result: DiscoveryResult, extra: Sequence[str]) -> DiscoveryResult:
+    if not extra:
+        return result
+    notes = tuple([*result.notes, *extra])
+    yaml_text = result.yaml_text
+    if result.config is not None:
+        yaml_text = config_to_yaml(result.config, warnings=result.warnings, notes=notes)
+    return replace(result, notes=notes, yaml_text=yaml_text)
