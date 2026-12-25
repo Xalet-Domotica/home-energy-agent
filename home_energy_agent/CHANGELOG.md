@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Raise the Home Assistant discovery WebSocket frame limit to 32 MiB so `config/entity_registry/list` can succeed on instances with hundreds of entities.
+- Keep Energy Dashboard discovery working when the entity registry, device registry, or `/api/states` fails, and record a short secret-redacted Discovery note plus a warning log so errors such as unauthorized, PayloadTooBig, or timeout are visible.
+- Skip the device registry command when the WebSocket closes after a failed entity registry read, so Discovery notes do not repeat the same connection error.
+
 ## 0.3.4
 
 - Auto-detect Huawei FusionSolarPlus EV chargers whose device model or name is `Charger`, including Energy Dashboard kWh meters that 0.3.3 missed because the entity ID had no `scharger`, `ev`, or `wallbox` token.
