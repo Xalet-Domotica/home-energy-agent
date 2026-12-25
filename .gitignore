@@ -27,6 +27,7 @@ htmlcov/
 
 # Inspect AI eval logs
 logs/
+eval-logs/
 
 # Local secrets and machine-specific settings
 .env

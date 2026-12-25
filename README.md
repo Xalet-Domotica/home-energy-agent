@@ -205,6 +205,8 @@ inspect eval evals/energy_advisor_eval.py --model mockllm/model -T advisor_model
 inspect eval evals/energy_advisor_eval.py --model mockllm/model -T advisor_model=anthropic:claude-sonnet-4-5
 ```
 
+GitHub Actions runs the same Ollama command on pull requests that touch the advisor, engine, or evals, and on demand from **Ollama evals**. The default model is `llama3.2`. Download the `eval-logs` artifact and open a `.eval` file with `inspect view`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Copyright 2026 Xalet-Domotica / Javier Contreras.
