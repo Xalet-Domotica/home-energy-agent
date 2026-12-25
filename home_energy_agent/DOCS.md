@@ -38,7 +38,7 @@ API keys stay masked. They are never written to the add-on log or returned by th
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `auto_discover` | `true` | Map meters from the Energy Dashboard (`energy/get_prefs` only). |
+| `auto_discover` | `true` | Map meters from the Energy Dashboard, then look up battery percent and EV charger sensors from the read-only entity registry, device registry, and current states. |
 | `demo` | `false` | Use the built-in 7-day demo home. No Home Assistant reads. |
 | `config_path` | unset | Optional YAML under the read-only Home Assistant config mount, for example `/config/energy-advisor.yaml`. When set, auto-discovery is skipped. |
 | `ev_charger_entity` | unset | Optional cumulative kWh EV charger sensor. Layers on top of `auto_discover`. Use a `total_increasing` energy meter, not a power (W) sensor. |
@@ -58,11 +58,11 @@ Restart the add-on after saving options if you want those values to become the n
 
 Leave `auto_discover` on when the Energy Dashboard already has a grid import meter and a price. Turn `demo` on to try the UI without live sensors. Set `config_path` only when you keep a custom advisor YAML in the Home Assistant configuration folder. That folder is mounted read-only at `/config`.
 
-The Energy Dashboard does not label an EV charger, and a battery source may list only kWh charge or discharge meters. Keep auto-discovery on and set `ev_charger_entity` to the car's cumulative energy sensor, and `battery_soc_entity` to the battery percent sensor, when you have those meters.
+The Energy Dashboard does not label an EV charger, and a battery source may list only kWh charge or discharge meters. Auto-discovery looks up a primary battery percent sensor on the same device and a single high-confidence EV charger energy meter. If more than one charger is plausible, set `ev_charger_entity`. Set `battery_soc_entity` when you want a specific percent sensor. Those options always override auto-detected values.
 
 ## Read-only guarantee
 
-The HTTP client only sends `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery only sends the WebSocket command `energy/get_prefs`. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
+The HTTP client only sends `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors. Mutating commands are refused. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
 
 ## Help
 

@@ -74,7 +74,7 @@ Keys are never shown back in the page, logs, or error messages. To persist a clo
 - Optional plain-language explanation and follow-up questions once a model is applied.
 - English or Spanish in the UI and reports.
 
-The add-on maps meters from the Energy Dashboard when `auto_discover` is on. Turn on `demo` to try the panel without live sensors. To add an EV charger or a battery percent sensor without leaving auto-discovery, set `ev_charger_entity` or `battery_soc_entity` in Add-on Options.
+The add-on maps meters from the Energy Dashboard when `auto_discover` is on, then looks up a battery percent sensor and a single high-confidence EV charger meter. Turn on `demo` to try the panel without live sensors. Set `ev_charger_entity` or `battery_soc_entity` in Add-on Options to override those sensors, or when more than one EV charger is found.
 
 ## Standalone Docker
 
@@ -130,7 +130,7 @@ energy-advisor discover > config.yaml
 energy-advisor analyze --auto-discover --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-Discovery sends only the read-only WebSocket command `energy/get_prefs`. `HA_TOKEN` is never printed.
+Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states`. `HA_TOKEN` is never printed.
 
 ### Language-model CLI
 

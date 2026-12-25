@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+- Auto-detect a battery charge-percent sensor from the same Home Assistant device as the Energy Dashboard battery kWh meters, preferring the primary `state_of_charge` reading over module or pack duplicates.
+- Auto-detect a single high-confidence EV charger cumulative kWh meter from device metadata and entity names, preferring lifetime totals over session counters.
+- Leave `ev_charger` unset when more than one plausible charger is found, and list those entity IDs in Discovery notes so `ev_charger_entity` can be set in Add-on Options.
+- Keep Energy Dashboard discovery working when the entity registry, device registry, or `/api/states` is unavailable. Explicit `battery_soc_entity` and `ev_charger_entity` overrides still win.
+
 ## 0.3.2
 
 - Give Analyze and Ask the hourly import, export, solar, and EV series so a question about one night can cite those kilowatt-hours.
