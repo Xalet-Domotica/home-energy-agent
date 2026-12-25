@@ -278,6 +278,52 @@ def test_analyze_live_and_auto_discover_modes(monkeypatch: pytest.MonkeyPatch) -
     assert "sensor.fsp_ne_188218898_module_1_total_discharge_energy" in auto_payload["notes"][0]
     assert "test-token" not in auto_response.text
 
+    monkeypatch.setattr(
+        "energy_advisor.web.app.discover_from_env",
+        lambda: DiscoveryResult(
+            config=AdvisorConfig(
+                entities=EntityMapping(
+                    grid_import="sensor.grid_import_kwh",
+                    battery_soc="sensor.batteries_state_of_charge",
+                    ev_charger="sensor.scharger_total_energy",
+                ),
+                tariff=TariffConfig(
+                    kind="sensor",
+                    import_price_entity="sensor.electricity_price",
+                    export_compensation_eur_per_kwh=0.05,
+                ),
+            ),
+            yaml_text="unused",
+            notes=(
+                "Auto-detected battery charge percent sensor: sensor.batteries_state_of_charge.",
+                "Auto-detected EV charger energy meter: sensor.scharger_total_energy.",
+            ),
+        ),
+    )
+    overridden = TestClient(
+        create_app(
+            ServeSettings(
+                demo=False,
+                auto_discover=True,
+                no_llm=True,
+                timezone="Europe/Madrid",
+                days=1,
+                ev_charger_entity="sensor.manual_ev_kwh",
+                battery_soc_entity="sensor.manual_battery_soc",
+            )
+        )
+    )
+    override_response = overridden.post("/api/analyze", json={"no_llm": True})
+    assert override_response.status_code == 200
+    override_payload = override_response.json()
+    override_notes = " ".join(override_payload["notes"])
+    assert "Battery charge percent is taken from sensor.manual_battery_soc." in override_notes
+    assert "EV charger energy meter is taken from sensor.manual_ev_kwh." in override_notes
+    assert "Auto-detected battery charge percent sensor" not in override_notes
+    assert "Auto-detected EV charger energy meter" not in override_notes
+    assert "sensor.batteries_state_of_charge" not in override_notes
+    assert "sensor.scharger_total_energy" not in override_notes
+
 
 def test_ask_happy_path_reuses_cached_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     source = CountingSource()

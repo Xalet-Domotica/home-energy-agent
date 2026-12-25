@@ -79,7 +79,7 @@ def test_discover_from_env_uses_supervisor_websocket(monkeypatch: pytest.MonkeyP
         seen.append(url)
         return socket
 
-    result = discover_from_env(socket_factory=factory)
+    result = discover_from_env(socket_factory=factory, states_fetcher=lambda: [])
     assert seen == ["ws://supervisor/core/websocket"]
     assert socket.sent[0] == {"type": "auth", "access_token": "supervisor-secret"}
     assert socket.sent[1] == {"id": 1, "type": "energy/get_prefs"}

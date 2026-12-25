@@ -7,10 +7,13 @@ from collections.abc import Callable
 
 import pytest
 
+from energy_advisor.config import apply_entity_overrides
 from energy_advisor.discovery import (
     DiscoveryError,
+    _command,
     discover_energy_dashboard,
     map_energy_prefs,
+    notes_after_entity_overrides,
     websocket_url,
 )
 
@@ -42,14 +45,46 @@ def _factory(socket: FakeSocket) -> Callable[[str], FakeSocket]:
     return connect
 
 
-def _auth_ok_prefs(prefs: dict[str, object]) -> FakeSocket:
-    return FakeSocket(
-        [
-            {"type": "auth_required", "ha_version": "2026.12.0"},
-            {"type": "auth_ok", "ha_version": "2026.12.0"},
-            {"id": 1, "type": "result", "success": True, "result": prefs},
-        ]
-    )
+def _auth_ok_prefs(
+    prefs: dict[str, object],
+    *,
+    entities: list[dict[str, object]] | None = None,
+    devices: list[dict[str, object]] | None = None,
+    entity_error: bool = False,
+    device_error: bool = False,
+) -> FakeSocket:
+    incoming: list[dict[str, object]] = [
+        {"type": "auth_required", "ha_version": "2026.12.0"},
+        {"type": "auth_ok", "ha_version": "2026.12.0"},
+        {"id": 1, "type": "result", "success": True, "result": prefs},
+    ]
+    if entity_error:
+        incoming.append(
+            {
+                "id": 2,
+                "type": "result",
+                "success": False,
+                "error": {"code": "unauthorized", "message": "registry blocked"},
+            }
+        )
+    elif entities is not None:
+        incoming.append({"id": 2, "type": "result", "success": True, "result": entities})
+    if device_error:
+        incoming.append(
+            {
+                "id": 3,
+                "type": "result",
+                "success": False,
+                "error": {"code": "unauthorized", "message": "devices blocked"},
+            }
+        )
+    elif devices is not None:
+        incoming.append({"id": 3, "type": "result", "success": True, "result": devices})
+    return FakeSocket(incoming)
+
+
+def _offline_states() -> list[dict[str, object]]:
+    return []
 
 
 FULL_PREFS = {
@@ -102,6 +137,7 @@ def test_full_solar_battery_grid_price_setup() -> None:
         "http://ha.local:8123",
         "secret-token",
         socket_factory=_factory(socket),
+        states_fetcher=_offline_states,
     )
 
     assert result.config is not None
@@ -117,6 +153,8 @@ def test_full_solar_battery_grid_price_setup() -> None:
     assert "secret-token" not in result.yaml_text
     assert socket.sent[0] == {"type": "auth", "access_token": "secret-token"}
     assert socket.sent[1] == {"id": 1, "type": "energy/get_prefs"}
+    assert {"id": 2, "type": "config/entity_registry/list"} in socket.sent
+    assert {"id": 3, "type": "config/device_registry/list"} in socket.sent
     assert all(message.get("type") != "energy/save_prefs" for message in socket.sent)
     assert socket.closed is True
     assert any("EV charger" in note for note in result.notes)
@@ -389,3 +427,798 @@ def test_missing_grid_import_cannot_build_a_config() -> None:
     )
     assert result.config is None
     assert any("grid import" in warning for warning in result.warnings)
+
+
+GRID_ONLY_PREFS = {
+    "energy_sources": [
+        {
+            "type": "grid",
+            "flow_from": [
+                {
+                    "stat_energy_from": "sensor.grid_import_kwh",
+                    "number_energy_price": 0.15,
+                }
+            ],
+            "flow_to": [],
+        }
+    ]
+}
+
+HUAWEI_BATTERY_PREFS = {
+    "energy_sources": [
+        *GRID_ONLY_PREFS["energy_sources"],
+        {
+            "type": "battery",
+            "stat_energy_from": "sensor.fsp_ne_188218898_module_1_total_discharge_energy",
+            "stat_energy_to": "sensor.fsp_ne_188218898_module_1_total_charge_energy",
+        },
+    ]
+}
+
+HUAWEI_BATTERY_DEVICE = "luna-device"
+HUAWEI_CHARGER_DEVICE = "scharger-device"
+WALLBOX_DEVICE = "wallbox-device"
+OCPP_DEVICE = "ocpp-device"
+
+
+def _entity(
+    entity_id: str,
+    *,
+    device_id: str,
+    platform: str,
+    unique_id: str,
+    disabled_by: str | None = None,
+    original_device_class: str | None = None,
+    unit: str | None = None,
+) -> dict[str, object]:
+    return {
+        "entity_id": entity_id,
+        "device_id": device_id,
+        "platform": platform,
+        "unique_id": unique_id,
+        "disabled_by": disabled_by,
+        "original_device_class": original_device_class,
+        "unit_of_measurement": unit,
+    }
+
+
+def _device(
+    device_id: str,
+    *,
+    name: str,
+    manufacturer: str,
+    model: str,
+) -> dict[str, object]:
+    return {
+        "id": device_id,
+        "name": name,
+        "manufacturer": manufacturer,
+        "model": model,
+    }
+
+
+def _state(
+    entity_id: str,
+    value: str,
+    *,
+    device_class: str | None = None,
+    unit: str | None = None,
+    state_class: str | None = None,
+    friendly_name: str | None = None,
+) -> dict[str, object]:
+    attributes: dict[str, object] = {}
+    if device_class:
+        attributes["device_class"] = device_class
+    if unit:
+        attributes["unit_of_measurement"] = unit
+    if state_class:
+        attributes["state_class"] = state_class
+    if friendly_name:
+        attributes["friendly_name"] = friendly_name
+    return {"entity_id": entity_id, "state": value, "attributes": attributes}
+
+
+def _discover(
+    prefs: dict[str, object],
+    *,
+    entities: list[dict[str, object]] | None = None,
+    devices: list[dict[str, object]] | None = None,
+    states: list[dict[str, object]] | None = None,
+    entity_error: bool = False,
+    device_error: bool = False,
+    states_fetcher: object | None = None,
+) -> tuple[object, FakeSocket]:
+    socket = _auth_ok_prefs(
+        prefs,
+        entities=entities,
+        devices=devices,
+        entity_error=entity_error,
+        device_error=device_error,
+    )
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        states_fetcher=states_fetcher or (lambda: states or []),
+    )
+    return result, socket
+
+
+def test_huawei_luna2000_prefers_primary_soc_and_skips_phantom_pack() -> None:
+    entities = [
+        _entity(
+            "sensor.fsp_ne_188218898_module_1_total_charge_energy",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="module_1_total_charge_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.fsp_ne_188218898_module_1_total_discharge_energy",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="module_1_total_discharge_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.batteries_state_of_charge",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="state_of_charge",
+            original_device_class="battery",
+            unit="%",
+        ),
+        _entity(
+            "sensor.batteries_module_1_state_of_charge",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="module_1_state_of_charge",
+            original_device_class="battery",
+            unit="%",
+        ),
+        _entity(
+            "sensor.batteries_pack_1_soc",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="pack_1_soc",
+            original_device_class="battery",
+            unit="%",
+        ),
+        _entity(
+            "sensor.batteries_pack_3_soc",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="pack_3_soc",
+            original_device_class="battery",
+            unit="%",
+        ),
+        _entity(
+            "sensor.batteries_disabled_soc",
+            device_id=HUAWEI_BATTERY_DEVICE,
+            platform="huawei_solar",
+            unique_id="disabled_soc",
+            disabled_by="user",
+            original_device_class="battery",
+            unit="%",
+        ),
+    ]
+    states = [
+        _state(
+            "sensor.batteries_state_of_charge",
+            "72.5",
+            device_class="battery",
+            unit="%",
+            friendly_name="Batteries State of charge",
+        ),
+        _state(
+            "sensor.batteries_module_1_state_of_charge",
+            "71.0",
+            device_class="battery",
+            unit="%",
+        ),
+        _state("sensor.batteries_pack_1_soc", "70.0", device_class="battery", unit="%"),
+        _state("sensor.batteries_pack_3_soc", "unknown", device_class="battery", unit="%"),
+        _state("sensor.batteries_disabled_soc", "69.0", device_class="battery", unit="%"),
+    ]
+    result, socket = _discover(
+        HUAWEI_BATTERY_PREFS,
+        entities=entities,
+        devices=[
+            _device(
+                HUAWEI_BATTERY_DEVICE,
+                name="LUNA2000",
+                manufacturer="Huawei",
+                model="LUNA2000-10KW-C1",
+            )
+        ],
+        states=states,
+    )
+
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.batteries_state_of_charge"
+    assert any(
+        note == "Auto-detected battery charge percent sensor: sensor.batteries_state_of_charge."
+        for note in result.notes
+    )
+    assert "sensor.batteries_state_of_charge" in result.yaml_text
+    assert all(message.get("type") != "energy/save_prefs" for message in socket.sent)
+
+
+def test_huawei_scharger_prefers_total_energy_over_session_counter() -> None:
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.scharger_total_energy"},
+            {"stat_consumption": "sensor.washing_machine_energy"},
+        ],
+    }
+    entities = [
+        _entity(
+            "sensor.scharger_total_energy",
+            device_id=HUAWEI_CHARGER_DEVICE,
+            platform="huawei_solar",
+            unique_id="total_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.scharger_energy_charged",
+            device_id=HUAWEI_CHARGER_DEVICE,
+            platform="huawei_solar",
+            unique_id="energy_charged",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.washing_machine_energy",
+            device_id="washer-device",
+            platform="mqtt",
+            unique_id="washer_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.phone_charger_energy",
+            device_id="plug-device",
+            platform="shelly",
+            unique_id="phone_charger_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+    ]
+    devices = [
+        _device(
+            HUAWEI_CHARGER_DEVICE,
+            name="SCharger",
+            manufacturer="Huawei",
+            model="SCharger-7KS-S0",
+        ),
+        _device("washer-device", name="Washer", manufacturer="Miele", model="W1"),
+        _device("plug-device", name="Desk plug", manufacturer="Shelly", model="Plus Plug"),
+    ]
+    states = [
+        _state(
+            "sensor.scharger_total_energy",
+            "1842.3",
+            device_class="energy",
+            unit="kWh",
+            state_class="total_increasing",
+            friendly_name="SCharger Total energy",
+        ),
+        _state(
+            "sensor.scharger_energy_charged",
+            "12.4",
+            device_class="energy",
+            unit="kWh",
+            state_class="total_increasing",
+            friendly_name="SCharger Energy charged",
+        ),
+        _state(
+            "sensor.washing_machine_energy",
+            "90.1",
+            device_class="energy",
+            unit="kWh",
+            state_class="total_increasing",
+        ),
+        _state(
+            "sensor.phone_charger_energy",
+            "3.2",
+            device_class="energy",
+            unit="kWh",
+            state_class="total_increasing",
+            friendly_name="Phone charger energy",
+        ),
+    ]
+    result, _socket = _discover(prefs, entities=entities, devices=devices, states=states)
+
+    assert result.config is not None
+    assert result.config.entities.ev_charger == "sensor.scharger_total_energy"
+    assert any(
+        note == "Auto-detected EV charger energy meter: sensor.scharger_total_energy."
+        for note in result.notes
+    )
+
+
+def test_wallbox_and_ocpp_chargers_are_auto_detected() -> None:
+    wallbox_entities = [
+        _entity(
+            "sensor.wallbox_added_energy",
+            device_id=WALLBOX_DEVICE,
+            platform="wallbox",
+            unique_id="added_energy",
+            original_device_class="energy",
+            unit="kWh",
+        )
+    ]
+    wallbox_result, _ = _discover(
+        GRID_ONLY_PREFS,
+        entities=wallbox_entities,
+        devices=[
+            _device(
+                WALLBOX_DEVICE,
+                name="Wallbox Pulsar",
+                manufacturer="Wallbox",
+                model="Pulsar Plus",
+            )
+        ],
+        states=[
+            _state(
+                "sensor.wallbox_added_energy",
+                "640.0",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Wallbox Added energy",
+            )
+        ],
+    )
+    assert wallbox_result.config is not None
+    assert wallbox_result.config.entities.ev_charger == "sensor.wallbox_added_energy"
+
+    ocpp_result, _ = _discover(
+        GRID_ONLY_PREFS,
+        entities=[
+            _entity(
+                "sensor.ocpp_total_energy",
+                device_id=OCPP_DEVICE,
+                platform="ocpp",
+                unique_id="total_energy",
+                original_device_class="energy",
+                unit="kWh",
+            )
+        ],
+        devices=[
+            _device(OCPP_DEVICE, name="Garage EVSE", manufacturer="OCPP", model="Charge Point")
+        ],
+        states=[
+            _state(
+                "sensor.ocpp_total_energy",
+                "221.8",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="OCPP Total energy",
+            )
+        ],
+    )
+    assert ocpp_result.config is not None
+    assert ocpp_result.config.entities.ev_charger == "sensor.ocpp_total_energy"
+    assert any("sensor.ocpp_total_energy" in note for note in ocpp_result.notes)
+
+
+def test_ambiguous_ev_chargers_are_listed_without_guessing() -> None:
+    entities = [
+        _entity(
+            "sensor.wallbox_added_energy",
+            device_id=WALLBOX_DEVICE,
+            platform="wallbox",
+            unique_id="added_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+        _entity(
+            "sensor.easee_lifetime_energy",
+            device_id="easee-device",
+            platform="easee",
+            unique_id="lifetime_energy",
+            original_device_class="energy",
+            unit="kWh",
+        ),
+    ]
+    result, _ = _discover(
+        GRID_ONLY_PREFS,
+        entities=entities,
+        devices=[
+            _device(WALLBOX_DEVICE, name="Wallbox", manufacturer="Wallbox", model="Pulsar"),
+            _device("easee-device", name="Easee Home", manufacturer="Easee", model="Home"),
+        ],
+        states=[
+            _state(
+                "sensor.wallbox_added_energy",
+                "10",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+            ),
+            _state(
+                "sensor.easee_lifetime_energy",
+                "20",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "sensor.wallbox_added_energy" in notes
+    assert "sensor.easee_lifetime_energy" in notes
+    assert "ev_charger_entity" in notes
+    assert "Auto-detected EV charger" not in notes
+
+
+def test_registry_or_states_failure_keeps_basic_energy_discovery() -> None:
+    result, socket = _discover(
+        FULL_PREFS,
+        entity_error=True,
+        device_error=True,
+        states_fetcher=lambda: (_ for _ in ()).throw(RuntimeError("states down")),
+    )
+    assert result.config is not None
+    assert result.config.entities.grid_import == "sensor.grid_import_kwh"
+    assert result.config.entities.battery_soc == "sensor.battery_soc"
+    assert result.config.entities.ev_charger is None
+    assert socket.sent[1]["type"] == "energy/get_prefs"
+
+    kwh_only, _ = _discover(
+        HUAWEI_BATTERY_PREFS,
+        entity_error=True,
+        states_fetcher=lambda: None,
+    )
+    assert kwh_only.config is not None
+    assert kwh_only.config.entities.battery_soc is None
+    assert any("battery_soc_entity" in note for note in kwh_only.notes)
+
+
+def test_explicit_overrides_take_precedence_over_auto_detected_sensors() -> None:
+    result, _ = _discover(
+        HUAWEI_BATTERY_PREFS,
+        entities=[
+            _entity(
+                "sensor.fsp_ne_188218898_module_1_total_charge_energy",
+                device_id=HUAWEI_BATTERY_DEVICE,
+                platform="huawei_solar",
+                unique_id="module_1_total_charge_energy",
+            ),
+            _entity(
+                "sensor.batteries_state_of_charge",
+                device_id=HUAWEI_BATTERY_DEVICE,
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+            _entity(
+                "sensor.scharger_total_energy",
+                device_id=HUAWEI_CHARGER_DEVICE,
+                platform="huawei_solar",
+                unique_id="total_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+        ],
+        devices=[
+            _device(
+                HUAWEI_BATTERY_DEVICE,
+                name="LUNA2000",
+                manufacturer="Huawei",
+                model="LUNA2000",
+            ),
+            _device(
+                HUAWEI_CHARGER_DEVICE,
+                name="SCharger",
+                manufacturer="Huawei",
+                model="SCharger",
+            ),
+        ],
+        states=[
+            _state(
+                "sensor.batteries_state_of_charge",
+                "55",
+                device_class="battery",
+                unit="%",
+            ),
+            _state(
+                "sensor.scharger_total_energy",
+                "100",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.batteries_state_of_charge"
+    assert result.config.entities.ev_charger == "sensor.scharger_total_energy"
+
+    overridden = apply_entity_overrides(
+        result.config,
+        ev_charger_entity="sensor.manual_ev_kwh",
+        battery_soc_entity="sensor.manual_battery_soc",
+    )
+    assert overridden.entities.ev_charger == "sensor.manual_ev_kwh"
+    assert overridden.entities.battery_soc == "sensor.manual_battery_soc"
+    assert overridden.entities.grid_import == "sensor.grid_import_kwh"
+
+    notes = notes_after_entity_overrides(
+        result.notes,
+        ev_charger_entity="sensor.manual_ev_kwh",
+        battery_soc_entity="sensor.manual_battery_soc",
+    )
+    joined = " ".join(notes)
+    assert "Battery charge percent is taken from sensor.manual_battery_soc." in notes
+    assert "EV charger energy meter is taken from sensor.manual_ev_kwh." in notes
+    assert "Auto-detected battery charge percent sensor" not in joined
+    assert "Auto-detected EV charger energy meter" not in joined
+    assert "sensor.batteries_state_of_charge" not in joined
+    assert "sensor.scharger_total_energy" not in joined
+
+
+def test_mutating_websocket_commands_are_refused() -> None:
+    socket = FakeSocket([])
+    with pytest.raises(DiscoveryError, match="refused energy/save_prefs"):
+        _command(socket, 9, "energy/save_prefs", "secret-token", deadline=10**9)
+    assert socket.sent == []
+
+
+def test_http_states_enrichment_uses_read_only_get() -> None:
+    import httpx
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/api/states"
+        return httpx.Response(
+            200,
+            json=[
+                _state(
+                    "sensor.batteries_state_of_charge",
+                    "61",
+                    device_class="battery",
+                    unit="%",
+                )
+            ],
+        )
+
+    socket = _auth_ok_prefs(
+        HUAWEI_BATTERY_PREFS,
+        entities=[
+            _entity(
+                "sensor.fsp_ne_188218898_module_1_total_charge_energy",
+                device_id=HUAWEI_BATTERY_DEVICE,
+                platform="huawei_solar",
+                unique_id="module_1_total_charge_energy",
+            ),
+            _entity(
+                "sensor.batteries_state_of_charge",
+                device_id=HUAWEI_BATTERY_DEVICE,
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+        ],
+        devices=[
+            _device(
+                HUAWEI_BATTERY_DEVICE,
+                name="LUNA2000",
+                manufacturer="Huawei",
+                model="LUNA2000",
+            )
+        ],
+    )
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        http_transport=httpx.MockTransport(handler),
+    )
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.batteries_state_of_charge"
+    assert seen and all(request.method == "GET" for request in seen)
+    assert "secret-token" not in result.yaml_text
+
+
+def test_entity_registry_failure_skips_ev_detection_when_states_exist() -> None:
+    result, _ = _discover(
+        GRID_ONLY_PREFS,
+        entity_error=True,
+        device_error=True,
+        states=[
+            _state(
+                "sensor.fsp_ne_188219516_total_energy",
+                "1842.3",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Total energy",
+            ),
+            _state(
+                "sensor.fsp_ne_188219516_energy_charged",
+                "12.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Energy charged",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.grid_import == "sensor.grid_import_kwh"
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "Multiple EV charger energy meters were found" not in notes
+    assert "Auto-detected EV charger energy meter" not in notes
+
+
+def test_dashboard_session_meter_keeps_charger_when_another_charger_exists() -> None:
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.scharger_energy_charged"},
+            {"stat_consumption": "sensor.wallbox_added_energy"},
+        ],
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.scharger_total_energy",
+                device_id=HUAWEI_CHARGER_DEVICE,
+                platform="huawei_solar",
+                unique_id="total_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.scharger_energy_charged",
+                device_id=HUAWEI_CHARGER_DEVICE,
+                platform="huawei_solar",
+                unique_id="energy_charged",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.wallbox_added_energy",
+                device_id=WALLBOX_DEVICE,
+                platform="wallbox",
+                unique_id="added_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+        ],
+        devices=[
+            _device(
+                HUAWEI_CHARGER_DEVICE,
+                name="SCharger",
+                manufacturer="Huawei",
+                model="SCharger-7KS-S0",
+            ),
+            _device(WALLBOX_DEVICE, name="Wallbox", manufacturer="Wallbox", model="Pulsar"),
+        ],
+        states=[
+            _state(
+                "sensor.scharger_total_energy",
+                "1842.3",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Total energy",
+            ),
+            _state(
+                "sensor.scharger_energy_charged",
+                "12.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Energy charged",
+            ),
+            _state(
+                "sensor.wallbox_added_energy",
+                "640.0",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Wallbox Added energy",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "sensor.scharger_total_energy" in notes
+    assert "sensor.wallbox_added_energy" in notes
+    assert "ev_charger_entity" in notes
+    assert "Auto-detected EV charger" not in notes
+
+
+def test_two_batteries_use_the_first_battery_source_soc() -> None:
+    prefs = {
+        "energy_sources": [
+            *GRID_ONLY_PREFS["energy_sources"],
+            {
+                "type": "battery",
+                "stat_energy_from": "sensor.battery_a_discharge_kwh",
+                "stat_energy_to": "sensor.battery_a_charge_kwh",
+            },
+            {
+                "type": "battery",
+                "stat_energy_from": "sensor.battery_b_discharge_kwh",
+                "stat_energy_to": "sensor.battery_b_charge_kwh",
+            },
+        ]
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.battery_a_charge_kwh",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="a_charge",
+            ),
+            _entity(
+                "sensor.battery_a_discharge_kwh",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="a_discharge",
+            ),
+            _entity(
+                "sensor.zzz_state_of_charge",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+            _entity(
+                "sensor.battery_b_charge_kwh",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="b_charge",
+            ),
+            _entity(
+                "sensor.battery_b_discharge_kwh",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="b_discharge",
+            ),
+            _entity(
+                "sensor.aaa_state_of_charge",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+        ],
+        devices=[
+            _device("battery-a", name="Battery A", manufacturer="Huawei", model="LUNA2000"),
+            _device("battery-b", name="Battery B", manufacturer="Huawei", model="LUNA2000"),
+        ],
+        states=[
+            _state("sensor.zzz_state_of_charge", "61", device_class="battery", unit="%"),
+            _state("sensor.aaa_state_of_charge", "44", device_class="battery", unit="%"),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.zzz_state_of_charge"
+    assert any(
+        note == "Auto-detected battery charge percent sensor: sensor.zzz_state_of_charge."
+        for note in result.notes
+    )

@@ -47,7 +47,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["language"] == "list(en|es)"
     assert payload["schema"]["ev_charger_entity"] == "str?"
     assert payload["schema"]["battery_soc_entity"] == "str?"
-    assert payload["version"] == "0.3.2"
+    assert payload["version"] == "0.3.3"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()

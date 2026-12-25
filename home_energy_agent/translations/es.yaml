@@ -1,7 +1,7 @@
 configuration:
   auto_discover:
     name: Autodescubrir el panel de Energía
-    description: Mapear sensores de red, solar, batería y precio desde el panel de Energía.
+    description: Mapear sensores de red, solar, batería y precio desde el panel de Energía, y buscar el porcentaje de batería y el cargador VE.
   demo:
     name: Modo demo
     description: Usar la vivienda demo de 7 días en lugar de datos reales de Home Assistant.
