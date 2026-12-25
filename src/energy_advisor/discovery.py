@@ -1539,7 +1539,7 @@ def _websocket_unusable(exc: BaseException) -> bool:
 
 def _optional_skip_note(source: str, reason: str) -> str:
     return (
-        "Skipped automatic EV/battery sensor lookup because "
+        "Automatic EV/battery sensor lookup may be incomplete because "
         f"{source} could not be read ({reason})."
     )
 

@@ -1175,9 +1175,11 @@ def test_registry_or_states_failure_keeps_basic_energy_discovery() -> None:
     assert result.config.entities.ev_charger is None
     assert socket.sent[1]["type"] == "energy/get_prefs"
     notes = " ".join(result.notes)
+    assert "Automatic EV/battery sensor lookup may be incomplete" in notes
     assert "entity registry could not be read" in notes
     assert "device registry could not be read" in notes
     assert "current states could not be read" in notes
+    assert "Skipped automatic EV/battery sensor lookup" not in notes
     assert "secret-token" not in notes
     assert "secret-token" not in result.yaml_text
 
@@ -1189,7 +1191,11 @@ def test_registry_or_states_failure_keeps_basic_energy_discovery() -> None:
     assert kwh_only.config is not None
     assert kwh_only.config.entities.battery_soc is None
     assert any("battery_soc_entity" in note for note in kwh_only.notes)
-    assert any("entity registry could not be read" in note for note in kwh_only.notes)
+    assert any(
+        "Automatic EV/battery sensor lookup may be incomplete" in note
+        and "entity registry could not be read" in note
+        for note in kwh_only.notes
+    )
 
 
 def test_explicit_overrides_take_precedence_over_auto_detected_sensors() -> None:
@@ -1373,6 +1379,7 @@ def test_entity_registry_failure_skips_ev_detection_when_states_exist() -> None:
     notes = " ".join(result.notes)
     assert "Multiple EV charger energy meters were found" not in notes
     assert "Auto-detected EV charger energy meter" not in notes
+    assert "Automatic EV/battery sensor lookup may be incomplete" in notes
     assert "entity registry could not be read" in notes
     assert "secret-token" not in notes
 
@@ -1592,9 +1599,11 @@ def test_failed_optional_lookups_record_redacted_notes() -> None:
     assert result.config is not None
     assert result.config.entities.grid_import == "sensor.grid_import_kwh"
     notes = " ".join(result.notes)
+    assert "Automatic EV/battery sensor lookup may be incomplete" in notes
     assert "entity registry could not be read" in notes
     assert "device registry could not be read" in notes
     assert "current states could not be read" in notes
+    assert "Skipped automatic EV/battery sensor lookup" not in notes
     assert "unauthorized" in notes or "registry blocked" in notes
     assert "secret-token" not in notes
     assert "secret-token" not in result.yaml_text
@@ -1620,6 +1629,7 @@ def test_http_states_failure_records_redacted_note() -> None:
     assert result.config is not None
     assert result.config.entities.grid_import == "sensor.grid_import_kwh"
     notes = " ".join(result.notes)
+    assert "Automatic EV/battery sensor lookup may be incomplete" in notes
     assert "current states could not be read" in notes
     assert "401" in notes
     assert "secret-token" not in notes
@@ -1656,10 +1666,15 @@ def test_payload_too_big_skips_duplicate_device_registry_error() -> None:
     )
 
     assert result.config is not None
-    lookup_notes = [note for note in result.notes if "could not be read" in note]
+    lookup_notes = [
+        note
+        for note in result.notes
+        if "Automatic EV/battery sensor lookup may be incomplete" in note
+    ]
     assert len(lookup_notes) == 1
-    assert "entity registry" in lookup_notes[0]
+    assert "entity registry could not be read" in lookup_notes[0]
     assert "PayloadTooBig" in lookup_notes[0]
+    assert all("Skipped automatic EV/battery sensor lookup" not in note for note in result.notes)
     assert all("device registry" not in note for note in result.notes)
     assert {"id": 3, "type": "config/device_registry/list"} not in socket.sent
     assert "secret-token" not in " ".join(result.notes)
