@@ -45,6 +45,9 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["openai_api_key"] == "password?"
     assert payload["schema"]["anthropic_api_key"] == "password?"
     assert payload["schema"]["language"] == "list(en|es)"
+    assert payload["schema"]["ev_charger_entity"] == "str?"
+    assert payload["schema"]["battery_soc_entity"] == "str?"
+    assert payload["version"] == "0.3.2"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()
@@ -119,6 +122,20 @@ def test_default_options_start_auto_discover_without_llm() -> None:
     assert "--no-llm" in argv
     assert "--demo" not in argv
     assert "--model" not in argv
+
+    override_argv = serve_argv(
+        {
+            "auto_discover": True,
+            "demo": False,
+            "no_llm": True,
+            "language": "en",
+            "ev_charger_entity": "sensor.ev_charger_kwh",
+            "battery_soc_entity": "sensor.battery_soc",
+        }
+    )
+    assert "--auto-discover" in override_argv
+    assert override_argv[override_argv.index("--ev-charger-entity") + 1] == "sensor.ev_charger_kwh"
+    assert override_argv[override_argv.index("--battery-soc-entity") + 1] == "sensor.battery_soc"
 
 
 def test_demo_mode_and_custom_config_path(tmp_path: Path) -> None:

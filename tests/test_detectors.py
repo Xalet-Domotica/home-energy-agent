@@ -199,14 +199,14 @@ def test_overnight_baseload_spike_estimates_extra_cost() -> None:
     finding = findings[0]
     assert finding.code == "high_overnight_baseload"
     assert finding.severity == "warning"
-    assert finding.title == "Overnight baseload spiked on 2026-06-18"
-    assert finding.evidence == {
-        "date": "2026-06-18",
-        "overnight_avg_kwh": 0.5,
-        "baseline_median_kwh": 0.2,
-        "excess_kwh": 1.2,
-        "hours_observed": 4,
-    }
+    assert finding.title == "Extra overnight electricity cost on 2026-06-18"
+    assert finding.evidence["date"] == "2026-06-18"
+    assert finding.evidence["overnight_avg_kwh"] == 0.5
+    assert finding.evidence["baseline_median_kwh"] == 0.2
+    assert finding.evidence["excess_kwh"] == 1.2
+    assert finding.evidence["hours_observed"] == 4
+    assert finding.evidence["impact_kind"] == "extra_cost"
+    assert "not savings" in str(finding.evidence["note"])
     assert finding.estimated_impact_eur == 0.3
 
 
@@ -248,13 +248,12 @@ def test_fall_back_overnight_keeps_both_repeated_hours() -> None:
     assert len(findings) == 1
     finding = findings[0]
     assert finding.code == "high_overnight_baseload"
-    assert finding.evidence == {
-        "date": "2026-10-25",
-        "overnight_avg_kwh": 0.56,
-        "baseline_median_kwh": 0.2,
-        "excess_kwh": 1.8,
-        "hours_observed": 5,
-    }
+    assert finding.evidence["date"] == "2026-10-25"
+    assert finding.evidence["overnight_avg_kwh"] == 0.56
+    assert finding.evidence["baseline_median_kwh"] == 0.2
+    assert finding.evidence["excess_kwh"] == 1.8
+    assert finding.evidence["hours_observed"] == 5
+    assert finding.evidence["impact_kind"] == "extra_cost"
     # Only the first 02:00 is above the 0.2 baseline: 1.8 kWh * 0.50 EUR.
     assert finding.estimated_impact_eur == 0.9
 
@@ -403,13 +402,12 @@ def test_demo_week_findings_match_the_scripted_issues() -> None:
     # at 0.08 EUR, so extra cost is 4 * 0.6 kWh * 0.08 = 0.192 EUR.
     spike = grouped["high_overnight_baseload"][0]
     assert spike.severity == "warning"
-    assert spike.evidence == {
-        "date": "2026-06-18",
-        "overnight_avg_kwh": 0.8,
-        "baseline_median_kwh": 0.2,
-        "excess_kwh": 2.4,
-        "hours_observed": 4,
-    }
+    assert spike.evidence["date"] == "2026-06-18"
+    assert spike.evidence["overnight_avg_kwh"] == 0.8
+    assert spike.evidence["baseline_median_kwh"] == 0.2
+    assert spike.evidence["excess_kwh"] == 2.4
+    assert spike.evidence["hours_observed"] == 4
+    assert spike.evidence["impact_kind"] == "extra_cost"
     assert spike.estimated_impact_eur == 0.192
 
     # 9 kWh at punta 0.18 versus valle 0.08.
@@ -477,3 +475,37 @@ def test_export_only_price_gap_names_the_export_sensor() -> None:
     findings = detect_findings(points, tariff)
     gap = next(finding for finding in findings if finding.code == "price_data_gaps")
     assert gap.evidence["entity_id"] == "sensor.export_price"
+
+
+def test_overnight_ev_charging_is_not_flagged_as_baseload() -> None:
+    points: list[HourlyEnergyPoint] = []
+    for day_number in (15, 16, 17, 18):
+        day = date(2026, 6, day_number)
+        for hour in (0, 1, 2, 3, 4, 5):
+            imported = 0.2
+            ev = 0.0
+            if hour in (1, 2, 3, 4) and day_number == 18:
+                imported = 1.8
+                ev = 1.6
+            points.append(_at(day, hour, grid_import_kwh=imported, ev_charge_kwh=ev))
+
+    findings = detect_findings(points, _flat(0.10))
+    codes = [finding.code for finding in findings]
+    assert "high_overnight_baseload" not in codes
+    assert "overnight_ev_charging" in codes
+    ev_finding = next(finding for finding in findings if finding.code == "overnight_ev_charging")
+    assert ev_finding.evidence["date"] == "2026-06-18"
+    assert ev_finding.evidence["overnight_ev_kwh"] == 6.4
+    assert "not savings" in str(ev_finding.evidence["note"])
+
+
+def test_unexplained_overnight_spike_still_flags_when_ev_is_idle() -> None:
+    points: list[HourlyEnergyPoint] = []
+    for day_number in (15, 16, 17, 18):
+        day = date(2026, 6, day_number)
+        for hour in (0, 1, 2, 3, 4, 5):
+            imported = 0.5 if day_number == 18 and hour in (1, 2, 3, 4) else 0.2
+            points.append(_at(day, hour, grid_import_kwh=imported, ev_charge_kwh=0.0))
+
+    findings = detect_findings(points, _flat(0.25))
+    assert [finding.code for finding in findings] == ["high_overnight_baseload"]

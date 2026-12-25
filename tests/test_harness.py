@@ -30,7 +30,7 @@ pydantic_models.ALLOW_MODEL_REQUESTS = False
 _JSON_SUMMARY = '{"summary": "The week cost 5.012 euros."}'
 _FENCED_JSON = '```json\n{"summary": "The week cost 5.012 euros."}\n```'
 _TOOL_CALL_JSON = '{"name": "get_period_metrics", "arguments": {}}'
-_PROSE = "The week cost 5.012 euros and stayed read-only."
+_PROSE = "The week cost 5.01 euros and stayed read-only."
 
 
 def _spain_config() -> AdvisorConfig:

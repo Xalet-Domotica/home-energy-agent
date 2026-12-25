@@ -1,5 +1,5 @@
 name: "Home Energy Advisor"
-version: "0.3.1"
+version: "0.3.2"
 slug: "home_energy_agent"
 description: "Read-only energy advisor with Energy Dashboard auto-discovery"
 url: "https://github.com/Xalet-Domotica/home-energy-agent"
@@ -25,6 +25,8 @@ schema:
   auto_discover: bool
   demo: bool
   config_path: "str?"
+  ev_charger_entity: "str?"
+  battery_soc_entity: "str?"
   no_llm: bool
   model: "str?"
   ollama_base_url: "str?"

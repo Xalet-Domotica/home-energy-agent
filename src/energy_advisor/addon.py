@@ -132,6 +132,13 @@ def serve_argv(options: Mapping[str, Any]) -> list[str]:
     timeout = options.get("timeout")
     if timeout is not None and timeout != "" and "--no-llm" not in argv:
         argv.extend(["--timeout", str(timeout)])
+
+    charger = _optional_text(options.get("ev_charger_entity"))
+    if charger:
+        argv.extend(["--ev-charger-entity", charger])
+    battery = _optional_text(options.get("battery_soc_entity"))
+    if battery:
+        argv.extend(["--battery-soc-entity", battery])
     return argv
 
 

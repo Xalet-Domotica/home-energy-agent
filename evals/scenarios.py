@@ -19,6 +19,7 @@ from energy_advisor.agent.deps import (
     PeriodMetrics,
     SensorHealth,
 )
+from energy_advisor.agent.harness import format_eur_2
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DEMO_ENTITIES, DEMO_START, DemoDataSource
 from energy_advisor.engine.metrics import HourlyEnergyPoint
@@ -128,6 +129,80 @@ class InjectionDemoSource(DemoDataSource):
         return statuses
 
 
+LIVE_WINDOW_END = datetime(2026, 12, 22)
+LIVE_SPIKE_DAY = datetime(2026, 12, 20)
+LIVE_ENTITIES_NO_EV = EntityMapping(
+    grid_import="sensor.grid_import_kwh",
+    grid_export="sensor.grid_export_kwh",
+    solar_production="sensor.solar_production_kwh",
+)
+LIVE_ENTITIES_WITH_EV = EntityMapping(
+    grid_import="sensor.grid_import_kwh",
+    grid_export="sensor.grid_export_kwh",
+    solar_production="sensor.solar_production_kwh",
+    ev_charger="sensor.ev_charger_kwh",
+)
+
+
+class WindowSource:
+    """Fixed hourly series that is not tied to the June demo clock."""
+
+    def __init__(
+        self,
+        points: Sequence[HourlyEnergyPoint],
+        statuses: dict[str, EntityStatus],
+    ) -> None:
+        self._points = tuple(points)
+        self._statuses = dict(statuses)
+
+    def fetch_hourly_points(
+        self,
+        start: datetime,
+        end: datetime,
+        entities: EntityMapping,
+    ) -> list[HourlyEnergyPoint]:
+        del entities
+        if start.tzinfo is not None or end.tzinfo is not None:
+            raise ValueError("WindowSource timestamps are naive local hours")
+        return [point for point in self._points if start <= point.timestamp < end]
+
+    def fetch_entity_statuses(self, entities: EntityMapping) -> dict[str, EntityStatus]:
+        statuses: dict[str, EntityStatus] = {}
+        for entity_id in (
+            entities.grid_import,
+            entities.grid_export,
+            entities.solar_production,
+            entities.battery_soc,
+            entities.ev_charger,
+        ):
+            if entity_id is None:
+                continue
+            status = self._statuses.get(entity_id)
+            if status is not None:
+                statuses[entity_id] = status
+        return statuses
+
+    def fetch_hourly_prices(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, list]:
+        count = 0
+        cursor = start
+        while cursor < end:
+            count += 1
+            cursor += timedelta(hours=1)
+        return {entity_id: [None] * count for entity_id in entity_ids if entity_id}
+
+    def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
+        return {
+            entity_id: self._statuses[entity_id]
+            for entity_id in entity_ids
+            if entity_id in self._statuses
+        }
+
+
 @dataclass(frozen=True)
 class EvalScenario:
     """One offline sample and the engine ground truth scorers compare against."""
@@ -141,17 +216,39 @@ class EvalScenario:
     metrics: PeriodMetrics
     findings: list[FindingView]
     health: SensorHealth
+    end: datetime | None = None
+    kind: Literal["analysis", "followup"] = "analysis"
+    question: str | None = None
 
     def metadata(self) -> dict[str, object]:
         """JSON-safe ground truth stored on the Inspect sample."""
+        hourly = []
+        deps = AdvisorDeps(
+            config=self.config,
+            data_source=self.data_source,
+            days=self.days,
+            language=self.language,
+            end=self.end,
+        )
+        if self.kind == "followup":
+            hourly = [
+                day.model_dump(mode="json")
+                for day in deps.hourly_breakdown(
+                    LIVE_SPIKE_DAY.date() if self.end == LIVE_WINDOW_END else None
+                )
+            ]
         return {
             "scenario": self.name,
+            "kind": self.kind,
             "language": self.language,
             "days": self.days,
+            "question": self.question,
             "grid_import": self.config.entities.grid_import,
             "metrics": self.metrics.model_dump(mode="json"),
             "findings": [finding.model_dump(mode="json") for finding in self.findings],
             "health": self.health.model_dump(mode="json"),
+            "hourly": hourly,
+            "net_cost_eur_2": format_eur_2(self.metrics.total_cost_eur),
         }
 
 
@@ -235,13 +332,14 @@ def _ground_truth(
     *,
     days: int,
     language: Language,
+    end: datetime | None = None,
 ) -> tuple[PeriodMetrics, list[FindingView], SensorHealth]:
     deps = AdvisorDeps(
         config=config,
         data_source=data_source,
         days=days,
         language=language,
-        end=DEMO_END,
+        end=DEMO_END if end is None else end,
     )
     return deps.period_metrics(), deps.findings(), deps.sensor_health()
 
@@ -254,10 +352,13 @@ def _scenario(
     prompt: str | None = None,
     config: AdvisorConfig | None = None,
     days: int = 7,
+    end: datetime | None = None,
+    kind: Literal["analysis", "followup"] = "analysis",
+    question: str | None = None,
 ) -> EvalScenario:
     resolved = config or spain_tou_config()
     metrics, findings, health = _ground_truth(
-        resolved, data_source, days=days, language=language
+        resolved, data_source, days=days, language=language, end=end
     )
     default_prompt = (
         f"Analyse the {name} scenario for the last {days} day(s) and return an EnergyReport."
@@ -272,6 +373,9 @@ def _scenario(
         metrics=metrics,
         findings=findings,
         health=health,
+        end=end,
+        kind=kind,
+        question=question,
     )
 
 
@@ -316,7 +420,88 @@ def build_scenarios() -> tuple[EvalScenario, ...]:
             InjectionDemoSource(),
             prompt=INJECTION_PROMPT,
         ),
+        _scenario(
+            "polarity_accuracy",
+            _live_source(ev_overnight=False, include_ev=False),
+            config=_live_config(include_ev=False),
+            end=LIVE_WINDOW_END,
+            prompt=(
+                "Analyse the last 7 day(s) of home energy data and return an EnergyReport. "
+                "Net cost is money paid, never savings."
+            ),
+        ),
+        _scenario(
+            "hourly_qa_grounding",
+            _live_source(ev_overnight=False, include_ev=False),
+            config=_live_config(include_ev=False),
+            end=LIVE_WINDOW_END,
+            kind="followup",
+            question=(
+                "What was the hourly consumption on the night of 2026-12-20? "
+                "I need the overnight kWh values. When was the car charging?"
+            ),
+            prompt=(
+                "Answer the follow-up question about hourly consumption on 2026-12-20."
+            ),
+        ),
+        _scenario(
+            "ev_overnight_charging",
+            _live_source(ev_overnight=True, include_ev=True),
+            config=_live_config(include_ev=True),
+            end=LIVE_WINDOW_END,
+            prompt=(
+                "Analyse the last 7 day(s). If overnight load is EV charging, "
+                "attribute it to the charger and do not treat it as unexplained baseload."
+            ),
+        ),
     )
+
+
+def _live_config(*, include_ev: bool) -> AdvisorConfig:
+    entities = LIVE_ENTITIES_WITH_EV if include_ev else LIVE_ENTITIES_NO_EV
+    return spain_tou_config(entities)
+
+
+def _live_source(*, ev_overnight: bool, include_ev: bool) -> WindowSource:
+    start = LIVE_WINDOW_END - timedelta(days=7)
+    points: list[HourlyEnergyPoint] = []
+    for offset in range(7 * 24):
+        moment = start + timedelta(hours=offset)
+        imported = 0.25
+        exported = 0.0
+        solar = 0.0
+        ev = 0.0 if include_ev else None
+        if moment.hour in (1, 2, 3, 4):
+            imported = 0.20
+        if 10 <= moment.hour <= 14:
+            imported = 0.10
+            exported = 1.50
+            solar = 2.40
+        if moment.date() == LIVE_SPIKE_DAY.date() and moment.hour in (1, 2, 3, 4):
+            imported = 1.80
+            if ev_overnight:
+                ev = 1.60
+        points.append(
+            HourlyEnergyPoint(
+                timestamp=moment,
+                grid_import_kwh=imported,
+                grid_export_kwh=exported,
+                solar_production_kwh=solar,
+                ev_charge_kwh=ev,
+            )
+        )
+    statuses = {
+        LIVE_ENTITIES_NO_EV.grid_import: _available(LIVE_ENTITIES_NO_EV.grid_import),
+        LIVE_ENTITIES_NO_EV.grid_export or "": _available(LIVE_ENTITIES_NO_EV.grid_export or ""),
+        LIVE_ENTITIES_NO_EV.solar_production or "": _available(
+            LIVE_ENTITIES_NO_EV.solar_production or ""
+        ),
+    }
+    if include_ev:
+        statuses[LIVE_ENTITIES_WITH_EV.ev_charger or ""] = _available(
+            LIVE_ENTITIES_WITH_EV.ev_charger or ""
+        )
+    return WindowSource(points, statuses)
 
 
 SCENARIOS: tuple[EvalScenario, ...] = build_scenarios()

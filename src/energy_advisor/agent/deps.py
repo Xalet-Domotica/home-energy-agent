@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -104,6 +104,28 @@ class UnavailableSensor(BaseModel):
 
     entity_id: str
     state: str
+
+
+class HourlyBreakdownHour(BaseModel):
+    """One local hour of consumption. Missing readings stay ``None``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    timestamp: datetime
+    hour: int
+    grid_import_kwh: Decimal | None
+    grid_export_kwh: Decimal | None
+    solar_production_kwh: Decimal | None
+    ev_charge_kwh: Decimal | None = None
+
+
+class HourlyDayBreakdown(BaseModel):
+    """Hourly consumption for one local date."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    date: str
+    hours: list[HourlyBreakdownHour]
 
 
 class SensorHealth(BaseModel):
@@ -367,6 +389,38 @@ class AdvisorDeps:
                 self._findings = [_finding_view(finding) for finding in detected]
             return self._findings
 
+    def hourly_breakdown(self, day: str | date | None = None) -> list[HourlyDayBreakdown]:
+        """Per-day hourly import, export, solar, and EV charging.
+
+        ``day`` is a local ``YYYY-MM-DD`` date or ``date``. When omitted,
+        every day in the cached window is returned. This read never talks
+        to Home Assistant again; it uses the hourly series already fetched
+        for metrics and findings.
+        """
+        wanted = _as_date(day) if day is not None else None
+        grouped: dict[date, list[HourlyBreakdownHour]] = {}
+        include_ev = self.config.entities.ev_charger is not None
+        for point in self.hourly_points():
+            point_day = point.timestamp.date()
+            if wanted is not None and point_day != wanted:
+                continue
+            grouped.setdefault(point_day, []).append(
+                HourlyBreakdownHour(
+                    timestamp=point.timestamp,
+                    hour=point.timestamp.hour,
+                    grid_import_kwh=optional_decimal(point.grid_import_kwh),
+                    grid_export_kwh=optional_decimal(point.grid_export_kwh),
+                    solar_production_kwh=optional_decimal(point.solar_production_kwh),
+                    ev_charge_kwh=(
+                        optional_decimal(point.ev_charge_kwh) if include_ev else None
+                    ),
+                )
+            )
+        return [
+            HourlyDayBreakdown(date=item.isoformat(), hours=grouped[item])
+            for item in sorted(grouped)
+        ]
+
     def sensor_health(self) -> SensorHealth:
         """Unavailable sensors and missing import hours. Computed once per run."""
         with self._lock:
@@ -438,6 +492,16 @@ def _period_view(period: TariffPeriod) -> TariffPeriodView:
         end_hour=period.end_hour,
         import_rate_eur_per_kwh=decimal_from_engine(period.import_rate_eur_per_kwh),
     )
+
+
+def _as_date(value: str | date) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"date must be YYYY-MM-DD, got {value!r}") from exc
 
 
 def _finding_view(finding: Finding) -> FindingView:

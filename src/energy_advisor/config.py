@@ -164,3 +164,41 @@ def load_config(path: Path) -> AdvisorConfig:
     if not isinstance(raw, dict):
         raise ValueError("config file must contain a YAML mapping")
     return AdvisorConfig.model_validate(raw)
+
+
+def apply_entity_overrides(
+    config: AdvisorConfig,
+    *,
+    ev_charger_entity: str | None = None,
+    battery_soc_entity: str | None = None,
+) -> AdvisorConfig:
+    """Layer optional EV charger and battery percent sensors onto a config.
+
+    Auto-discovery keeps the Energy Dashboard meters. A non-empty override
+    replaces only that role. ``ev_charger`` must be a cumulative energy
+    sensor in kWh (or Wh). ``battery_soc`` must be a 0–100 percent sensor,
+    not a charge or discharge energy meter.
+    """
+    updates: dict[str, str] = {}
+    charger = _optional_entity_id(ev_charger_entity, role="ev_charger")
+    battery = _optional_entity_id(battery_soc_entity, role="battery_soc")
+    if charger is not None:
+        updates["ev_charger"] = charger
+    if battery is not None:
+        updates["battery_soc"] = battery
+    if not updates:
+        return config
+    return config.model_copy(
+        update={"entities": config.entities.model_copy(update=updates)}
+    )
+
+
+def _optional_entity_id(value: str | None, *, role: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if "." not in cleaned or any(char.isspace() for char in cleaned):
+        raise ValueError(f"{role} must be a Home Assistant entity id such as sensor.example")
+    return cleaned

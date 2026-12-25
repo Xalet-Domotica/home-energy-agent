@@ -41,6 +41,8 @@ API keys stay masked. They are never written to the add-on log or returned by th
 | `auto_discover` | `true` | Map meters from the Energy Dashboard (`energy/get_prefs` only). |
 | `demo` | `false` | Use the built-in 7-day demo home. No Home Assistant reads. |
 | `config_path` | unset | Optional YAML under the read-only Home Assistant config mount, for example `/config/energy-advisor.yaml`. When set, auto-discovery is skipped. |
+| `ev_charger_entity` | unset | Optional cumulative kWh EV charger sensor. Layers on top of `auto_discover`. Use a `total_increasing` energy meter, not a power (W) sensor. |
+| `battery_soc_entity` | unset | Optional battery state-of-charge sensor in percent (0–100). Layers on top of `auto_discover`. Do not use a charge or discharge kWh meter. |
 | `no_llm` | `true` | Start in deterministic mode so the add-on boots before an LLM is configured. The Ingress UI can still test and apply a model later. |
 | `model` | unset | `ollama:<model>`, `openai:<model>`, or `anthropic:<model>`. |
 | `ollama_base_url` | unset | Ollama URL. Use the host LAN address, for example `http://192.168.1.10:11434/v1`, or `http://<ollama-addon-hostname>:11434/v1` when Ollama runs as another add-on. A URL without `/v1` is accepted. |
@@ -55,6 +57,8 @@ Restart the add-on after saving options if you want those values to become the n
 ## Data sources
 
 Leave `auto_discover` on when the Energy Dashboard already has a grid import meter and a price. Turn `demo` on to try the UI without live sensors. Set `config_path` only when you keep a custom advisor YAML in the Home Assistant configuration folder. That folder is mounted read-only at `/config`.
+
+The Energy Dashboard does not label an EV charger, and a battery source may list only kWh charge or discharge meters. Keep auto-discovery on and set `ev_charger_entity` to the car's cumulative energy sensor, and `battery_soc_entity` to the battery percent sensor, when you have those meters.
 
 ## Read-only guarantee
 

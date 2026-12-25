@@ -8,6 +8,12 @@ configuration:
   config_path:
     name: Config path
     description: Optional advisor YAML under the read-only Home Assistant config mount, for example /config/energy-advisor.yaml.
+  ev_charger_entity:
+    name: EV charger energy sensor
+    description: Optional cumulative kWh sensor for the EV charger. Layers on top of Energy Dashboard auto-discovery. Use a total_increasing energy meter, not a power (W) sensor.
+  battery_soc_entity:
+    name: Battery charge percent sensor
+    description: Optional battery state-of-charge sensor in percent (0-100). Layers on top of auto-discovery. Do not use a charge or discharge kWh meter.
   no_llm:
     name: Deterministic only
     description: Start without a language model. The add-on boots even before an LLM is configured.
