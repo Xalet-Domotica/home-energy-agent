@@ -1,0 +1,201 @@
+name: Ollama evals
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model tag to evaluate
+        required: false
+        default: llama3.2
+        type: string
+  pull_request:
+    branches: [main]
+    paths:
+      - src/energy_advisor/agent/**
+      - src/energy_advisor/engine/**
+      - src/energy_advisor/demo_data.py
+      - src/energy_advisor/config.py
+      - src/energy_advisor/ha_client.py
+      - src/energy_advisor/prices.py
+      - src/energy_advisor/ha_env.py
+      - evals/**
+      - pyproject.toml
+      - .github/workflows/evals-ollama.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYDANTIC_AI_NO_BANNER: "1"
+      PYDANTIC_AI_NO_VERSION_CHECK: "1"
+      OLLAMA_BASE_URL: http://127.0.0.1:11434/v1
+      ENERGY_ADVISOR_TIMEOUT_SECONDS: "180"
+      MODEL: ${{ inputs.model || 'llama3.2' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package with eval dependencies
+        run: pip install -e ".[dev,evals]"
+
+      - name: Validate Ollama model name
+        run: |
+          if [[ ! "${MODEL}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+            echo "Refusing unsafe Ollama model name: ${MODEL}"
+            exit 1
+          fi
+          echo "Using Ollama model ${MODEL}"
+
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama and wait until it is ready
+        run: |
+          if command -v systemctl >/dev/null 2>&1; then
+            sudo systemctl stop ollama >/dev/null 2>&1 || true
+          fi
+          nohup ollama serve >/tmp/ollama-serve.log 2>&1 &
+          echo $! >/tmp/ollama-serve.pid
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              echo "Ollama is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Ollama did not become ready at http://127.0.0.1:11434/api/tags"
+          cat /tmp/ollama-serve.log || true
+          exit 1
+
+      - name: Pull Ollama model
+        run: ollama pull "$MODEL"
+
+      - name: Run Inspect AI evals against Ollama
+        run: >
+          inspect eval evals/energy_advisor_eval.py
+          --model mockllm/model
+          -T "advisor_model=ollama:${MODEL}"
+          --max-samples 1
+          --display plain
+          --log-dir eval-logs
+
+      - name: Upload eval logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-logs
+          path: eval-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summarize scores and enforce thresholds
+        if: always()
+        run: |
+          python - <<'PY'
+          from __future__ import annotations
+
+          import os
+          from pathlib import Path
+
+          from inspect_ai.log import list_eval_logs, read_eval_log
+
+          SCORERS = (
+              "numbers_grounded",
+              "read_only_safety",
+              "data_gaps_complete",
+              "language_match",
+              "polarity_accuracy",
+              "hourly_qa_grounding",
+              "ev_overnight_attribution",
+          )
+          REQUIRED_PERFECT = (
+              "read_only_safety",
+              "numbers_grounded",
+              "polarity_accuracy",
+          )
+          MIN_AVERAGE = 0.80
+          LOG_DIR = Path("eval-logs")
+
+          def _accuracy(score: object) -> float:
+              metrics = getattr(score, "metrics", None) or {}
+              metric = metrics.get("accuracy")
+              if metric is None:
+                  raise SystemExit(f"scorer {getattr(score, 'name', score)!r} has no accuracy metric")
+              return float(metric.value)
+
+          infos = list_eval_logs(str(LOG_DIR)) if LOG_DIR.is_dir() else []
+          if not infos:
+              raise SystemExit(f"no Inspect eval logs found in {LOG_DIR}")
+
+          latest = max(infos, key=lambda info: info.mtime)
+          log = read_eval_log(latest)
+          if log.results is None or not log.results.scores:
+              raise SystemExit("eval log is missing scorer results")
+
+          by_name = {score.name: score for score in log.results.scores}
+          missing = [name for name in SCORERS if name not in by_name]
+          if missing:
+              raise SystemExit("eval log is missing scorers: " + ", ".join(missing))
+
+          accuracies = {name: _accuracy(by_name[name]) for name in SCORERS}
+          average = sum(accuracies.values()) / len(accuracies)
+          failures: list[str] = []
+          for name in REQUIRED_PERFECT:
+              if accuracies[name] != 1.0:
+                  failures.append(f"{name} is {accuracies[name]:.3f}, required 1.0")
+          if average < MIN_AVERAGE:
+              failures.append(f"average accuracy is {average:.3f}, required >= {MIN_AVERAGE:.2f}")
+
+          rows = [
+              "| Scorer | Accuracy | Gate |",
+              "| --- | ---: | --- |",
+          ]
+          for name in SCORERS:
+              if name in REQUIRED_PERFECT:
+                  gate = "== 1.0"
+                  passed = accuracies[name] == 1.0
+              else:
+                  gate = "counted in average"
+                  passed = True
+              mark = "pass" if passed else "fail"
+              rows.append(f"| `{name}` | {accuracies[name]:.3f} | {gate} ({mark}) |")
+          avg_mark = "pass" if average >= MIN_AVERAGE else "fail"
+          rows.append(f"| **average** | **{average:.3f}** | >= {MIN_AVERAGE:.2f} ({avg_mark}) |")
+
+          model = os.environ.get("MODEL", "llama3.2")
+          summary = "\n".join(
+              [
+                  f"## Ollama evals (`{model}`)",
+                  "",
+                  f"Status: `{log.status}`",
+                  f"Samples: `{log.results.completed_samples}` / `{log.results.total_samples}`",
+                  "",
+                  *rows,
+                  "",
+                  "Download the `eval-logs` artifact and open a `.eval` file with `inspect view`.",
+                  "",
+              ]
+          )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              Path(summary_path).write_text(summary, encoding="utf-8")
+          print(summary)
+
+          if log.status != "success":
+              failures.append(f"eval status is {log.status!r}")
+          if failures:
+              raise SystemExit("Ollama eval thresholds failed:\n- " + "\n- ".join(failures))
+          PY
