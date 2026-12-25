@@ -201,14 +201,14 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
     if isinstance(devices, list) and devices:
         notes.append(
             "Device meters on the Energy Dashboard are not treated as an EV charger. "
-            "If one of those meters is your car charger, set entities.ev_charger in a "
-            "custom advisor YAML and set config_path in Add-on Options to that file."
+            "If one of those meters is your car charger, set ev_charger_entity in "
+            "Add-on Options to that cumulative kWh sensor. Auto-discovery stays on."
         )
     else:
         notes.append(
             "The Energy Dashboard does not list an EV charger. "
-            "If you have one, set entities.ev_charger in a custom advisor YAML and "
-            "set config_path in Add-on Options to that file."
+            "If you have one, set ev_charger_entity in Add-on Options to the "
+            "cumulative kWh sensor. Auto-discovery stays on."
         )
 
     _warn_external_statistics(
@@ -513,8 +513,7 @@ def _map_battery(batteries: Sequence[Mapping[str, Any]]) -> tuple[str | None, li
             "The battery sensors on the Energy Dashboard measure energy in kWh ("
             + ", ".join(energy_ids)
             + "), not charge percent. To use a battery percentage sensor, set "
-            "entities.battery_soc in a custom advisor YAML and set config_path in "
-            "Add-on Options to that file."
+            "battery_soc_entity in Add-on Options. Auto-discovery stays on."
         )
         return None, notes
     notes.append(

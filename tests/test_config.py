@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod, load_config
+from energy_advisor.config import (
+    AdvisorConfig,
+    EntityMapping,
+    TariffConfig,
+    TariffPeriod,
+    apply_entity_overrides,
+    load_config,
+)
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
 
@@ -220,3 +227,20 @@ def test_grid_import_entity_is_required() -> None:
                 "tariff": {"kind": "flat", "import_rate_eur_per_kwh": 0.1},
             }
         )
+
+
+def test_entity_overrides_layer_on_discovered_meters() -> None:
+    config = AdvisorConfig(
+        entities=EntityMapping(grid_import="sensor.grid_import_kwh"),
+        tariff=TariffConfig(kind="flat", import_rate_eur_per_kwh=0.18),
+    )
+    updated = apply_entity_overrides(
+        config,
+        ev_charger_entity="sensor.ev_charger_kwh",
+        battery_soc_entity="sensor.battery_soc",
+    )
+    assert updated.entities.grid_import == "sensor.grid_import_kwh"
+    assert updated.entities.ev_charger == "sensor.ev_charger_kwh"
+    assert updated.entities.battery_soc == "sensor.battery_soc"
+    with pytest.raises(ValueError, match="entity id"):
+        apply_entity_overrides(config, ev_charger_entity="not an entity")

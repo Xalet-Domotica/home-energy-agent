@@ -48,8 +48,9 @@ _LABELS: dict[Language, dict[str, str]] = {
         "sensor_health": "Sensor health",
         "unavailable": "Unavailable sensors",
         "none": "None",
-        "savings": "Estimated savings",
-        "impact": "Estimated impact",
+        "savings": "Potential savings",
+        "impact": "Estimated extra cost",
+        "euro_impact": "Euro impact",
         "confidence": "Confidence",
         "evidence": "Evidence",
         "action": "Action",
@@ -82,8 +83,9 @@ _LABELS: dict[Language, dict[str, str]] = {
         "sensor_health": "Salud de sensores",
         "unavailable": "Sensores no disponibles",
         "none": "Ninguno",
-        "savings": "Ahorro estimado",
-        "impact": "Impacto estimado",
+        "savings": "Ahorro potencial",
+        "impact": "Coste extra estimado",
+        "euro_impact": "Impacto en euros",
         "confidence": "Confianza",
         "evidence": "Evidencia",
         "action": "Acción",
@@ -138,16 +140,17 @@ def format_energy_report(
         lines.append(labels["none"])
     for recommendation in report.recommendations:
         savings = _format_optional_eur(recommendation.estimated_savings_eur, labels)
+        euro_label = _recommendation_euro_label(recommendation.finding_type, labels)
         if output_format == "markdown":
             lines.append(f"- **{recommendation.title}** (`{recommendation.finding_type}`)")
             lines.append(f"  - {labels['action']}: {recommendation.action}")
-            lines.append(f"  - {labels['savings']}: {savings}")
+            lines.append(f"  - {euro_label}: {savings}")
             lines.append(f"  - {labels['confidence']}: {recommendation.confidence}")
             lines.append(f"  - {labels['evidence']}: {recommendation.evidence}")
         else:
             lines.append(f"- {recommendation.title} [{recommendation.finding_type}]")
             lines.append(f"  {labels['action']}: {recommendation.action}")
-            lines.append(f"  {labels['savings']}: {savings}")
+            lines.append(f"  {euro_label}: {savings}")
             lines.append(f"  {labels['confidence']}: {recommendation.confidence}")
             lines.append(f"  {labels['evidence']}: {recommendation.evidence}")
     lines.append("")
@@ -350,6 +353,14 @@ def _metric_lines(
         else:
             lines.append(f"{name}: {value}")
     return lines
+
+
+def _recommendation_euro_label(finding_type: str, labels: dict[str, str]) -> str:
+    if finding_type == "high_overnight_baseload":
+        return labels["impact"]
+    if finding_type.startswith("ev_"):
+        return labels["savings"]
+    return labels["euro_impact"]
 
 
 def _format_optional_eur(value: Decimal | None, labels: dict[str, str]) -> str:

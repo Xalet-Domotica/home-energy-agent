@@ -26,7 +26,7 @@ from pydantic_ai.exceptions import AgentRunError
 
 from energy_advisor.agent.advisor import run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
-from energy_advisor.config import AdvisorConfig, load_config
+from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
 from energy_advisor.discovery import DiscoveryError, DiscoveryResult, discover_from_env
 from energy_advisor.formatters import (
@@ -208,6 +208,8 @@ def run_serve(args: argparse.Namespace) -> None:
         language=args.language,
         timezone=args.timezone,
         timeout=args.timeout,
+        ev_charger_entity=args.ev_charger_entity,
+        battery_soc_entity=args.battery_soc_entity,
     )
     run_server(settings, host=args.host, port=args.port)
 
@@ -325,16 +327,18 @@ def _load_run_config(args: argparse.Namespace) -> AdvisorConfig:
         if result.config is None:
             details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
             raise CliError(f"could not build a config from Energy Dashboard prefs: {details}")
-        return result.config
+        return _apply_cli_overrides(result.config, args)
     if args.config is None:
-        return demo_advisor_config()
-    path = args.config
-    if not path.is_file():
-        raise CliError(f"config file not found: {path}")
-    try:
-        return load_config(path)
-    except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
-        raise CliError(f"invalid config {path}: {_public_error(exc)}") from exc
+        config = demo_advisor_config()
+    else:
+        path = args.config
+        if not path.is_file():
+            raise CliError(f"config file not found: {path}")
+        try:
+            config = load_config(path)
+        except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
+            raise CliError(f"invalid config {path}: {_public_error(exc)}") from exc
+    return _apply_cli_overrides(config, args)
 
 
 def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
@@ -353,6 +357,20 @@ def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
         "--auto-discover",
         action="store_true",
         help="Read Energy Dashboard prefs from Home Assistant instead of a YAML file.",
+    )
+    parser.add_argument(
+        "--ev-charger-entity",
+        help=(
+            "Optional cumulative kWh EV charger sensor. Layers on top of "
+            "--auto-discover or a YAML config."
+        ),
+    )
+    parser.add_argument(
+        "--battery-soc-entity",
+        help=(
+            "Optional battery state-of-charge sensor in percent. Layers on top of "
+            "--auto-discover or a YAML config."
+        ),
     )
 
 
@@ -378,6 +396,17 @@ def _add_advisor_arguments(parser: argparse.ArgumentParser) -> None:
         type=_positive_float,
         help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
     )
+
+
+def _apply_cli_overrides(config: AdvisorConfig, args: argparse.Namespace) -> AdvisorConfig:
+    try:
+        return apply_entity_overrides(
+            config,
+            ev_charger_entity=getattr(args, "ev_charger_entity", None),
+            battery_soc_entity=getattr(args, "battery_soc_entity", None),
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), EXIT_USAGE) from exc
 
 
 def _validate_source_selection(args: argparse.Namespace) -> bool:

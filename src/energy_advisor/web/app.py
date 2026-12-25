@@ -36,7 +36,7 @@ from energy_advisor.agent.advisor import run_analysis
 from energy_advisor.agent.deps import AdvisorDeps, decimal_from_engine, optional_decimal
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
-from energy_advisor.config import AdvisorConfig, load_config
+from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
 from energy_advisor.discovery import DiscoveryError, discover_from_env
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
@@ -143,6 +143,8 @@ class ServeSettings:
     timezone: str | None = None
     timeout: float | None = None
     days: int = 7
+    ev_charger_entity: str | None = None
+    battery_soc_entity: str | None = None
     source_factory: SourceFactory | None = None
 
 
@@ -479,16 +481,26 @@ def load_runtime_config(
         if result.config is None:
             details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
             raise ValueError(f"could not build a config from Energy Dashboard prefs: {details}")
-        return result.config, result.warnings, result.notes
+        config = _apply_settings_overrides(result.config, settings)
+        return config, result.warnings, result.notes
     if settings.config_path is None:
-        return demo_advisor_config(), (), ()
+        return _apply_settings_overrides(demo_advisor_config(), settings), (), ()
     path = settings.config_path
     if not path.is_file():
         raise ValueError(f"config file not found: {path}")
     try:
-        return load_config(path), (), ()
+        config = load_config(path)
     except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
         raise ValueError(f"invalid config {path}: {public_error(exc)}") from exc
+    return _apply_settings_overrides(config, settings), (), ()
+
+
+def _apply_settings_overrides(config: AdvisorConfig, settings: ServeSettings) -> AdvisorConfig:
+    return apply_entity_overrides(
+        config,
+        ev_charger_entity=settings.ev_charger_entity,
+        battery_soc_entity=settings.battery_soc_entity,
+    )
 
 
 def open_source(settings: ServeSettings) -> EnergyDataSource:

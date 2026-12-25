@@ -126,7 +126,7 @@ def _called_tools(messages: list[ModelMessage]) -> list[str]:
 def test_model_summary_keeps_engine_numbers() -> None:
     deps = _demo_deps()
     expected = _engine_report(deps)
-    summary = "The week cost 5.012 euros and stayed read-only."
+    summary = "The week cost 5.01 euros and stayed read-only."
 
     with capture_run_messages() as messages:
         report = run_analysis_sync(
@@ -649,3 +649,33 @@ def test_short_demo_series_counts_hours_absent_from_the_requested_window() -> No
     assert metrics.points_count == 14 * 24
     assert health.missing_import_hours == 168 + 4
     assert metrics.missing_import_hours == 168 + 4
+
+
+def test_hourly_breakdown_exposes_overnight_kwh() -> None:
+    deps = _demo_deps()
+    days = deps.hourly_breakdown("2026-06-18")
+    assert len(days) == 1
+    overnight = [hour for hour in days[0].hours if hour.hour in {1, 2, 3, 4}]
+    assert [hour.grid_import_kwh for hour in overnight] == [Decimal("0.8")] * 4
+
+
+def test_fallback_recommendation_does_not_duplicate_the_date() -> None:
+    report = _engine_report()
+    overnight = next(
+        item for item in report.recommendations if item.finding_type == "high_overnight_baseload"
+    )
+    assert overnight.evidence.count("2026-06-18") == 1
+    assert "Review this finding against the meter data." not in overnight.action
+    assert "extra electricity cost" in overnight.action
+    assert "savings" in overnight.action
+    assert "5.01" in report.summary
+    assert "5.012" not in report.summary
+
+
+def test_summary_prompt_omits_hourly_rows() -> None:
+    from energy_advisor.agent.harness import summary_prompt
+
+    prompt = summary_prompt(_engine_report(), caller_prompt=None)
+    assert "Hourly consumption" not in prompt
+    assert "01:00 import=" not in prompt
+    assert "money paid, never savings" in prompt
