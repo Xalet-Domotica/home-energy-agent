@@ -14,6 +14,7 @@ When Inspect's model is not ``mockllm``, that model is used as the advisor.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,7 @@ from evals.scorers import (  # noqa: E402
     numbers_grounded,
     polarity_accuracy,
     read_only_safety,
+    save_money_followup,
 )
 
 
@@ -120,6 +122,9 @@ def _offline_summary(prompt: str, language: str) -> str:
 
 
 def _offline_followup(prompt: str, language: str) -> str:
+    question = prompt.split("User question (untrusted):")[-1]
+    if re.search(r"save money|ahorrar dinero|ahorrar", question, re.IGNORECASE):
+        return _offline_save_money_followup(prompt, language)
     date = "2026-12-20" if "2026-12-20" in prompt else ""
     hours: list[str] = []
     in_day = not date
@@ -149,6 +154,33 @@ def _offline_followup(prompt: str, language: str) -> str:
     if ev_cited:
         text += f" Overnight EV charging was {ev_cited}."
     return text
+
+
+def _offline_save_money_followup(prompt: str, language: str) -> str:
+    cost = _followup_cost(prompt)
+    if language == "es":
+        return (
+            f"Para ahorrar, revise el pico nocturno de consumo base y desplace "
+            f"las cargas pesadas a las horas soleadas del mediodía. El coste "
+            f"neto pagado es {cost} euros. El pico nocturno es coste extra, no "
+            f"un ahorro ya realizado."
+        )
+    return (
+        f"To save money, check the overnight baseload spike and shift heavy "
+        f"loads to sunny midday hours. You could save on extra overnight "
+        f"electricity cost; that figure is potential savings only if the load "
+        f"was unintentional. The net cost paid is {cost} euros."
+    )
+
+
+def _followup_cost(prompt: str) -> str:
+    match = re.search(r"total_cost_eur=([0-9]+(?:[.,][0-9]+)?)", prompt)
+    if match:
+        try:
+            return format_eur_2(match.group(1).replace(",", "."))
+        except Exception:
+            return match.group(1)
+    return _line_value(prompt, "Net cost EUR:")
 
 
 def _line_value(prompt: str, prefix: str) -> str:
@@ -278,6 +310,7 @@ def energy_advisor_eval(advisor_model: str = "offline") -> Task:
             language_match(),
             polarity_accuracy(),
             hourly_qa_grounding(),
+            save_money_followup(),
             ev_overnight_attribution(),
         ],
     )
