@@ -159,7 +159,7 @@ def public_options_summary(options: Mapping[str, Any]) -> str:
     language = str(options.get("language") or "en").strip() or "en"
     model = _optional_text(options.get("model")) or ""
     return (
-        f"starting Home Energy Advisor add-on source={source} "
+        f"starting Xalet Energy add-on source={source} "
         f"no_llm={str(no_llm).lower()} language={language} model={model or '-'}"
     )
 

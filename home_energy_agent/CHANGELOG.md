@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+
+- Rename the add-on, repository, Ingress panel, and web UI display name to **Xalet Energy**. The add-on slug stays `home_energy_agent`, the image stays `ghcr.io/xalet-domotica/home-energy-agent`, and existing installs upgrade in place.
+- Keep the Python package `energy_advisor` and the `energy-advisor` CLI unchanged.
+- Record a Discovery note in demo mode so the Ingress panel can show that Energy Dashboard discovery did not run.
+
 ## 0.3.5
 
 - Raise the Home Assistant discovery WebSocket frame limit to 32 MiB so `config/entity_registry/list` can succeed on instances with hundreds of entities.
