@@ -38,7 +38,11 @@ from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
-from energy_advisor.discovery import DiscoveryError, discover_from_env
+from energy_advisor.discovery import (
+    DiscoveryError,
+    discover_from_env,
+    notes_after_entity_overrides,
+)
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
 from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
@@ -482,7 +486,12 @@ def load_runtime_config(
             details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
             raise ValueError(f"could not build a config from Energy Dashboard prefs: {details}")
         config = _apply_settings_overrides(result.config, settings)
-        return config, result.warnings, result.notes
+        notes = notes_after_entity_overrides(
+            result.notes,
+            ev_charger_entity=settings.ev_charger_entity,
+            battery_soc_entity=settings.battery_soc_entity,
+        )
+        return config, result.warnings, notes
     if settings.config_path is None:
         return _apply_settings_overrides(demo_advisor_config(), settings), (), ()
     path = settings.config_path

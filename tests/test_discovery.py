@@ -13,6 +13,7 @@ from energy_advisor.discovery import (
     _command,
     discover_energy_dashboard,
     map_energy_prefs,
+    notes_after_entity_overrides,
     websocket_url,
 )
 
@@ -952,6 +953,19 @@ def test_explicit_overrides_take_precedence_over_auto_detected_sensors() -> None
     assert overridden.entities.battery_soc == "sensor.manual_battery_soc"
     assert overridden.entities.grid_import == "sensor.grid_import_kwh"
 
+    notes = notes_after_entity_overrides(
+        result.notes,
+        ev_charger_entity="sensor.manual_ev_kwh",
+        battery_soc_entity="sensor.manual_battery_soc",
+    )
+    joined = " ".join(notes)
+    assert "Battery charge percent is taken from sensor.manual_battery_soc." in notes
+    assert "EV charger energy meter is taken from sensor.manual_ev_kwh." in notes
+    assert "Auto-detected battery charge percent sensor" not in joined
+    assert "Auto-detected EV charger energy meter" not in joined
+    assert "sensor.batteries_state_of_charge" not in joined
+    assert "sensor.scharger_total_energy" not in joined
+
 
 def test_mutating_websocket_commands_are_refused() -> None:
     socket = FakeSocket([])
@@ -1018,3 +1032,193 @@ def test_http_states_enrichment_uses_read_only_get() -> None:
     assert result.config.entities.battery_soc == "sensor.batteries_state_of_charge"
     assert seen and all(request.method == "GET" for request in seen)
     assert "secret-token" not in result.yaml_text
+
+
+def test_entity_registry_failure_skips_ev_detection_when_states_exist() -> None:
+    result, _ = _discover(
+        GRID_ONLY_PREFS,
+        entity_error=True,
+        device_error=True,
+        states=[
+            _state(
+                "sensor.fsp_ne_188219516_total_energy",
+                "1842.3",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Total energy",
+            ),
+            _state(
+                "sensor.fsp_ne_188219516_energy_charged",
+                "12.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Energy charged",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.grid_import == "sensor.grid_import_kwh"
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "Multiple EV charger energy meters were found" not in notes
+    assert "Auto-detected EV charger energy meter" not in notes
+
+
+def test_dashboard_session_meter_keeps_charger_when_another_charger_exists() -> None:
+    prefs = {
+        **GRID_ONLY_PREFS,
+        "device_consumption": [
+            {"stat_consumption": "sensor.scharger_energy_charged"},
+            {"stat_consumption": "sensor.wallbox_added_energy"},
+        ],
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.scharger_total_energy",
+                device_id=HUAWEI_CHARGER_DEVICE,
+                platform="huawei_solar",
+                unique_id="total_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.scharger_energy_charged",
+                device_id=HUAWEI_CHARGER_DEVICE,
+                platform="huawei_solar",
+                unique_id="energy_charged",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+            _entity(
+                "sensor.wallbox_added_energy",
+                device_id=WALLBOX_DEVICE,
+                platform="wallbox",
+                unique_id="added_energy",
+                original_device_class="energy",
+                unit="kWh",
+            ),
+        ],
+        devices=[
+            _device(
+                HUAWEI_CHARGER_DEVICE,
+                name="SCharger",
+                manufacturer="Huawei",
+                model="SCharger-7KS-S0",
+            ),
+            _device(WALLBOX_DEVICE, name="Wallbox", manufacturer="Wallbox", model="Pulsar"),
+        ],
+        states=[
+            _state(
+                "sensor.scharger_total_energy",
+                "1842.3",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Total energy",
+            ),
+            _state(
+                "sensor.scharger_energy_charged",
+                "12.4",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="SCharger Energy charged",
+            ),
+            _state(
+                "sensor.wallbox_added_energy",
+                "640.0",
+                device_class="energy",
+                unit="kWh",
+                state_class="total_increasing",
+                friendly_name="Wallbox Added energy",
+            ),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.ev_charger is None
+    notes = " ".join(result.notes)
+    assert "sensor.scharger_total_energy" in notes
+    assert "sensor.wallbox_added_energy" in notes
+    assert "ev_charger_entity" in notes
+    assert "Auto-detected EV charger" not in notes
+
+
+def test_two_batteries_use_the_first_battery_source_soc() -> None:
+    prefs = {
+        "energy_sources": [
+            *GRID_ONLY_PREFS["energy_sources"],
+            {
+                "type": "battery",
+                "stat_energy_from": "sensor.battery_a_discharge_kwh",
+                "stat_energy_to": "sensor.battery_a_charge_kwh",
+            },
+            {
+                "type": "battery",
+                "stat_energy_from": "sensor.battery_b_discharge_kwh",
+                "stat_energy_to": "sensor.battery_b_charge_kwh",
+            },
+        ]
+    }
+    result, _ = _discover(
+        prefs,
+        entities=[
+            _entity(
+                "sensor.battery_a_charge_kwh",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="a_charge",
+            ),
+            _entity(
+                "sensor.battery_a_discharge_kwh",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="a_discharge",
+            ),
+            _entity(
+                "sensor.zzz_state_of_charge",
+                device_id="battery-a",
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+            _entity(
+                "sensor.battery_b_charge_kwh",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="b_charge",
+            ),
+            _entity(
+                "sensor.battery_b_discharge_kwh",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="b_discharge",
+            ),
+            _entity(
+                "sensor.aaa_state_of_charge",
+                device_id="battery-b",
+                platform="huawei_solar",
+                unique_id="state_of_charge",
+                original_device_class="battery",
+                unit="%",
+            ),
+        ],
+        devices=[
+            _device("battery-a", name="Battery A", manufacturer="Huawei", model="LUNA2000"),
+            _device("battery-b", name="Battery B", manufacturer="Huawei", model="LUNA2000"),
+        ],
+        states=[
+            _state("sensor.zzz_state_of_charge", "61", device_class="battery", unit="%"),
+            _state("sensor.aaa_state_of_charge", "44", device_class="battery", unit="%"),
+        ],
+    )
+    assert result.config is not None
+    assert result.config.entities.battery_soc == "sensor.zzz_state_of_charge"
+    assert any(
+        note == "Auto-detected battery charge percent sensor: sensor.zzz_state_of_charge."
+        for note in result.notes
+    )

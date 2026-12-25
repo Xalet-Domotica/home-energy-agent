@@ -16,6 +16,7 @@ import json
 import math
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -28,7 +29,13 @@ from energy_advisor.agent.advisor import run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
-from energy_advisor.discovery import DiscoveryError, DiscoveryResult, discover_from_env
+from energy_advisor.discovery import (
+    DiscoveryError,
+    DiscoveryResult,
+    config_to_yaml,
+    discover_from_env,
+    notes_after_entity_overrides,
+)
 from energy_advisor.formatters import (
     DeterministicResult,
     Language,
@@ -323,6 +330,7 @@ def _load_run_config(args: argparse.Namespace) -> AdvisorConfig:
             result = discover_from_env()
         except ValueError as exc:
             raise CliError(str(exc)) from exc
+        result = _discovery_with_override_notes(result, args)
         _emit_discovery_messages(result)
         if result.config is None:
             details = "; ".join(result.warnings) or "Energy Dashboard prefs are incomplete"
@@ -396,6 +404,24 @@ def _add_advisor_arguments(parser: argparse.ArgumentParser) -> None:
         type=_positive_float,
         help="LLM HTTP timeout in seconds. Falls back to ENERGY_ADVISOR_TIMEOUT_SECONDS.",
     )
+
+
+def _discovery_with_override_notes(
+    result: DiscoveryResult,
+    args: argparse.Namespace,
+) -> DiscoveryResult:
+    notes = notes_after_entity_overrides(
+        result.notes,
+        ev_charger_entity=getattr(args, "ev_charger_entity", None),
+        battery_soc_entity=getattr(args, "battery_soc_entity", None),
+    )
+    if notes == result.notes:
+        return result
+    yaml_text = result.yaml_text
+    if result.config is not None:
+        config = _apply_cli_overrides(result.config, args)
+        yaml_text = config_to_yaml(config, warnings=result.warnings, notes=notes)
+    return replace(result, notes=notes, yaml_text=yaml_text)
 
 
 def _apply_cli_overrides(config: AdvisorConfig, args: argparse.Namespace) -> AdvisorConfig:

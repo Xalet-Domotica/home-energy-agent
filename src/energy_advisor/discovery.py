@@ -417,7 +417,7 @@ def enrich_discovery(
             notes = _drop_notes(notes, "battery_soc_entity", "measure energy in kWh")
             notes.append(f"Auto-detected battery charge percent sensor: {detected_soc}.")
 
-    if ev_charger is None and state_map:
+    if ev_charger is None and entity_map and state_map:
         chosen, candidates = _detect_ev_charger(
             result.raw_prefs,
             entity_map,
@@ -458,6 +458,37 @@ def enrich_discovery(
         notes=tuple(notes),
         yaml_text=config_to_yaml(config, warnings=result.warnings, notes=notes),
     )
+
+
+def notes_after_entity_overrides(
+    notes: Sequence[str],
+    *,
+    ev_charger_entity: str | None = None,
+    battery_soc_entity: str | None = None,
+) -> tuple[str, ...]:
+    """Rewrite discovery notes so they name the sensors actually in use."""
+    rewritten = list(notes)
+    charger = _text(ev_charger_entity)
+    battery = _text(battery_soc_entity)
+    if battery:
+        rewritten = _drop_notes(
+            rewritten,
+            "battery_soc_entity",
+            "measure energy in kWh",
+            "Auto-detected battery charge percent sensor",
+            "Battery charge percent is taken from",
+        )
+        rewritten.append(f"Battery charge percent is taken from {battery}.")
+    if charger:
+        rewritten = _drop_notes(
+            rewritten,
+            "EV charger",
+            "ev_charger_entity",
+            "Auto-detected EV charger energy meter",
+            "Multiple EV charger energy meters",
+        )
+        rewritten.append(f"EV charger energy meter is taken from {charger}.")
+    return tuple(rewritten)
 
 
 def config_to_yaml(
@@ -823,7 +854,7 @@ def _detect_battery_soc(
     entity_map: Mapping[str, Mapping[str, Any]],
     state_map: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
-    energy_ids = _prefs_battery_energy_ids(prefs)
+    energy_ids = _first_battery_energy_ids(prefs)
     if not energy_ids:
         return None
     device_ids: list[str] = []
@@ -901,7 +932,8 @@ def _detect_ev_charger(
     for items in grouped.values():
         items.sort(key=lambda item: (-item[0], item[1]))
         score, entity_id = items[0]
-        chosen_per_device.append((score, entity_id, entity_id in dashboard_ids))
+        on_dashboard = any(candidate_id in dashboard_ids for _, candidate_id in items)
+        chosen_per_device.append((score, entity_id, on_dashboard))
 
     if not chosen_per_device:
         return None, ()
@@ -961,14 +993,16 @@ def _looks_like_ev_charger(haystack: str) -> bool:
     return any(token in lowered for token in _EV_PATTERNS)
 
 
-def _prefs_battery_energy_ids(prefs: Mapping[str, Any]) -> list[str]:
+def _first_battery_energy_ids(prefs: Mapping[str, Any]) -> list[str]:
     sources = prefs.get("energy_sources")
     if not isinstance(sources, list):
         return []
-    batteries = [
-        item for item in sources if isinstance(item, dict) and item.get("type") == "battery"
-    ]
-    return _battery_energy_ids(batteries)
+    for item in sources:
+        if isinstance(item, dict) and item.get("type") == "battery":
+            energy_ids = _battery_energy_ids((item,))
+            if energy_ids:
+                return energy_ids
+    return []
 
 
 def _battery_energy_ids(batteries: Sequence[Mapping[str, Any]]) -> list[str]:

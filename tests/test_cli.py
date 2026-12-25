@@ -568,6 +568,89 @@ def test_auto_discover_runs_live_analysis(
     assert "test-token" not in captured.err
 
 
+def test_auto_discover_override_notes_name_the_sensors_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
+    from energy_advisor.discovery import DiscoveryResult
+
+    config = AdvisorConfig(
+        entities=EntityMapping(
+            grid_import="sensor.grid_import_kwh",
+            battery_soc="sensor.batteries_state_of_charge",
+            ev_charger="sensor.scharger_total_energy",
+        ),
+        tariff=TariffConfig(
+            kind="sensor",
+            import_price_entity="sensor.electricity_price",
+            export_compensation_eur_per_kwh=0.05,
+        ),
+    )
+    monkeypatch.setattr(
+        "energy_advisor.cli.discover_from_env",
+        lambda: DiscoveryResult(
+            config=config,
+            yaml_text="unused",
+            notes=(
+                "Auto-detected battery charge percent sensor: sensor.batteries_state_of_charge.",
+                "Multiple EV charger energy meters were found: "
+                "sensor.scharger_total_energy, sensor.wallbox_added_energy. "
+                "Set ev_charger_entity in Add-on Options to the meter you want. "
+                "Auto-discovery stays on.",
+            ),
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/states/"):
+            entity_id = request.url.path.rsplit("/", 1)[-1]
+            unit = "EUR/kWh" if "price" in entity_id else ("%" if "soc" in entity_id else "kWh")
+            state = "0.18" if "price" in entity_id else ("55" if "soc" in entity_id else "10.0")
+            return httpx.Response(
+                200,
+                json={
+                    "entity_id": entity_id,
+                    "state": state,
+                    "last_updated": "2026-06-22T00:00:00+00:00",
+                    "attributes": {"unit_of_measurement": unit},
+                },
+            )
+        if request.url.path.startswith("/api/history/period/"):
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    client = HomeAssistantClient(
+        "http://ha.local:8123",
+        "test-token",
+        httpx.MockTransport(handler),
+    )
+    monkeypatch.setattr(HomeAssistantClient, "from_env", classmethod(lambda cls: client))
+    code = main(
+        [
+            "analyze",
+            "--auto-discover",
+            "--no-llm",
+            "--days",
+            "1",
+            "--timezone",
+            "Europe/Madrid",
+            "--battery-soc-entity",
+            "sensor.manual_battery_soc",
+            "--ev-charger-entity",
+            "sensor.manual_ev_kwh",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Battery charge percent is taken from sensor.manual_battery_soc." in captured.err
+    assert "EV charger energy meter is taken from sensor.manual_ev_kwh." in captured.err
+    assert "Auto-detected battery charge percent sensor" not in captured.err
+    assert "Multiple EV charger energy meters were found" not in captured.err
+    assert "sensor.batteries_state_of_charge" not in captured.err
+    assert "sensor.scharger_total_energy" not in captured.err
+
+
 def test_sensor_tariff_live_path_records_missing_prices(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
