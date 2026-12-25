@@ -1,7 +1,7 @@
 configuration:
   auto_discover:
     name: Auto-discover Energy Dashboard
-    description: Map grid, solar, battery, and price sensors from the Energy Dashboard.
+    description: Map grid, solar, battery, and price sensors from the Energy Dashboard, then look up battery percent and EV charger meters.
   demo:
     name: Demo mode
     description: Use the built-in 7-day demo home instead of live Home Assistant data.
