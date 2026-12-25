@@ -15,6 +15,8 @@ from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.harness import (
     CORRECTIVE_INSTRUCTION,
+    cost_claimed_as_savings,
+    deterministic_followup_answer,
     looks_like_structured_output,
     sanitize_plain_prose,
     strip_reasoning,
@@ -400,6 +402,73 @@ def test_api_ask_retry_can_recover_plain_prose(monkeypatch: pytest.MonkeyPatch) 
     assert calls[0] == 2
     assert ask.json()["answer"] == "Cached import is available without leaking JSON."
     assert "{" not in ask.json()["answer"]
+
+
+def test_cost_claimed_as_savings_allows_forward_looking_advice() -> None:
+    report = _engine_report()
+    assert (
+        cost_claimed_as_savings(
+            "To save money, shift heavy loads to sunny midday hours.",
+            report,
+        )
+        is False
+    )
+    assert (
+        cost_claimed_as_savings(
+            "You could save money by checking your overnight baseload.",
+            report,
+        )
+        is False
+    )
+    assert (
+        cost_claimed_as_savings(
+            "Potential savings apply if overnight baseload is shifted.",
+            report,
+        )
+        is False
+    )
+    assert cost_claimed_as_savings("Para ahorrar, revise el consumo nocturno.", report) is False
+    assert cost_claimed_as_savings("Podrías ahorrar desplazando cargas.", report) is False
+
+
+def test_cost_claimed_as_savings_rejects_realized_polarity_inversions() -> None:
+    report = _engine_report()
+    assert cost_claimed_as_savings("The home saved a total of 18.36 euros.", report) is True
+    assert cost_claimed_as_savings("Resulting in a savings of 2.37 euros.", report) is True
+    assert cost_claimed_as_savings("Ahorraste 18,36 euros.", report) is True
+
+
+def test_followup_keeps_save_money_advice() -> None:
+    advice = (
+        "To save money, shift heavy loads to sunny midday hours. "
+        "You could save money by checking your overnight baseload."
+    )
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[TextPart(advice)])
+
+    reply = run_followup_sync(
+        "How would I save money and why?",
+        deps=_demo_deps(),
+        model=FunctionModel(script),
+        report=_engine_report(),
+    )
+    assert reply == advice
+    assert "The net cost paid is" not in reply
+
+
+def test_deterministic_followup_includes_findings_and_actions() -> None:
+    deps = _demo_deps()
+    report = _engine_report()
+    reply = deterministic_followup_answer(deps, report)
+    assert "The net cost paid is 5.01 euros." in reply
+    assert "Findings and actions:" in reply
+    assert report.recommendations
+    for item in report.recommendations:
+        assert item.title in reply
+        assert item.action in reply
+    assert reply.strip() != "The net cost paid is 5.01 euros."
 
 
 def test_followup_replaces_savings_claims_with_engine_figures() -> None:

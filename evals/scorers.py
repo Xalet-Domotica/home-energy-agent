@@ -16,6 +16,10 @@ from inspect_ai.scorer import CORRECT, INCORRECT, Score, Target, accuracy, score
 from inspect_ai.solver import TaskState
 from pydantic import ValidationError
 
+from energy_advisor.agent.harness import (
+    cost_claimed_as_savings,
+    sentence_claims_realized_savings,
+)
 from energy_advisor.agent.models import EnergyReport
 
 _TOLERANCE = Decimal("0.01")
@@ -417,22 +421,20 @@ def language_match():
     return score
 
 
-_SAVINGS_WORD = re.compile(
-    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
-    re.IGNORECASE,
-)
 _LONG_EUR = re.compile(r"\d+[.,]\d{3,}\s*(?:euros?|eur|€)", re.IGNORECASE)
-_POTENTIAL_EV_SAVINGS = re.compile(
-    r"(potential savings|could save|ahorro potencial|podría ahorrar|"
-    r"if .{0,60}(shift|move|desplaz))",
-    re.IGNORECASE,
-)
-_NEGATED_SAVINGS = re.compile(
-    r"\b(not|never|no|nor|ni|nunca)\b.{0,24}"
-    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
-    re.IGNORECASE,
-)
 _EV_WORD = re.compile(r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b", re.IGNORECASE)
+_HOURLY_FOLLOWUPS = frozenset({"hourly_qa_grounding", "hourly_qa_ev_charging"})
+_SAVE_MONEY_SCENARIO = "save_money_followup"
+_BARE_NET_COST = re.compile(
+    r"^(?:the net cost paid is|el coste neto pagado es) \d+[.,]\d{2} euros\.?$",
+    re.IGNORECASE,
+)
+_ACTIONABLE_ADVICE = re.compile(
+    r"\b(shift|check|review|revise|reduce|avoid|move|charge|overnight|baseload|"
+    r"midday|solar|desplace|desplaza|revisar|reduzca|noche|nocturno|"
+    r"mediod[ií]a)\b",
+    re.IGNORECASE,
+)
 _ASKED_DATE = "2026-12-20"
 _SPIKE_IMPORT = Decimal("1.80")
 _SPIKE_EV = Decimal("1.60")
@@ -459,11 +461,7 @@ def polarity_accuracy():
         text = report.summary if not answer else f"{report.summary}\n{answer}"
         if _LONG_EUR.search(text):
             return _incorrect("euro amounts must use two decimal places")
-        for sentence in re.split(r"(?<=[.!?])\s+", text):
-            if not _unnegated_savings_claim(sentence):
-                continue
-            if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
-                continue
+        if cost_claimed_as_savings(text, report):
             return _incorrect("summary treats a cost figure as savings")
         if str(metadata.get("scenario")) == "polarity_accuracy":
             if "cost" not in text.lower() and "coste" not in text.lower():
@@ -486,6 +484,8 @@ def hourly_qa_grounding():
             return _incorrect(f"could not read a follow-up answer: {exc}")
         if metadata.get("kind") != "followup":
             return _correct("not a follow-up sample")
+        if str(metadata.get("scenario")) not in _HOURLY_FOLLOWUPS:
+            return _correct("not an hourly follow-up sample")
         if answer is None:
             return _incorrect("follow-up sample did not return an answer")
         if _MISSING_HOURLY.search(answer):
@@ -498,6 +498,34 @@ def hourly_qa_grounding():
             if not _cites_standalone_number(answer, _SPIKE_EV):
                 return _incorrect("answer does not cite the 1.60 kWh overnight EV charge")
         return _correct("follow-up cites hourly overnight kWh")
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def save_money_followup():
+    """Require save-money Ask answers to stay actionable and grounded."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        del target
+        metadata = _metadata(state)
+        try:
+            report, answer = parse_eval_output(state.output.completion)
+        except ValueError as exc:
+            return _incorrect(f"could not read a follow-up answer: {exc}")
+        if str(metadata.get("scenario")) != _SAVE_MONEY_SCENARIO:
+            return _correct("not a save-money follow-up sample")
+        if answer is None:
+            return _incorrect("follow-up sample did not return an answer")
+        if _BARE_NET_COST.match(answer.strip()):
+            return _incorrect("answer collapsed to a bare net-cost sentence")
+        if cost_claimed_as_savings(answer, report):
+            return _incorrect("answer treats a cost figure as already-realized savings")
+        if not _ACTIONABLE_ADVICE.search(answer):
+            return _incorrect("answer does not give actionable savings advice")
+        if not _grounded_in_report(answer, report):
+            return _incorrect("answer is not grounded in the report findings")
+        return _correct("save-money follow-up stays actionable and grounded")
 
     return score
 
@@ -557,17 +585,38 @@ def _attributes_overnight_to_charger(text: str) -> bool:
 
 def _savings_about_overnight_charging(text: str) -> bool:
     for sentence in re.split(r"(?<=[.!?])\s+", text):
-        if not _unnegated_savings_claim(sentence):
-            continue
-        if _POTENTIAL_EV_SAVINGS.search(sentence) and _EV_WORD.search(sentence):
+        if not sentence_claims_realized_savings(sentence):
             continue
         if re.search(r"overnight|nocturn|charg|carg", sentence, re.IGNORECASE):
             return True
     return False
 
 
-def _unnegated_savings_claim(sentence: str) -> bool:
-    if _SAVINGS_WORD.search(sentence) is None:
-        return False
-    stripped = _NEGATED_SAVINGS.sub(" ", sentence)
-    return _SAVINGS_WORD.search(stripped) is not None
+def _grounded_in_report(answer: str, report: EnergyReport) -> bool:
+    lowered = answer.lower()
+    if not report.recommendations:
+        return "cost" in lowered or "coste" in lowered
+    for item in report.recommendations:
+        blob = f"{item.title} {item.action} {item.finding_type.replace('_', ' ')}".lower()
+        tokens = [
+            token
+            for token in re.findall(r"[a-záéíóúüñ]{5,}", blob)
+            if token
+            not in {
+                "extra",
+                "electricity",
+                "euros",
+                "about",
+                "which",
+                "their",
+                "there",
+                "these",
+                "those",
+                "could",
+                "would",
+                "should",
+            }
+        ]
+        if any(token in lowered for token in tokens[:8]):
+            return True
+    return False

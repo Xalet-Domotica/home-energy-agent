@@ -69,17 +69,45 @@ HOURLY_RULE = (
 _DATE_IN_TEXT = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _OVERNIGHT_HOURS = frozenset({1, 2, 3, 4})
 _SAVINGS_WORD = re.compile(
-    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
+    r"\b(saved|saving|savings|save|ahorr(?:o|os|ado|ada|aron|ar|aste|asteis)?)\b",
     re.IGNORECASE,
 )
-_POTENTIAL_EV_SAVINGS = re.compile(
-    r"(potential savings|could save|ahorro potencial|podría ahorrar|"
-    r"if .{0,60}(shift|move|desplaz))",
+_FORWARD_LOOKING_SAVINGS = re.compile(
+    r"(?:"
+    r"\bto save\b|"
+    r"\b(?:can|could|would|will|might|may)\s+save\b|"
+    r"\bhelp(?:s|ed)?\s+(?:you\s+|the home\s+)?save\b|"
+    r"\bpotential savings\b|"
+    r"\bpara ahorrar\b|"
+    r"\bpodr[ií]as ahorrar\b|"
+    r"\bpuedes ahorrar\b|"
+    r"\bpodr[ií]a ahorrar\b|"
+    r"\bahorro potencial\b|"
+    r"\bif\b.{0,60}\b(?:shift|move|desplaz)"
+    r")",
+    re.IGNORECASE,
+)
+_REALIZED_SAVINGS = re.compile(
+    r"(?:"
+    r"\b(?:already\s+)?saved\b|"
+    r"\bsavings of\b|"
+    r"\b(?:a|the)\s+savings\b|"
+    r"\bin savings\b|"
+    r"\bas savings\b|"
+    r"\bresult(?:ed|ing) in (?:a )?savings\b|"
+    r"\bahorraste\b|"
+    r"\bahorr[oó]\b|"
+    r"\bahorraron\b|"
+    r"\bahorrad[oa]s?\b|"
+    r"\b(?:un |el )?ahorro de\b|"
+    r"\bahorros de\b|"
+    r"\bresult[oó] en un ahorro\b"
+    r")",
     re.IGNORECASE,
 )
 _NEGATED_SAVINGS = re.compile(
     r"\b(not|never|no|nor|ni|nunca)\b.{0,24}"
-    r"\b(saved|saving|savings|ahorr(?:o|os|ado|ada|aron|ar)?)\b",
+    r"\b(saved|saving|savings|save|ahorr(?:o|os|ado|ada|aron|ar|aste|asteis)?)\b",
     re.IGNORECASE,
 )
 
@@ -589,32 +617,59 @@ def round_euro_figures_in_prose(text: str) -> str:
 
 def cost_claimed_as_savings(summary: str, report: EnergyReport) -> bool:
     """Return whether prose treats a cost figure as already-realized savings."""
-    del report
-    if _SAVINGS_WORD.search(summary) is None:
+    if _SAVINGS_WORD.search(summary) is None and _REALIZED_SAVINGS.search(summary) is None:
         return False
     sentences = re.split(r"(?<=[.!?])\s+", summary)
     for sentence in sentences:
-        if not _unnegated_savings_claim(sentence):
-            continue
-        if _POTENTIAL_EV_SAVINGS.search(sentence) and re.search(
-            r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b",
-            sentence,
-            re.IGNORECASE,
-        ):
-            continue
-        return True
+        if sentence_claims_realized_savings(sentence, report):
+            return True
     return False
 
 
-def _unnegated_savings_claim(sentence: str) -> bool:
-    if _SAVINGS_WORD.search(sentence) is None:
+def sentence_claims_realized_savings(
+    sentence: str,
+    report: EnergyReport | None = None,
+) -> bool:
+    """Return whether one sentence claims money was already saved."""
+    if _FORWARD_LOOKING_SAVINGS.search(sentence) and not _unnegated_realized_savings(sentence):
+        return False
+    if _unnegated_realized_savings(sentence):
+        return True
+    if report is None:
+        return False
+    if not _mentions_report_cost_figure(sentence, report):
         return False
     stripped = _NEGATED_SAVINGS.sub(" ", sentence)
+    if _FORWARD_LOOKING_SAVINGS.search(stripped):
+        return False
     return _SAVINGS_WORD.search(stripped) is not None
 
 
+def _unnegated_realized_savings(sentence: str) -> bool:
+    if _REALIZED_SAVINGS.search(sentence) is None:
+        return False
+    stripped = _NEGATED_SAVINGS.sub(" ", sentence)
+    return _REALIZED_SAVINGS.search(stripped) is not None
+
+
+def _mentions_report_cost_figure(sentence: str, report: EnergyReport) -> bool:
+    figures = [format_eur_2(report.total_cost_eur)]
+    for item in report.recommendations:
+        if item.finding_type != "high_overnight_baseload":
+            continue
+        if item.estimated_savings_eur is None:
+            continue
+        figures.append(format_eur_2(item.estimated_savings_eur))
+    for pretty in figures:
+        variants = {pretty, pretty.replace(".", ",")}
+        for variant in variants:
+            if re.search(rf"(?<![\d.,]){re.escape(variant)}(?!\d)", sentence):
+                return True
+    return False
+
+
 def deterministic_followup_answer(deps: AdvisorDeps, report: EnergyReport) -> str:
-    """Return a polarity-safe follow-up built only from engine figures."""
+    """Return a polarity-safe follow-up built from engine figures and findings."""
     cost = format_eur_2(report.total_cost_eur)
     overnight = [
         item
@@ -646,6 +701,14 @@ def deterministic_followup_answer(deps: AdvisorDeps, report: EnergyReport) -> st
             parts.append(
                 f"The overnight spike{when} is extra electricity cost{amount}, not savings."
             )
+    recommendations = report.recommendations[:_MAX_FINDINGS]
+    if recommendations:
+        if spanish:
+            parts.append("Hallazgos y acciones:")
+        else:
+            parts.append("Findings and actions:")
+        for item in recommendations:
+            parts.append(f"{item.title}: {item.action}")
     return " ".join(parts)
 
 

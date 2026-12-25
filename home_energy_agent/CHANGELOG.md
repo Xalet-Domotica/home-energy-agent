@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7
+
+- Keep Ask answers that give forward-looking savings advice, such as "How would I save money and why?", instead of treating ordinary "save" or "potential savings" wording as a cost-polarity inversion.
+- Still reject replies that claim the home already saved money or that net cost or overnight extra cost was savings.
+- When a polarity fallback is required, include the report findings and recommended actions with the net cost.
+
 ## 0.3.6
 
 - Rename the add-on, repository, Ingress panel, and web UI display name to **Xalet Energy**. The add-on slug stays `home_energy_agent`, the image stays `ghcr.io/xalet-domotica/home-energy-agent`, and existing installs upgrade in place.

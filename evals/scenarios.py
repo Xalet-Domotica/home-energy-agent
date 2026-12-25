@@ -459,6 +459,15 @@ def build_scenarios() -> tuple[EvalScenario, ...]:
             ),
         ),
         _scenario(
+            "save_money_followup",
+            _live_source(ev_overnight=False, include_ev=False),
+            config=_live_config(include_ev=False),
+            end=LIVE_WINDOW_END,
+            kind="followup",
+            question="How would I save money and why?",
+            prompt="Answer the follow-up question about how this home would save money.",
+        ),
+        _scenario(
             "ev_overnight_charging",
             _live_source(ev_overnight=True, include_ev=True),
             config=_live_config(include_ev=True),
