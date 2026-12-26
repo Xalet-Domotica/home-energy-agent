@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import threading
 from pathlib import Path
 
 import httpx
@@ -128,6 +131,7 @@ def test_index_serves_self_contained_ui() -> None:
     assert "Run / Refresh Analysis" in body
     assert "./api/analyze" in body
     assert "./api/ask" in body
+    assert "./api/ask/stream" in body
     assert "./api/health" in body
     assert "./api/llm" in body
     assert "./api/llm/ollama/discover" in body
@@ -149,6 +153,18 @@ def test_index_serves_self_contained_ui() -> None:
     assert "Notas de descubrimiento" in body
     assert 'id="warnings"' in body
     assert 'id="notes"' not in body
+    assert 'id="chat-thread"' in body
+    assert 'id="clear-chat-btn"' in body
+    assert "Clear chat" in body
+    assert "Limpiar chat" in body
+    assert "How would I save money and why?" in body
+    assert "Why did overnight usage spike?" in body
+    assert "showBanner(t(\"asking\")" not in body
+    assert "AbortController" in body
+    assert "Math.floor((Date.now() - started) / 1000)" in body
+    assert 'replace(/\\r\\n/g, "\\n")' in body
+    assert "decoder.decode()" in body
+    assert "handleSseEvent" in body
     report_at = body.index('id="report"')
     notes_at = body.index('id="discovery-notes"')
     assert report_at < notes_at
@@ -920,3 +936,207 @@ def test_ui_keeps_tested_key_until_apply_or_provider_change() -> None:
     assert 'els.apiKey.value = ""' in change
     assert 'els.cloudCustom.value = ""' in change
     assert 'llm.provider === "ollama" && llm.model' in html
+
+
+def _parse_sse(body: str) -> list[tuple[str, dict[str, object]]]:
+    events: list[tuple[str, dict[str, object]]] = []
+    for block in body.split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        if data_lines:
+            payload = json.loads("\n".join(data_lines))
+            assert isinstance(payload, dict)
+            events.append((event_name, payload))
+    return events
+
+
+def _llm_ask_client(monkeypatch: pytest.MonkeyPatch, answer: str) -> TestClient:
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda *args, **kwargs: _offline_report_model(),
+    )
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.resolve_model",
+        lambda *args, **kwargs: _offline_qa_model(answer),
+    )
+    monkeypatch.setenv("ENERGY_ADVISOR_MODEL", "ollama:llama3.2")
+    client = _client(_demo_settings(no_llm=False, model="ollama:llama3.2"))
+    analyze = client.post("/api/analyze", json={"language": "en"})
+    assert analyze.status_code == 200
+    return client
+
+
+def test_ask_stream_emits_stages_then_guarded_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _llm_ask_client(
+        monkeypatch,
+        "Cached import is 12.345 euros according to the snapshot.",
+    )
+    response = client.post(
+        "/api/ask/stream",
+        json={"question": "How much did we import?", "language": "en"},
+    )
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    events = _parse_sse(response.text)
+    names = [name for name, _payload in events]
+    assert names[:3] == ["stage", "stage", "stage"]
+    assert names[-1] == "done"
+    stages = [payload["stage"] for name, payload in events if name == "stage"]
+    assert stages == ["preparing_snapshot", "querying_model", "verifying_answer"]
+    assert events[0][1]["label"] == "Loading 7-day snapshot & hourly breakdown…"
+    assert "Thinking with ollama:llama3.2" in str(events[1][1]["label"])
+    done = events[-1][1]
+    assert "12.35 euros" in str(done["answer"])
+    assert "12.345" not in str(done["answer"])
+    assert done["language"] == "en"
+    assert isinstance(done["elapsed_seconds"], (int, float))
+    classic = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert classic.status_code == 200
+    assert "12.35 euros" in classic.json()["answer"]
+
+
+def test_ask_stream_spanish_stage_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _llm_ask_client(monkeypatch, "La importación en caché está disponible.")
+    response = client.post(
+        "/api/ask/stream",
+        json={"question": "¿Cuánto importamos?", "language": "es"},
+    )
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    labels = [str(payload["label"]) for name, payload in events if name == "stage"]
+    assert labels[0].startswith("Cargando la instantánea")
+    assert labels[1].startswith("Pensando con ollama:llama3.2")
+    assert labels[2].startswith("Comprobando cifras")
+    assert events[-1][0] == "done"
+    assert events[-1][1]["language"] == "es"
+
+
+def test_ask_stream_keeps_polarity_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _llm_ask_client(
+        monkeypatch,
+        "This resulted in a savings of 2.3721 euros.",
+    )
+    response = client.post(
+        "/api/ask/stream",
+        json={"question": "What happened overnight?"},
+    )
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert events[-1][0] == "done"
+    answer = str(events[-1][1]["answer"])
+    assert "savings of 2.37" not in answer
+    assert "net cost paid" in answer
+
+
+def test_ask_stream_without_snapshot_emits_error() -> None:
+    response = _client(_demo_settings(no_llm=False, model="ollama:llama3.2")).post(
+        "/api/ask/stream",
+        json={"question": "What happened overnight?"},
+    )
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    events = _parse_sse(response.text)
+    assert events == [
+        (
+            "error",
+            {"error": "no analysis snapshot: run analysis before asking a question"},
+        )
+    ]
+    classic = _client(_demo_settings(no_llm=False, model="ollama:llama3.2")).post(
+        "/api/ask",
+        json={"question": "What happened overnight?"},
+    )
+    assert classic.status_code == 400
+    assert "no analysis snapshot" in classic.json()["error"]
+
+
+def test_ask_stream_in_no_llm_mode_emits_error() -> None:
+    client = _client()
+    analyze = client.post("/api/analyze", json={"no_llm": True})
+    assert analyze.status_code == 200
+    response = client.post("/api/ask/stream", json={"question": "What should I do?"})
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert events[0][0] == "error"
+    assert "--no-llm" in str(events[0][1]["error"])
+    classic = client.post("/api/ask", json={"question": "What should I do?"})
+    assert classic.status_code == 400
+    assert "--no-llm" in classic.json()["error"]
+
+
+def test_ask_stream_error_redacts_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = "ha-live-token-value"
+    api_key = "sk-openai-secret-value"
+    monkeypatch.setenv("HA_TOKEN", token)
+    monkeypatch.setenv("OPENAI_API_KEY", api_key)
+    client = _llm_ask_client(monkeypatch, "Cached import is available.")
+
+    async def boom(*_args: object, **_kwargs: object) -> str:
+        raise ValueError(f"provider rejected {token} and {api_key}")
+
+    monkeypatch.setattr("energy_advisor.web.app.run_followup", boom)
+    response = client.post("/api/ask/stream", json={"question": "How much did we import?"})
+    assert response.status_code == 200
+    assert token not in response.text
+    assert api_key not in response.text
+    assert "[REDACTED]" in response.text
+    assert "Traceback" not in response.text
+    events = _parse_sse(response.text)
+    assert events[-1][0] == "error"
+    classic = client.post("/api/ask", json={"question": "How much did we import?"})
+    assert classic.status_code == 400
+    assert token not in classic.text
+    assert api_key not in classic.text
+
+
+def test_ask_stream_ingress_header_still_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _llm_ask_client(monkeypatch, "Cached import is available.")
+    response = client.post(
+        "/api/ask/stream",
+        json={"question": "How much did we import?"},
+        headers={"X-Ingress-Path": "/api/hassio_ingress/abc123"},
+    )
+    assert response.status_code == 200
+    events = _parse_sse(response.text)
+    assert [name for name, _payload in events][-1] == "done"
+
+
+def test_ask_stream_cancels_in_flight_followup_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    cancelled = threading.Event()
+    finished = threading.Event()
+
+    async def slow_followup(*_args: object, **_kwargs: object) -> str:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finished.set()
+        return "late answer"
+
+    client = _llm_ask_client(monkeypatch, "unused")
+    monkeypatch.setattr("energy_advisor.web.app.run_followup", slow_followup)
+
+    with client.stream(
+        "POST",
+        "/api/ask/stream",
+        json={"question": "How much did we import?"},
+    ) as response:
+        assert response.status_code == 200
+        assert started.wait(2)
+
+    assert cancelled.wait(2)
+    assert not finished.is_set()
