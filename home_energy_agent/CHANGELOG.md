@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.11
+
+- Collapse Deterministic findings into a closed details section at the bottom of the Ingress report, with the finding count in the heading.
+- Hide Sensor health and data gaps when import hours, price hours, unavailable sensors, and data gaps are all clear, and list only the active anomalies when the panel is shown.
+- Render the report summary as readable paragraphs, lists, and a solid-border overnight EV charging note, including simple `**bold**` spans, without using raw HTML.
+
 ## 0.3.10
 
 - Keep `overnight_ev_charging` in engine findings and the Ask snapshot so overnight EV charging is not treated as an unexplained baseload spike.

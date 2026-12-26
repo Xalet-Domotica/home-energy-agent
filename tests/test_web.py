@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -167,7 +169,180 @@ def test_index_serves_self_contained_ui() -> None:
     assert "handleSseEvent" in body
     report_at = body.index('id="report"')
     notes_at = body.index('id="discovery-notes"')
+    health_at = body.index('id="health-panel"')
+    findings_at = body.index('id="findings-panel"')
+    ask_at = body.index('id="chat-thread"')
     assert report_at < notes_at
+    assert health_at < findings_at < ask_at
+    assert '<details class="discovery-notes hidden" id="findings-panel">' in body
+    assert 'id="findings-heading">Deterministic findings</summary>' in body
+    assert "Hallazgos deterministas" in body
+    assert 'id="summary-text"' in body
+    assert "summary-note" in body
+    assert "Overnight EV charging" in body
+    assert "Carga nocturna del VE" in body
+
+
+def test_findings_render_inside_a_closed_details_toggle() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    findings_tag = html.split('id="findings-panel"', 1)[0].rsplit("<", 1)[-1]
+    assert findings_tag.startswith("details ")
+    assert " open" not in findings_tag
+    render = html.split("function renderSnapshot(payload)")[1].split(
+        "function localizedProbe"
+    )[0]
+    assert "els.findingsPanel.open = false" in render
+    assert 't("findings") + " (" + String(count) + ")"' in html
+    assert "els.findingsPanel.classList.add(\"hidden\")" in render
+    assert 'setText(empty, t("none"))' not in render.split("clearNode(els.findings)")[1]
+
+
+def test_health_panel_hides_when_there_is_no_anomaly() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    helper = html.split("function healthAnomalies(payload)")[1].split(
+        "function renderMessages"
+    )[0]
+    assert "missing_import_hours" in helper
+    assert "missing_price_hours" in helper
+    assert "unavailable_sensors" in helper
+    assert "data_gaps" in helper
+    render = html.split("function renderSnapshot(payload)")[1].split(
+        "function localizedProbe"
+    )[0]
+    health_render = render.split("clearNode(els.health)")[1].split("clearNode(els.findings)")[0]
+    assert 'els.healthPanel.classList.add("hidden")' in health_render
+    assert "anomalies.missingImport > 0" in health_render
+    assert "anomalies.missingPrice > 0" in health_render
+    assert "anomalies.unavailable.length" in health_render
+    assert 't("none")' not in health_render
+    assert "missing_import_hours || 0" not in health_render
+
+
+def test_summary_formatting_splits_paragraphs_and_callout_notes() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    assert "function renderSummary(text)" in html
+    assert "function summaryBlocks(text)" in html
+    assert "function extractSummaryNote(text)" in html
+    assert "function appendInlineMarkdown(parent, text)" in html
+    assert 'block.type === "note" ? "aside" : "p"' in html
+    assert 'node.className = "summary-note"' in html
+    blocks = html.split("function summaryBlocks(text)")[1].split("function renderSummary")[0]
+    assert r'replace(/\r\n/g, "\n")' in blocks
+    assert r"/^\s*[-*]\s+/" in blocks
+    note = html.split("function extractSummaryNote(text)")[1].split(
+        "function summaryBlocks"
+    )[0]
+    assert "Overnight EV charging" in note
+    assert "Carga nocturna del VE" in note
+    assert 'before.endsWith("**")' in note
+    assert ".discovery-notes > div" in html
+    inline = html.split("function appendInlineMarkdown(parent, text)")[1].split(
+        "function extractSummaryNote"
+    )[0]
+    assert r"/\*\*([^*]+)\*\*/g" in inline
+    assert 'document.createElement("strong")' in inline
+    assert "innerHTML" not in html
+    render = html.split("function renderSnapshot(payload)")[1].split(
+        "function localizedProbe"
+    )[0]
+    assert "renderSummary(report.summary)" in render
+    assert "setText(els.summaryText, report.summary)" not in html
+
+
+def _ui_helper_source(*names: str) -> str:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    chunks: list[str] = []
+    for name in names:
+        start = html.index(f"function {name}")
+        nxt = html.find("\n    function ", start + 1)
+        chunks.append(html[start:] if nxt == -1 else html[start:nxt])
+    return "\n".join(chunks)
+
+
+def test_ui_helpers_split_summary_notes_and_detect_health_anomalies() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the Ingress UI helpers")
+    source = _ui_helper_source("extractSummaryNote", "summaryBlocks", "healthAnomalies")
+    program = (
+        source
+        + """
+const blocks = summaryBlocks(
+  "This report covers 7 days.\\n\\n- Keep the heater off.\\n- Shift laundry.\\n\\n" +
+  "The net cost paid is 5.01 euros. Overnight EV charging on 2026-12-20: " +
+  "overnight grid import rose because the EV charger was running."
+);
+const spanish = extractSummaryNote(
+  "El coste neto pagado es 5.01 euros. Carga nocturna del VE el 2026-12-20: " +
+  "la importación nocturna subió porque el cargador del VE estaba en marcha."
+);
+const bolded = extractSummaryNote(
+  "The net cost paid is 5.01 euros. **Overnight EV charging on 2026-12-20:** " +
+  "overnight grid import rose because the EV charger was running."
+);
+const boldedSpanish = extractSummaryNote(
+  "El coste neto pagado es 5.01 euros. **Carga nocturna del VE el 2026-12-20:** " +
+  "la importación nocturna subió porque el cargador del VE estaba en marcha."
+);
+const boldedStart = extractSummaryNote(
+  "**Overnight EV charging on 2026-12-20:** overnight grid import rose " +
+  "because the EV charger was running."
+);
+const healthy = healthAnomalies({
+  sensor_health: {
+    missing_import_hours: 0,
+    missing_price_hours: 0,
+    unavailable_sensors: []
+  },
+  report: { data_gaps: [] }
+});
+const missingImport = healthAnomalies({
+  sensor_health: {
+    missing_import_hours: 4,
+    missing_price_hours: 0,
+    unavailable_sensors: []
+  },
+  report: { data_gaps: [] }
+});
+console.log(JSON.stringify({
+  blocks, spanish, bolded, boldedSpanish, boldedStart, healthy, missingImport
+}));
+"""
+    )
+    completed = subprocess.run(
+        [node, "-e", program],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload["blocks"] == [
+        {"type": "p", "text": "This report covers 7 days."},
+        {"type": "list", "items": ["Keep the heater off.", "Shift laundry."]},
+        {"type": "p", "text": "The net cost paid is 5.01 euros."},
+        {
+            "type": "note",
+            "text": (
+                "Overnight EV charging on 2026-12-20: overnight grid import rose "
+                "because the EV charger was running."
+            ),
+        },
+    ]
+    assert payload["spanish"]["body"] == "El coste neto pagado es 5.01 euros."
+    assert payload["spanish"]["note"].startswith("Carga nocturna del VE el 2026-12-20:")
+    assert payload["bolded"]["body"] == "The net cost paid is 5.01 euros."
+    assert payload["bolded"]["note"].startswith("**Overnight EV charging on 2026-12-20:**")
+    assert "**" not in payload["bolded"]["body"]
+    assert payload["boldedSpanish"]["body"] == "El coste neto pagado es 5.01 euros."
+    assert payload["boldedSpanish"]["note"].startswith(
+        "**Carga nocturna del VE el 2026-12-20:**"
+    )
+    assert payload["boldedStart"]["body"] == ""
+    assert payload["boldedStart"]["note"].startswith("**Overnight EV charging on 2026-12-20:**")
+    assert payload["healthy"]["any"] is False
+    assert payload["missingImport"]["any"] is True
+    assert payload["missingImport"]["missingImport"] == 4
+    assert payload["missingImport"]["unavailable"] == []
 
 
 def test_health_reports_mode_without_secrets(monkeypatch: pytest.MonkeyPatch) -> None:

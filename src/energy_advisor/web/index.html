@@ -139,8 +139,29 @@
       font-weight: 700;
       color: var(--blue-dark);
     }
-    .discovery-notes ul {
+    .discovery-notes ul,
+    .discovery-notes > div {
       margin: 0.75rem 0 0;
+    }
+    .summary-body {
+      max-width: 42rem;
+      line-height: 1.65;
+    }
+    .summary-body p,
+    .summary-body ul,
+    .summary-note {
+      margin: 0 0 0.9rem;
+    }
+    .summary-body p:last-child,
+    .summary-body ul:last-child,
+    .summary-note:last-child {
+      margin-bottom: 0;
+    }
+    .summary-note {
+      border-left: 4px solid var(--blue);
+      background: #eff6ff;
+      color: var(--blue-dark);
+      padding: 0.7rem 0.85rem;
     }
     .discovery-notes li,
     .item,
@@ -407,7 +428,7 @@
 
     <section class="panel hidden" id="summary-panel">
       <h2 id="summary-heading">Summary</h2>
-      <p id="summary-text"></p>
+      <div class="summary-body" id="summary-text"></div>
     </section>
 
     <section class="panel hidden" id="recs-panel">
@@ -415,15 +436,15 @@
       <div id="recs"></div>
     </section>
 
-    <section class="panel hidden" id="findings-panel">
-      <h2 id="findings-heading">Deterministic findings</h2>
-      <div id="findings"></div>
-    </section>
-
     <section class="panel hidden" id="health-panel">
       <h2 id="health-heading">Sensor health and data gaps</h2>
       <div id="health"></div>
     </section>
+
+    <details class="discovery-notes hidden" id="findings-panel">
+      <summary id="findings-heading">Deterministic findings</summary>
+      <div id="findings"></div>
+    </details>
 
     <section class="ask">
       <div class="ask-toolbar">
@@ -819,7 +840,7 @@
       setText(els.discoveryNotesHeading, t("discoveryNotes"));
       setText(els.summaryHeading, t("summary"));
       setText(els.recsHeading, t("recs"));
-      setText(els.findingsHeading, t("findings"));
+      setFindingsHeading((state.snapshot && state.snapshot.findings) || []);
       setText(els.healthHeading, t("health"));
       setText(els.askHeading, t("ask"));
       setText(els.askBtn, t("askBtn"));
@@ -897,6 +918,144 @@
       parent.appendChild(item);
     }
 
+    function setFindingsHeading(findings) {
+      const count = (findings || []).length;
+      setText(els.findingsHeading, t("findings") + " (" + String(count) + ")");
+    }
+
+    function appendInlineMarkdown(parent, text) {
+      const value = String(text == null ? "" : text);
+      const pattern = /\*\*([^*]+)\*\*/g;
+      let last = 0;
+      let match = pattern.exec(value);
+      while (match) {
+        if (match.index > last) {
+          parent.appendChild(document.createTextNode(value.slice(last, match.index)));
+        }
+        const strong = document.createElement("strong");
+        setText(strong, match[1]);
+        parent.appendChild(strong);
+        last = match.index + match[0].length;
+        match = pattern.exec(value);
+      }
+      if (last < value.length) {
+        parent.appendChild(document.createTextNode(value.slice(last)));
+      }
+    }
+
+    function extractSummaryNote(text) {
+      const value = String(text || "").trim();
+      const markers = ["Overnight EV charging", "Carga nocturna del VE"];
+      let splitAt = -1;
+      markers.forEach(function (marker) {
+        let from = 0;
+        while (from < value.length) {
+          const at = value.indexOf(marker, from);
+          if (at === -1) break;
+          const before = value.slice(0, at);
+          let candidate = -1;
+          if (at === 0 || /[.!?]\s+$/.test(before)) {
+            candidate = at;
+          } else if (before.endsWith("**")) {
+            const stem = before.slice(0, -2);
+            if (stem === "" || /[.!?]\s+$/.test(stem)) candidate = at - 2;
+          }
+          if (candidate !== -1 && (splitAt === -1 || candidate < splitAt)) {
+            splitAt = candidate;
+          }
+          from = at + marker.length;
+        }
+      });
+      if (splitAt === -1) return { body: value, note: "" };
+      return {
+        body: value.slice(0, splitAt).trim(),
+        note: value.slice(splitAt).trim()
+      };
+    }
+
+    function summaryBlocks(text) {
+      const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+      const blocks = [];
+      let paragraph = [];
+      let list = [];
+
+      function flushParagraph() {
+        if (!paragraph.length) return;
+        const joined = paragraph.join(" ").replace(/\s+/g, " ").trim();
+        paragraph = [];
+        if (!joined) return;
+        const parts = extractSummaryNote(joined);
+        if (parts.body) blocks.push({ type: "p", text: parts.body });
+        if (parts.note) blocks.push({ type: "note", text: parts.note });
+      }
+
+      function flushList() {
+        if (!list.length) return;
+        blocks.push({ type: "list", items: list.slice() });
+        list = [];
+      }
+
+      lines.forEach(function (line) {
+        if (!line.trim()) {
+          flushList();
+          flushParagraph();
+          return;
+        }
+        if (/^\s*[-*]\s+/.test(line)) {
+          flushParagraph();
+          list.push(line.replace(/^\s*[-*]\s+/, ""));
+          return;
+        }
+        flushList();
+        paragraph.push(line.trim());
+      });
+      flushList();
+      flushParagraph();
+      return blocks;
+    }
+
+    function renderSummary(text) {
+      clearNode(els.summaryText);
+      summaryBlocks(text).forEach(function (block) {
+        if (block.type === "list") {
+          const list = document.createElement("ul");
+          block.items.forEach(function (item) {
+            const line = document.createElement("li");
+            appendInlineMarkdown(line, item);
+            list.appendChild(line);
+          });
+          els.summaryText.appendChild(list);
+          return;
+        }
+        const node = document.createElement(block.type === "note" ? "aside" : "p");
+        if (block.type === "note") {
+          node.className = "summary-note";
+          node.setAttribute("role", "note");
+        }
+        appendInlineMarkdown(node, block.text);
+        els.summaryText.appendChild(node);
+      });
+    }
+
+    function healthAnomalies(payload) {
+      const health = (payload && payload.sensor_health) || {};
+      const report = payload && payload.report;
+      const missingImport = Number(health.missing_import_hours || 0);
+      const missingPrice = Number(health.missing_price_hours || 0);
+      const unavailable = health.unavailable_sensors || [];
+      const gaps = (report && report.data_gaps) || [];
+      return {
+        missingImport: missingImport,
+        missingPrice: missingPrice,
+        unavailable: unavailable,
+        gaps: gaps,
+        any: missingImport > 0
+          || missingPrice > 0
+          || unavailable.length > 0
+          || gaps.length > 0
+      };
+    }
+
     function renderMessages(payload) {
       const warnings = payload.warnings || [];
       if (!warnings.length) {
@@ -942,11 +1101,11 @@
 
       const report = payload.report;
       if (report && report.summary) {
-        setText(els.summaryText, report.summary);
+        renderSummary(report.summary);
         els.summaryPanel.classList.remove("hidden");
       } else {
         els.summaryPanel.classList.add("hidden");
-        setText(els.summaryText, "");
+        clearNode(els.summaryText);
       }
 
       clearNode(els.recs);
@@ -971,12 +1130,46 @@
         els.recsPanel.classList.remove("hidden");
       }
 
+      clearNode(els.health);
+      const anomalies = healthAnomalies(payload);
+      if (!anomalies.any) {
+        els.healthPanel.classList.add("hidden");
+      } else {
+        if (anomalies.missingImport > 0) {
+          const missing = document.createElement("p");
+          setText(missing, t("missingImport") + ": " + String(anomalies.missingImport));
+          els.health.appendChild(missing);
+        }
+        if (anomalies.missingPrice > 0) {
+          const prices = document.createElement("p");
+          setText(prices, t("missingPrice") + ": " + String(anomalies.missingPrice));
+          els.health.appendChild(prices);
+        }
+        if (anomalies.unavailable.length) {
+          const heading = document.createElement("p");
+          setText(heading, t("unavailable") + ":");
+          els.health.appendChild(heading);
+          anomalies.unavailable.forEach(function (sensor) {
+            const line = document.createElement("p");
+            setText(line, sensor.entity_id + " (" + sensor.state + ")");
+            els.health.appendChild(line);
+          });
+        }
+        anomalies.gaps.forEach(function (gap) {
+          const line = document.createElement("p");
+          const prefix = gap.entity_id ? gap.entity_id + ": " : "";
+          setText(line, prefix + gap.description + " (" + gap.impact + ")");
+          els.health.appendChild(line);
+        });
+        els.healthPanel.classList.remove("hidden");
+      }
+
       clearNode(els.findings);
       const findings = payload.findings || [];
+      setFindingsHeading(findings);
       if (!findings.length) {
-        const empty = document.createElement("p");
-        setText(empty, t("none"));
-        els.findings.appendChild(empty);
+        els.findingsPanel.classList.add("hidden");
+        els.findingsPanel.open = false;
       } else {
         findings.forEach(function (item) {
           addItem(
@@ -989,42 +1182,9 @@
             item.severity
           );
         });
+        els.findingsPanel.classList.remove("hidden");
+        els.findingsPanel.open = false;
       }
-      els.findingsPanel.classList.remove("hidden");
-
-      clearNode(els.health);
-      const health = payload.sensor_health || {};
-      const missing = document.createElement("p");
-      setText(missing, t("missingImport") + ": " + String(health.missing_import_hours || 0));
-      els.health.appendChild(missing);
-      if (health.missing_price_hours) {
-        const prices = document.createElement("p");
-        setText(prices, t("missingPrice") + ": " + String(health.missing_price_hours));
-        els.health.appendChild(prices);
-      }
-      const unavailable = health.unavailable_sensors || [];
-      const heading = document.createElement("p");
-      setText(heading, t("unavailable") + ":");
-      els.health.appendChild(heading);
-      if (!unavailable.length) {
-        const empty = document.createElement("p");
-        setText(empty, t("none"));
-        els.health.appendChild(empty);
-      } else {
-        unavailable.forEach(function (sensor) {
-          const line = document.createElement("p");
-          setText(line, sensor.entity_id + " (" + sensor.state + ")");
-          els.health.appendChild(line);
-        });
-      }
-      const gaps = (report && report.data_gaps) || [];
-      gaps.forEach(function (gap) {
-        const line = document.createElement("p");
-        const prefix = gap.entity_id ? gap.entity_id + ": " : "";
-        setText(line, prefix + gap.description + " (" + gap.impact + ")");
-        els.health.appendChild(line);
-      });
-      els.healthPanel.classList.remove("hidden");
       updateAskState();
     }
 
