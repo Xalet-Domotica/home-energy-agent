@@ -659,7 +659,10 @@
       language: "en",
       ollamaModels: [],
       chat: [],
-      askBusy: false
+      askBusy: false,
+      askGeneration: 0,
+      askAbort: null,
+      pendingAsk: null
     };
 
     const els = {
@@ -1246,13 +1249,28 @@
       els.chatEmpty.classList.toggle("hidden", !visible);
     }
 
+    function abortActiveAsk() {
+      state.askGeneration += 1;
+      if (state.askAbort) {
+        state.askAbort.abort();
+        state.askAbort = null;
+      }
+      if (state.pendingAsk) {
+        stopPendingTimer(state.pendingAsk);
+        state.pendingAsk = null;
+      }
+      state.askBusy = false;
+    }
+
     function clearChat() {
+      abortActiveAsk();
       state.chat = [];
       const keep = els.chatEmpty;
       clearNode(els.chatThread);
       els.chatThread.appendChild(keep);
       setChatEmptyVisible(true);
       hideAskInline();
+      updateAskState();
     }
 
     function appendUserBubble(text) {
@@ -1340,7 +1358,7 @@
       els.chatThread.appendChild(row);
       const started = Date.now();
       const tick = window.setInterval(function () {
-        const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+        const seconds = Math.floor((Date.now() - started) / 1000);
         setText(timer, String(seconds) + "s");
       }, 250);
       scrollChat();
@@ -1424,7 +1442,7 @@
     }
 
     function parseSseChunk(buffer, onEvent) {
-      const parts = buffer.split("\n\n");
+      const parts = String(buffer || "").replace(/\r\n/g, "\n").split("\n\n");
       const rest = parts.pop();
       parts.forEach(function (block) {
         let eventName = "message";
@@ -1459,7 +1477,33 @@
       appendUserBubble(question);
       els.question.value = "";
       const pending = createPendingAssistant();
+      const generation = state.askGeneration;
+      const controller = new AbortController();
+      state.askAbort = controller;
+      state.pendingAsk = pending;
       state.chat.push({ role: "user", text: question });
+      let finished = false;
+      function stale() {
+        return generation !== state.askGeneration || controller.signal.aborted;
+      }
+      function handleSseEvent(eventName, payload) {
+        if (stale()) return;
+        if (eventName === "stage") {
+          addStage(pending, payload || {});
+        } else if (eventName === "done") {
+          finished = true;
+          finishAssistant(pending, payload || {});
+          state.chat.push({
+            role: "assistant",
+            text: (payload && payload.answer) || "",
+            elapsed: payload && payload.elapsed_seconds,
+            steps: pending.steps.slice()
+          });
+        } else if (eventName === "error") {
+          finished = true;
+          failAssistant(pending, (payload && payload.error) || t("working"));
+        }
+      }
       try {
         const response = await fetch("./api/ask/stream", {
           method: "POST",
@@ -1470,8 +1514,10 @@
           body: JSON.stringify({
             question: question,
             language: els.language.value
-          })
+          }),
+          signal: controller.signal
         });
+        if (stale()) return;
         const contentType = response.headers.get("content-type") || "";
         if (contentType.indexOf("application/json") !== -1) {
           const payload = await readJson(response);
@@ -1483,51 +1529,31 @@
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        let finished = false;
         while (true) {
           const chunk = await reader.read();
           if (chunk.done) break;
+          if (stale()) return;
           buffer += decoder.decode(chunk.value, { stream: true });
-          buffer = parseSseChunk(buffer, function (eventName, payload) {
-            if (eventName === "stage") {
-              addStage(pending, payload || {});
-            } else if (eventName === "done") {
-              finished = true;
-              finishAssistant(pending, payload || {});
-              state.chat.push({
-                role: "assistant",
-                text: (payload && payload.answer) || "",
-                elapsed: payload && payload.elapsed_seconds,
-                steps: pending.steps.slice()
-              });
-            } else if (eventName === "error") {
-              finished = true;
-              failAssistant(pending, (payload && payload.error) || t("working"));
-            }
-          });
+          buffer = parseSseChunk(buffer, handleSseEvent);
         }
+        buffer += decoder.decode();
         if (buffer.trim()) {
-          parseSseChunk(buffer + "\n\n", function (eventName, payload) {
-            if (eventName === "stage") {
-              addStage(pending, payload || {});
-            } else if (eventName === "done") {
-              finished = true;
-              finishAssistant(pending, payload || {});
-            } else if (eventName === "error") {
-              finished = true;
-              failAssistant(pending, (payload && payload.error) || t("working"));
-            }
-          });
+          parseSseChunk(buffer + "\n\n", handleSseEvent);
         }
-        if (!finished) {
+        if (!finished && !stale()) {
           failAssistant(pending, "HTTP " + response.status + " " + response.statusText);
         }
       } catch (error) {
+        if (stale() || (error && error.name === "AbortError")) return;
         failAssistant(pending, error.message);
       } finally {
-        stopPendingTimer(pending);
-        state.askBusy = false;
-        updateAskState();
+        if (!stale()) {
+          stopPendingTimer(pending);
+          if (state.askAbort === controller) state.askAbort = null;
+          if (state.pendingAsk === pending) state.pendingAsk = null;
+          state.askBusy = false;
+          updateAskState();
+        }
       }
     }
 

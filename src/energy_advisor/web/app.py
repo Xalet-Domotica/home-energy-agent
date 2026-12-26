@@ -73,7 +73,6 @@ _MAX_QUESTION_CHARS = 4000
 _INGRESS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
 _ASK_STREAM_HEADERS = {
     "Cache-Control": "no-cache",
-    "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
 _ASK_STAGE_LABELS: dict[Language, dict[AskStage, str]] = {
@@ -524,7 +523,12 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                     event, data = item
                     yield _sse_event(event, data)
             finally:
-                await task
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
         return StreamingResponse(
             events(),

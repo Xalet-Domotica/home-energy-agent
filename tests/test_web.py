@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 
 import httpx
@@ -158,6 +160,11 @@ def test_index_serves_self_contained_ui() -> None:
     assert "How would I save money and why?" in body
     assert "Why did overnight usage spike?" in body
     assert "showBanner(t(\"asking\")" not in body
+    assert "AbortController" in body
+    assert "Math.floor((Date.now() - started) / 1000)" in body
+    assert 'replace(/\\r\\n/g, "\\n")' in body
+    assert "decoder.decode()" in body
+    assert "handleSseEvent" in body
     report_at = body.index('id="report"')
     notes_at = body.index('id="discovery-notes"')
     assert report_at < notes_at
@@ -1101,3 +1108,35 @@ def test_ask_stream_ingress_header_still_works(monkeypatch: pytest.MonkeyPatch) 
     assert response.status_code == 200
     events = _parse_sse(response.text)
     assert [name for name, _payload in events][-1] == "done"
+
+
+def test_ask_stream_cancels_in_flight_followup_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    cancelled = threading.Event()
+    finished = threading.Event()
+
+    async def slow_followup(*_args: object, **_kwargs: object) -> str:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finished.set()
+        return "late answer"
+
+    client = _llm_ask_client(monkeypatch, "unused")
+    monkeypatch.setattr("energy_advisor.web.app.run_followup", slow_followup)
+
+    with client.stream(
+        "POST",
+        "/api/ask/stream",
+        json={"question": "How much did we import?"},
+    ) as response:
+        assert response.status_code == 200
+        assert started.wait(2)
+
+    assert cancelled.wait(2)
+    assert not finished.is_set()
