@@ -9,12 +9,14 @@ of history again.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import threading
+import time
 import traceback
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -25,7 +27,7 @@ import httpx2
 import yaml
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai.exceptions import AgentRunError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -34,6 +36,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from energy_advisor import __version__
 from energy_advisor.agent.advisor import run_analysis
 from energy_advisor.agent.deps import AdvisorDeps, decimal_from_engine, optional_decimal
+from energy_advisor.agent.harness import AskStage
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
@@ -68,6 +71,22 @@ _SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
 _MAX_QUESTION_CHARS = 4000
 _INGRESS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+_ASK_STREAM_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+}
+_ASK_STAGE_LABELS: dict[Language, dict[AskStage, str]] = {
+    "en": {
+        "preparing_snapshot": "Loading 7-day snapshot & hourly breakdown…",
+        "querying_model": "Thinking with {model}…",
+        "verifying_answer": "Checking numbers & polarity…",
+    },
+    "es": {
+        "preparing_snapshot": "Cargando la instantánea de 7 días y el desglose horario…",
+        "querying_model": "Pensando con {model}…",
+        "verifying_answer": "Comprobando cifras y polaridad…",
+    },
+}
 _LOGGER = logging.getLogger(__name__)
 _RUNTIME_ERRORS = (
     HomeAssistantError,
@@ -422,23 +441,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
 
     @app.post("/api/ask")
     async def ask(payload: AskRequest) -> dict[str, Any]:
-        with state.lock:
-            snapshot = state.snapshot
-            runtime = state.runtime
-        if snapshot is None:
-            raise ValueError("no analysis snapshot: run analysis before asking a question")
-        if runtime.no_llm:
-            raise ValueError(
-                "follow-up questions need the language-model advisor; --no-llm is active"
-            )
-        language: Language = payload.language or snapshot.language
-        model = payload.model if payload.model is not None else runtime.model or snapshot.model
-        if not _model_ready(model, runtime):
-            raise ValueError(
-                "missing model name: pass model or set ENERGY_ADVISOR_MODEL "
-                "(for example ollama:llama3.2, openai:gpt-4o-mini, or "
-                "anthropic:claude-sonnet-4-5)"
-            )
+        snapshot, runtime, language, model = _prepare_ask(state, payload)
         answer = await run_followup(
             payload.question,
             deps=snapshot.deps,
@@ -450,13 +453,88 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             api_key=runtime.api_key_for(model),
         )
         return {
-            "answer": (
-                public_error(RuntimeError(answer))
-                if _contains_secret(answer, extra=runtime.secrets())
-                else answer
-            ),
+            "answer": _public_answer(answer, runtime),
             "language": language,
         }
+
+    @app.post("/api/ask/stream")
+    async def ask_stream(payload: AskRequest) -> StreamingResponse:
+        """Stream honest Ask stages, then the guarded answer, as SSE."""
+
+        async def events() -> AsyncIterator[str]:
+            started = time.monotonic()
+            try:
+                snapshot, runtime, language, model = _prepare_ask(state, payload)
+            except Exception as exc:
+                yield _sse_event("error", {"error": _stream_error(exc, extra=())})
+                return
+
+            queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+            async def on_stage(stage: AskStage) -> None:
+                await queue.put(
+                    (
+                        "stage",
+                        {
+                            "stage": stage,
+                            "label": ask_stage_label(stage, language, model),
+                            "model": model,
+                            "language": language,
+                        },
+                    )
+                )
+
+            async def runner() -> None:
+                try:
+                    answer = await run_followup(
+                        payload.question,
+                        deps=snapshot.deps,
+                        report=snapshot.report,
+                        model=model,
+                        language=language,
+                        timeout=resolved.timeout,
+                        ollama_base_url=runtime.ollama_base_url,
+                        api_key=runtime.api_key_for(model),
+                        on_stage=on_stage,
+                    )
+                    await queue.put(
+                        (
+                            "done",
+                            {
+                                "answer": _public_answer(answer, runtime),
+                                "language": language,
+                                "elapsed_seconds": round(time.monotonic() - started, 1),
+                            },
+                        )
+                    )
+                except Exception as exc:
+                    await queue.put(
+                        ("error", {"error": _stream_error(exc, extra=runtime.secrets())})
+                    )
+                finally:
+                    await queue.put(None)
+
+            task = asyncio.create_task(runner())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    event, data = item
+                    yield _sse_event(event, data)
+            finally:
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers=_ASK_STREAM_HEADERS,
+        )
 
     return app
 
@@ -626,6 +704,67 @@ def _model_ready(model: str | None, runtime: RuntimeLlm) -> bool:
 
 def _ask_enabled(snapshot: AnalysisSnapshot | None, runtime: RuntimeLlm) -> bool:
     return bool(snapshot is not None and not runtime.no_llm and llm_ready(runtime))
+
+
+def _prepare_ask(
+    state: SessionState,
+    payload: AskRequest,
+) -> tuple[AnalysisSnapshot, RuntimeLlm, Language, str]:
+    """Validate Ask preconditions. Shared by ``/api/ask`` and ``/api/ask/stream``."""
+    with state.lock:
+        snapshot = state.snapshot
+        runtime = state.runtime
+    if snapshot is None:
+        raise ValueError("no analysis snapshot: run analysis before asking a question")
+    if runtime.no_llm:
+        raise ValueError(
+            "follow-up questions need the language-model advisor; --no-llm is active"
+        )
+    language: Language = payload.language or snapshot.language
+    model = payload.model if payload.model is not None else runtime.model or snapshot.model
+    if not _model_ready(model, runtime):
+        raise ValueError(
+            "missing model name: pass model or set ENERGY_ADVISOR_MODEL "
+            "(for example ollama:llama3.2, openai:gpt-4o-mini, or "
+            "anthropic:claude-sonnet-4-5)"
+        )
+    if model is None:
+        raise ValueError(
+            "missing model name: pass model or set ENERGY_ADVISOR_MODEL "
+            "(for example ollama:llama3.2, openai:gpt-4o-mini, or "
+            "anthropic:claude-sonnet-4-5)"
+        )
+    return snapshot, runtime, language, model
+
+
+def _public_answer(answer: str, runtime: RuntimeLlm) -> str:
+    if _contains_secret(answer, extra=runtime.secrets()):
+        return redact_secrets(public_error(RuntimeError(answer)), extra=runtime.secrets())
+    return answer
+
+
+def ask_stage_label(stage: AskStage, language: Language, model: str | None) -> str:
+    """Return a localized, honest label for one Ask harness stage."""
+    template = _ASK_STAGE_LABELS[language][stage]
+    return template.format(model=model or "model")
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _stream_error(exc: BaseException, extra: tuple[str, ...] = ()) -> str:
+    """Return a secret-redacted Ask stream error. Unexpected failures stay generic."""
+    if isinstance(exc, RequestValidationError):
+        return "invalid request"
+    if isinstance(exc, StarletteHTTPException):
+        return redact_secrets(public_error(exc), extra=extra)
+    if isinstance(exc, LlmSetupError):
+        return redact_secrets(str(exc).strip() or exc.__class__.__name__, extra=extra)
+    if isinstance(exc, _RUNTIME_ERRORS):
+        return redact_secrets(public_error(exc), extra=extra)
+    _log_unexpected(exc)
+    return "internal server error"
 
 
 def safe_ingress_path(value: str | None) -> str:

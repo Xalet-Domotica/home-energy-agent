@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic_ai.models import Model
 
 from energy_advisor.agent.deps import AdvisorDeps
-from energy_advisor.agent.harness import answer_followup, energy_qa_agent
+from energy_advisor.agent.harness import StageCallback, answer_followup, energy_qa_agent
 from energy_advisor.agent.llm import ModelCapabilities, model_capabilities, resolve_model
 from energy_advisor.agent.models import EnergyReport
 
@@ -38,6 +38,7 @@ async def run_followup(
     capabilities: ModelCapabilities | None = None,
     ollama_base_url: str | None = None,
     api_key: str | None = None,
+    on_stage: StageCallback | None = None,
 ) -> str:
     """Answer ``question`` from the cached snapshot in ``deps``."""
     cleaned = question.strip()
@@ -58,6 +59,7 @@ async def run_followup(
         model=resolved,
         capabilities=selected,
         timeout=timeout,
+        on_stage=on_stage,
     )
 
 
@@ -70,6 +72,7 @@ def run_followup_sync(
     language: Literal["en", "es"] = "en",
     timeout: float | None = None,
     capabilities: ModelCapabilities | None = None,
+    on_stage: StageCallback | None = None,
 ) -> str:
     """Synchronous wrapper around ``run_followup``."""
     return asyncio.run(
@@ -81,6 +84,7 @@ def run_followup_sync(
             language=language,
             timeout=timeout,
             capabilities=capabilities,
+            on_stage=on_stage,
         )
     )
 
