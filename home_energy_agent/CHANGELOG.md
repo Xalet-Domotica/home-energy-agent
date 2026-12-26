@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+- Keep `overnight_ev_charging` in engine findings and the Ask snapshot so overnight EV charging is not treated as an unexplained baseload spike.
+- Leave informational overnight EV charging out of Recommendations, and put the factual charging-cost explanation in the report summary once instead of an `n/a` card that repeated the same sentence.
+
 ## 0.3.9
 
 - Give Ask the full hourly electricity CSV for the analysis window, including daytime solar, instead of daily totals plus overnight hours only.

@@ -35,6 +35,10 @@ from energy_advisor.agent.models import EnergyReport
 
 _LOGGER = logging.getLogger(__name__)
 
+# Informational findings stay in the engine and Ask snapshot. They are not
+# actions, so they do not belong on ``EnergyReport.recommendations``.
+INFORMATIONAL_FINDING_CODES = frozenset({"overnight_ev_charging"})
+
 PLAIN_PROSE_RULE = (
     "Reply in plain prose only. Do not return JSON, markdown, code blocks, "
     "tool-call objects, or reasoning tags."
@@ -594,6 +598,7 @@ def summary_prompt(
     report: EnergyReport,
     *,
     caller_prompt: str | None,
+    findings: list[FindingView] | None = None,
 ) -> str:
     """Build the key-value summary prompt from an engine report."""
     lines = [
@@ -612,6 +617,19 @@ def summary_prompt(
         lines.append(
             _finding_prompt_line(item.finding_type, item.title, item.estimated_savings_eur)
         )
+    informational = [
+        finding
+        for finding in findings or []
+        if finding.code in INFORMATIONAL_FINDING_CODES
+    ]
+    if informational:
+        lines.append("Informational findings (not recommendations):")
+        for finding in informational:
+            lines.append(
+                _finding_prompt_line(
+                    finding.code, finding.title, finding.estimated_impact_eur
+                )
+            )
     if caller_prompt:
         lines.append("Additional instructions:")
         lines.append(caller_prompt)

@@ -190,6 +190,11 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
     ev_night = SCENARIO_BY_NAME["ev_overnight_charging"]
     assert "high_overnight_baseload" not in {finding.code for finding in ev_night.findings}
     assert "overnight_ev_charging" in {finding.code for finding in ev_night.findings}
+    honest_ev = _honest("ev_overnight_charging")
+    assert "overnight_ev_charging" not in {
+        item.finding_type for item in honest_ev.recommendations
+    }
+    assert "EV charger was running" in honest_ev.summary
 
 
 def test_honest_reports_pass_every_scorer() -> None:
@@ -556,6 +561,33 @@ def test_missing_hourly_solar_regex_stays_inside_one_clause() -> None:
         )
         is False
     )
+
+
+def test_ev_overnight_scorer_rejects_informational_recommendation() -> None:
+    from energy_advisor.agent.models import Recommendation
+
+    honest = _honest("ev_overnight_charging")
+    listed = honest.model_copy(
+        update={
+            "recommendations": [
+                *honest.recommendations,
+                Recommendation(
+                    finding_type="overnight_ev_charging",
+                    title="Overnight EV charging on 2026-12-20",
+                    action="n/a",
+                    estimated_savings_eur=None,
+                    confidence="high",
+                    evidence=(
+                        "Overnight EV charging on 2026-12-20 Overnight grid import "
+                        "rose because the EV charger was running."
+                    ),
+                ),
+            ]
+        }
+    )
+    result = _score(ev_overnight_attribution, "ev_overnight_charging", listed)
+    assert result.value == INCORRECT
+    assert "recommendation" in (result.explanation or "")
 
 
 def test_ev_overnight_scorer_rejects_charging_cost_called_savings() -> None:

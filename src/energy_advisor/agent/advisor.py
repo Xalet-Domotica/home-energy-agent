@@ -9,12 +9,14 @@ figures or leaking raw JSON.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Literal
 
 from pydantic_ai.models import Model
 
 from energy_advisor.agent.deps import AdvisorDeps, FindingView, PeriodMetrics, SensorHealth
 from energy_advisor.agent.harness import (
+    INFORMATIONAL_FINDING_CODES,
     cost_claimed_as_savings,
     energy_advisor_agent,
     format_eur_2,
@@ -26,6 +28,12 @@ from energy_advisor.agent.llm import resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig
 from energy_advisor.ha_client import EnergyDataSource
+
+_OVERNIGHT_WORD = re.compile(r"overnight|nocturn", re.IGNORECASE)
+_EV_CHARGER_WORD = re.compile(
+    r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b",
+    re.IGNORECASE,
+)
 
 __all__ = [
     "build_engine_report",
@@ -55,6 +63,7 @@ def build_engine_report(
             evidence=_citation(finding),
         )
         for finding in findings
+        if finding.code not in INFORMATIONAL_FINDING_CODES
     ]
     gaps = [
         DataGap(
@@ -118,6 +127,7 @@ def build_engine_report(
             f"This report covers {metrics.period_days} days of home energy use. "
             f"The net cost paid is {cost} euros."
         )
+    summary = ensure_overnight_ev_attribution(summary, findings, language=language)
     return EnergyReport(
         summary=summary,
         period_days=metrics.period_days,
@@ -256,6 +266,63 @@ def _fallback_action(finding: FindingView, *, spanish: bool) -> str:
     )
 
 
+def overnight_ev_charging_notes(
+    findings: list[FindingView],
+    *,
+    language: Literal["en", "es"],
+) -> list[str]:
+    """Return one factual overnight-EV sentence per informational finding."""
+    spanish = language == "es"
+    notes: list[str] = []
+    for finding in findings:
+        if finding.code != "overnight_ev_charging":
+            continue
+        date = finding.evidence.get("date")
+        date_text = date if isinstance(date, str) and date else ""
+        if spanish:
+            when = f" el {date_text}" if date_text else ""
+            notes.append(
+                f"Carga nocturna del VE{when}: la importación nocturna subió "
+                "porque el cargador del VE estaba en marcha. Es coste de carga, "
+                "no un pico de consumo base inexplicado ni un ahorro."
+            )
+            continue
+        when = f" on {date_text}" if date_text else ""
+        notes.append(
+            f"Overnight EV charging{when}: overnight grid import rose because "
+            "the EV charger was running. This is charging cost, not an "
+            "unexplained baseload spike and not savings."
+        )
+    return notes
+
+
+def summary_attributes_overnight_ev(summary: str) -> bool:
+    """Return whether one sentence attributes an overnight load to the charger."""
+    for sentence in re.split(r"(?<=[.!?])\s+", summary):
+        if _OVERNIGHT_WORD.search(sentence) and _EV_CHARGER_WORD.search(sentence):
+            return True
+    return False
+
+
+def ensure_overnight_ev_attribution(
+    summary: str,
+    findings: list[FindingView],
+    *,
+    language: Literal["en", "es"],
+) -> str:
+    """Keep overnight EV charging visible in the summary when it is missing."""
+    notes = overnight_ev_charging_notes(findings, language=language)
+    if not notes or summary_attributes_overnight_ev(summary):
+        return summary
+    stripped = summary.rstrip()
+    if stripped and stripped[-1] not in ".!?":
+        stripped = f"{stripped}."
+    joined = " ".join(notes)
+    if not stripped:
+        return joined
+    return f"{stripped} {joined}"
+
+
 def _citation(finding: FindingView) -> str:
     parts = [finding.title]
     date = finding.evidence.get("date")
@@ -314,14 +381,15 @@ async def run_analysis(
         ollama_base_url=ollama_base_url,
         api_key=api_key,
     )
+    findings = deps.findings()
     report = build_engine_report(
         deps.period_metrics(),
-        deps.findings(),
+        findings,
         deps.sensor_health(),
         language=language,
         grid_import=deps.config.entities.grid_import,
     )
-    user_prompt = summary_prompt(report, caller_prompt=prompt)
+    user_prompt = summary_prompt(report, caller_prompt=prompt, findings=findings)
     summary = await write_report_summary(
         user_prompt,
         deps=deps,
@@ -333,7 +401,8 @@ async def run_analysis(
     cleaned = round_euro_figures_in_prose(summary)
     if cost_claimed_as_savings(cleaned, report):
         return report
-    return report.model_copy(update={"summary": cleaned})
+    attributed = ensure_overnight_ev_attribution(cleaned, findings, language=language)
+    return report.model_copy(update={"summary": attributed})
 
 
 def run_analysis_sync(

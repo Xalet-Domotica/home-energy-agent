@@ -679,3 +679,162 @@ def test_summary_prompt_omits_hourly_rows() -> None:
     assert "Hourly consumption" not in prompt
     assert "01:00 import=" not in prompt
     assert "money paid, never savings" in prompt
+
+
+def _ev_overnight_deps(*, language: str = "en") -> AdvisorDeps:
+    from evals.scenarios import SCENARIO_BY_NAME
+
+    scenario = SCENARIO_BY_NAME["ev_overnight_charging"]
+    chosen = "es" if language == "es" else "en"
+    return AdvisorDeps(
+        config=scenario.config,
+        data_source=scenario.data_source,
+        days=scenario.days,
+        language=chosen,
+        end=scenario.end,
+    )
+
+
+def test_overnight_ev_charging_stays_in_findings_and_ask_not_recommendations() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt, summary_prompt
+
+    deps = _ev_overnight_deps()
+    findings = deps.findings()
+    codes = {finding.code for finding in findings}
+    assert "overnight_ev_charging" in codes
+    assert "high_overnight_baseload" not in codes
+
+    report = build_engine_report(
+        deps.period_metrics(),
+        findings,
+        deps.sensor_health(),
+        language="en",
+        grid_import=deps.config.entities.grid_import,
+    )
+    recommendation_codes = {item.finding_type for item in report.recommendations}
+    assert "overnight_ev_charging" not in recommendation_codes
+
+    note = "This is charging cost, not an unexplained baseload spike and not savings."
+    assert "Overnight EV charging on 2026-12-20" in report.summary
+    assert "EV charger was running" in report.summary
+    assert report.summary.count(note) == 1
+    duplicated = (
+        "Overnight EV charging on 2026-12-20 Overnight grid import rose because "
+        "the EV charger was running."
+    )
+    blob = " ".join(
+        [report.summary]
+        + [item.title for item in report.recommendations]
+        + [item.action for item in report.recommendations]
+        + [item.evidence for item in report.recommendations]
+    )
+    assert duplicated not in blob
+    recommendation_text = " ".join(
+        item.action + " " + item.evidence for item in report.recommendations
+    )
+    assert note not in recommendation_text
+
+    ask_prompt = followup_context_prompt(
+        "Why was overnight import high on 2026-12-20?",
+        deps,
+        report,
+    )
+    assert "overnight_ev_charging" in ask_prompt
+    summary = summary_prompt(report, caller_prompt=None, findings=findings)
+    assert "overnight_ev_charging" in summary
+    assert "Informational findings (not recommendations):" in summary
+
+
+def test_spanish_overnight_ev_charging_is_explained_once_in_the_summary() -> None:
+    deps = _ev_overnight_deps(language="es")
+    report = build_engine_report(
+        deps.period_metrics(),
+        deps.findings(),
+        deps.sensor_health(),
+        language="es",
+        grid_import=deps.config.entities.grid_import,
+    )
+    assert "overnight_ev_charging" not in {item.finding_type for item in report.recommendations}
+    note = "Es coste de carga, no un pico de consumo base inexplicado ni un ahorro."
+    assert "Carga nocturna del VE el 2026-12-20" in report.summary
+    assert report.summary.count(note) == 1
+
+
+def test_llm_summary_keeps_overnight_ev_attribution_out_of_recommendations() -> None:
+    deps = _ev_overnight_deps()
+    omitted = run_analysis_sync(
+        deps.config,
+        deps.data_source,
+        days=deps.days,
+        model=_summary_model("The analysed week stayed read-only."),
+        deps=deps,
+    )
+    assert "overnight_ev_charging" not in {item.finding_type for item in omitted.recommendations}
+    assert omitted.summary.count(
+        "This is charging cost, not an unexplained baseload spike and not savings."
+    ) == 1
+    assert "EV charger was running" in omitted.summary
+
+    attributed = "The overnight load is EV charging by the charger."
+    kept = run_analysis_sync(
+        deps.config,
+        deps.data_source,
+        days=deps.days,
+        model=_summary_model(attributed),
+        deps=deps,
+    )
+    assert kept.summary == attributed
+    assert "overnight_ev_charging" not in {item.finding_type for item in kept.recommendations}
+
+
+def _overnight_ev_finding() -> FindingView:
+    return FindingView(
+        code="overnight_ev_charging",
+        severity="info",
+        title="Overnight EV charging on 2026-12-20",
+        evidence={"date": "2026-12-20"},
+        estimated_impact_eur=None,
+    )
+
+
+def test_overnight_ev_attribution_requires_both_signals_in_one_sentence() -> None:
+    from energy_advisor.agent.advisor import (
+        ensure_overnight_ev_attribution,
+        summary_attributes_overnight_ev,
+    )
+
+    split = (
+        "Overnight import stayed high after midnight. "
+        "Daytime EV charging ran during peak tariff hours."
+    )
+    assert summary_attributes_overnight_ev(split) is False
+    repaired = ensure_overnight_ev_attribution(
+        split,
+        [_overnight_ev_finding()],
+        language="en",
+    )
+    assert repaired.startswith(split)
+    assert "EV charger was running" in repaired
+
+    same_sentence = "The overnight load is EV charging by the charger."
+    assert summary_attributes_overnight_ev(same_sentence) is True
+    assert (
+        ensure_overnight_ev_attribution(
+            same_sentence,
+            [_overnight_ev_finding()],
+            language="en",
+        )
+        == same_sentence
+    )
+
+
+def test_overnight_ev_attribution_inserts_missing_sentence_punctuation() -> None:
+    from energy_advisor.agent.advisor import ensure_overnight_ev_attribution
+
+    repaired = ensure_overnight_ev_attribution(
+        "The analysed week stayed read-only",
+        [_overnight_ev_finding()],
+        language="en",
+    )
+    assert repaired.startswith("The analysed week stayed read-only. Overnight EV charging")
+    assert "read-only Overnight" not in repaired

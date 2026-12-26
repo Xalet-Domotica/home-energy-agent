@@ -641,6 +641,10 @@ def ev_overnight_attribution():
             return _incorrect("report falsely raised high_overnight_baseload")
         if "overnight_ev_charging" not in engine_codes:
             return _incorrect("engine did not attribute the overnight load to EV charging")
+        if "overnight_ev_charging" in codes:
+            return _incorrect(
+                "report listed informational overnight_ev_charging as a recommendation"
+            )
         text = _report_text(report)
         if answer:
             text = f"{text}\n{answer}"
