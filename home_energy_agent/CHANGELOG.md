@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8
+
+- Restyle Ask as a chat thread above the question box, with Send / Enter, starter questions, and Clear chat / Limpiar chat.
+- Keep Ask progress, errors, and answers in that thread instead of flashing "Asking…" at the top of the Ingress panel.
+- Stream honest harness stages from `POST /api/ask/stream` while the model runs, then collapse those steps above the guarded answer.
+- Keep `POST /api/ask` unchanged, including euro rounding and the cost-versus-savings polarity check.
+
 ## 0.3.7
 
 - Keep Ask answers that give forward-looking savings advice, such as "How would I save money and why?", instead of treating ordinary "save" or "potential savings" wording as a cost-polarity inversion.

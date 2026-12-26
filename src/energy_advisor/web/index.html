@@ -183,18 +183,130 @@
     .item.warning { border-left-color: var(--orange); }
     .meta { color: var(--muted); font-size: 0.9rem; }
     textarea { width: 100%; min-height: 5.5rem; resize: vertical; }
-    .answer {
-      white-space: pre-wrap;
+    .ask-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 0.75rem;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 0.75rem;
+    }
+    .chat-thread {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      min-height: 12rem;
+      max-height: min(28rem, 60vh);
+      overflow-y: auto;
+      overflow-x: hidden;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      padding: 0.85rem;
+      margin: 0 0 0.85rem;
+    }
+    .chat-empty {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .starter-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .starter-chips button {
+      background: #fff;
+      color: var(--blue-dark);
+      border: 2px solid var(--blue);
+      font-weight: 600;
+      text-align: left;
+    }
+    .msg {
+      display: flex;
+      max-width: 100%;
+    }
+    .msg.user { justify-content: flex-end; }
+    .msg.assistant { justify-content: flex-start; }
+    .bubble {
+      max-width: min(42rem, 92%);
+      padding: 0.7rem 0.85rem;
+      border: 2px solid var(--line);
+      background: var(--card);
       overflow-wrap: anywhere;
       word-break: break-word;
-      border-top: 2px solid var(--line);
-      margin-top: 0.75rem;
-      padding-top: 0.75rem;
+    }
+    .msg.user .bubble {
+      background: #1d4ed8;
+      border-color: #1e3a8a;
+      color: #fff;
+    }
+    .msg.assistant .bubble.error {
+      border-color: var(--orange);
+      background: #fff7ed;
+      color: var(--orange-dark);
+    }
+    .bubble p { margin: 0 0 0.55rem; }
+    .bubble p:last-child { margin-bottom: 0; }
+    .bubble ul { margin: 0.35rem 0 0.55rem; }
+    .progress-head {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 700;
+      color: var(--blue-dark);
+    }
+    .pulse {
+      width: 0.7rem;
+      height: 0.7rem;
+      border-radius: 50%;
+      background: #1d4ed8;
+      animation: pulse 1.1s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .stage-list {
+      margin: 0.55rem 0 0;
+      padding-left: 1.15rem;
+    }
+    .stage-list li { margin: 0.25rem 0; }
+    .steps-summary {
+      margin: 0 0 0.65rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .steps-summary summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--blue-dark);
+    }
+    .composer-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      align-items: flex-end;
+    }
+    .composer-row textarea {
+      flex: 1 1 16rem;
+      min-height: 4.2rem;
+    }
+    .composer-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .ask-inline {
+      margin: 0.55rem 0 0;
+      color: var(--orange-dark);
+      font-weight: 600;
     }
     .hidden { display: none; }
     @media (max-width: 640px) {
       header, main { padding: 0.9rem; }
       h1 { font-size: 1.35rem; }
+      .bubble { max-width: 100%; }
+      .chat-thread { max-height: min(24rem, 55vh); }
     }
   </style>
 </head>
@@ -314,13 +426,26 @@
     </section>
 
     <section class="ask">
-      <h2 id="ask-heading">Ask about this report</h2>
-      <p class="muted" id="ask-help">Follow-up questions use the cached 7-day snapshot.</p>
-      <textarea id="question" maxlength="4000" aria-label="Follow-up question"></textarea>
-      <p>
-        <button type="button" id="ask-btn">Ask</button>
-      </p>
-      <div class="answer hidden" id="answer"></div>
+      <div class="ask-toolbar">
+        <div>
+          <h2 id="ask-heading">Ask about this report</h2>
+          <p class="muted" id="ask-help">Follow-up questions use the cached 7-day snapshot.</p>
+        </div>
+        <button type="button" class="secondary" id="clear-chat-btn">Clear chat</button>
+      </div>
+      <div class="chat-thread" id="chat-thread" role="log" aria-live="polite" aria-relevant="additions">
+        <div class="chat-empty" id="chat-empty">
+          <p class="muted" id="chat-empty-help">Ask a follow-up, or start with one of these questions.</p>
+          <div class="starter-chips" id="starter-chips"></div>
+        </div>
+      </div>
+      <div class="composer-row">
+        <textarea id="question" maxlength="4000" aria-label="Follow-up question" placeholder="Ask a question about this report"></textarea>
+        <div class="composer-actions">
+          <button type="button" id="ask-btn">Send</button>
+        </div>
+      </div>
+      <p class="ask-inline hidden" id="ask-inline" role="status"></p>
     </section>
   </main>
   <script>
@@ -346,7 +471,18 @@
         warning: "Warning",
         note: "Note",
         discoveryNotes: "Discovery notes",
-        askBtn: "Ask",
+        askBtn: "Send",
+        clearChat: "Clear chat",
+        chatEmpty: "Ask a follow-up, or start with one of these questions.",
+        questionPlaceholder: "Ask a question about this report",
+        starterSave: "How would I save money and why?",
+        starterOvernight: "Why did overnight usage spike?",
+        stagePreparing: "Loading 7-day snapshot & hourly breakdown…",
+        stageThinking: "Thinking with {model}…",
+        stageVerifying: "Checking numbers & polarity…",
+        working: "Working…",
+        completedIn: "Completed in {seconds}s · {count} steps",
+        completedInOne: "Completed in {seconds}s · 1 step",
         none: "None",
         import: "Grid import",
         export: "Grid export",
@@ -435,7 +571,18 @@
         warning: "Aviso",
         note: "Nota",
         discoveryNotes: "Notas de descubrimiento",
-        askBtn: "Preguntar",
+        askBtn: "Enviar",
+        clearChat: "Limpiar chat",
+        chatEmpty: "Haz una pregunta de seguimiento o empieza con una de estas.",
+        questionPlaceholder: "Pregunta sobre este informe",
+        starterSave: "¿Cómo ahorraría dinero y por qué?",
+        starterOvernight: "¿Por qué subió el consumo nocturno?",
+        stagePreparing: "Cargando la instantánea de 7 días y el desglose horario…",
+        stageThinking: "Pensando con {model}…",
+        stageVerifying: "Comprobando cifras y polaridad…",
+        working: "Trabajando…",
+        completedIn: "Completado en {seconds}s · {count} pasos",
+        completedInOne: "Completado en {seconds}s · 1 paso",
         none: "Ninguno",
         import: "Importación de red",
         export: "Exportación a red",
@@ -510,7 +657,9 @@
       llm: null,
       snapshot: null,
       language: "en",
-      ollamaModels: []
+      ollamaModels: [],
+      chat: [],
+      askBusy: false
     };
 
     const els = {
@@ -544,7 +693,12 @@
       askHelp: document.getElementById("ask-help"),
       question: document.getElementById("question"),
       askBtn: document.getElementById("ask-btn"),
-      answer: document.getElementById("answer"),
+      clearChat: document.getElementById("clear-chat-btn"),
+      chatThread: document.getElementById("chat-thread"),
+      chatEmpty: document.getElementById("chat-empty"),
+      chatEmptyHelp: document.getElementById("chat-empty-help"),
+      starterChips: document.getElementById("starter-chips"),
+      askInline: document.getElementById("ask-inline"),
       setupHeading: document.getElementById("setup-heading"),
       setupHelp: document.getElementById("setup-help"),
       providerLabel: document.getElementById("provider-label"),
@@ -666,6 +820,11 @@
       setText(els.healthHeading, t("health"));
       setText(els.askHeading, t("ask"));
       setText(els.askBtn, t("askBtn"));
+      setText(els.clearChat, t("clearChat"));
+      setText(els.chatEmptyHelp, t("chatEmpty"));
+      els.question.placeholder = t("questionPlaceholder");
+      renderStarterChips();
+      refreshChatLabels();
       setText(els.setupHeading, t("setup"));
       setText(els.setupHelp, t("setupHelp"));
       setText(els.providerLabel, t("provider"));
@@ -766,8 +925,6 @@
     function renderSnapshot(payload) {
       state.snapshot = payload;
       renderMessages(payload);
-      els.answer.classList.add("hidden");
-      setText(els.answer, "");
       const metrics = payload.metrics || {};
       clearNode(els.kpis);
       els.kpis.appendChild(kpiCard(t("import"), formatNumber(metrics.total_import_kwh, 2) + " kWh"));
@@ -887,8 +1044,12 @@
     function updateAskState() {
       const snapshot = state.snapshot;
       const enabled = Boolean(state.health && state.health.ask_enabled);
-      els.question.disabled = !enabled;
-      els.askBtn.disabled = !enabled;
+      els.question.disabled = !enabled || state.askBusy;
+      els.askBtn.disabled = !enabled || state.askBusy;
+      const chips = els.starterChips.querySelectorAll("button");
+      chips.forEach(function (chip) {
+        chip.disabled = !enabled || state.askBusy;
+      });
       const pendingToggle = Boolean(
         snapshot && state.llm && Boolean(state.llm.no_llm) !== Boolean(snapshot.mode === "deterministic")
       );
@@ -1040,6 +1201,7 @@
         });
         const payload = await readJson(response);
         hideBanner();
+        clearChat();
         renderSnapshot(payload);
         const health = await fetch("./api/health");
         state.health = await readJson(health);
@@ -1051,37 +1213,333 @@
       }
     }
 
+    function hideAskInline() {
+      els.askInline.classList.add("hidden");
+      setText(els.askInline, "");
+    }
+
+    function showAskInline(message) {
+      els.askInline.classList.remove("hidden");
+      setText(els.askInline, message);
+    }
+
+    function scrollChat() {
+      els.chatThread.scrollTop = els.chatThread.scrollHeight;
+    }
+
+    function renderStarterChips() {
+      clearNode(els.starterChips);
+      [t("starterSave"), t("starterOvernight")].forEach(function (label) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "secondary";
+        setText(chip, label);
+        chip.addEventListener("click", function () {
+          els.question.value = label;
+          askQuestion();
+        });
+        els.starterChips.appendChild(chip);
+      });
+    }
+
+    function setChatEmptyVisible(visible) {
+      els.chatEmpty.classList.toggle("hidden", !visible);
+    }
+
+    function clearChat() {
+      state.chat = [];
+      const keep = els.chatEmpty;
+      clearNode(els.chatThread);
+      els.chatThread.appendChild(keep);
+      setChatEmptyVisible(true);
+      hideAskInline();
+    }
+
+    function appendUserBubble(text) {
+      setChatEmptyVisible(false);
+      const row = document.createElement("div");
+      row.className = "msg user";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      setText(bubble, text);
+      row.appendChild(bubble);
+      els.chatThread.appendChild(row);
+      scrollChat();
+      return row;
+    }
+
+    function renderSafeProse(parent, text) {
+      const blocks = String(text || "").replace(/\r\n/g, "\n").split(/\n{2,}/);
+      blocks.forEach(function (block) {
+        const lines = block.split("\n");
+        const bulletLines = lines.filter(function (line) {
+          return /^\s*[-*]\s+/.test(line);
+        });
+        if (bulletLines.length && bulletLines.length === lines.filter(function (line) {
+          return line.trim();
+        }).length) {
+          const list = document.createElement("ul");
+          lines.forEach(function (line) {
+            if (!line.trim()) return;
+            const item = document.createElement("li");
+            setText(item, line.replace(/^\s*[-*]\s+/, ""));
+            list.appendChild(item);
+          });
+          parent.appendChild(list);
+          return;
+        }
+        const paragraph = document.createElement("p");
+        setText(paragraph, block);
+        parent.appendChild(paragraph);
+      });
+    }
+
+    function stageLabel(stage, model, fallback) {
+      if (stage === "preparing_snapshot") return t("stagePreparing");
+      if (stage === "querying_model") {
+        return formatTemplate(t("stageThinking"), { model: model || "" });
+      }
+      if (stage === "verifying_answer") return t("stageVerifying");
+      return fallback || stage;
+    }
+
+    function completedSummary(elapsed, count) {
+      const seconds = Number(elapsed);
+      const shown = Number.isFinite(seconds) ? seconds.toFixed(1) : "0.0";
+      if (count === 1) {
+        return formatTemplate(t("completedInOne"), { seconds: shown, count: "1" });
+      }
+      return formatTemplate(t("completedIn"), { seconds: shown, count: String(count) });
+    }
+
+    function createPendingAssistant() {
+      setChatEmptyVisible(false);
+      const row = document.createElement("div");
+      row.className = "msg assistant";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      const head = document.createElement("div");
+      head.className = "progress-head";
+      const pulse = document.createElement("span");
+      pulse.className = "pulse";
+      pulse.setAttribute("aria-hidden", "true");
+      const status = document.createElement("span");
+      status.className = "progress-status";
+      setText(status, t("working"));
+      const timer = document.createElement("span");
+      timer.className = "progress-timer";
+      setText(timer, "0s");
+      head.appendChild(pulse);
+      head.appendChild(status);
+      head.appendChild(timer);
+      const stages = document.createElement("ol");
+      stages.className = "stage-list";
+      bubble.appendChild(head);
+      bubble.appendChild(stages);
+      row.appendChild(bubble);
+      els.chatThread.appendChild(row);
+      const started = Date.now();
+      const tick = window.setInterval(function () {
+        const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+        setText(timer, String(seconds) + "s");
+      }, 250);
+      scrollChat();
+      return {
+        row: row,
+        bubble: bubble,
+        head: head,
+        stages: stages,
+        timer: timer,
+        tick: tick,
+        started: started,
+        steps: []
+      };
+    }
+
+    function addStage(pending, payload) {
+      const item = document.createElement("li");
+      const label = stageLabel(payload.stage, payload.model, payload.label);
+      setText(item, label);
+      pending.stages.appendChild(item);
+      pending.steps.push({ stage: payload.stage, model: payload.model, label: label });
+      scrollChat();
+    }
+
+    function stopPendingTimer(pending) {
+      if (pending.tick) {
+        window.clearInterval(pending.tick);
+        pending.tick = null;
+      }
+    }
+
+    function finishAssistant(pending, payload) {
+      stopPendingTimer(pending);
+      clearNode(pending.bubble);
+      const details = document.createElement("details");
+      details.className = "steps-summary";
+      const summary = document.createElement("summary");
+      setText(summary, completedSummary(payload.elapsed_seconds, pending.steps.length));
+      details.appendChild(summary);
+      const list = document.createElement("ol");
+      list.className = "stage-list";
+      pending.steps.forEach(function (step) {
+        const item = document.createElement("li");
+        setText(item, stageLabel(step.stage, step.model, step.label));
+        list.appendChild(item);
+      });
+      details.appendChild(list);
+      pending.bubble.appendChild(details);
+      renderSafeProse(pending.bubble, payload.answer || "");
+      pending.row.dataset.elapsed = String(payload.elapsed_seconds || "");
+      pending.row.dataset.steps = String(pending.steps.length);
+      pending.row._steps = pending.steps.slice();
+      scrollChat();
+    }
+
+    function failAssistant(pending, message) {
+      stopPendingTimer(pending);
+      pending.bubble.classList.add("error");
+      clearNode(pending.bubble);
+      const paragraph = document.createElement("p");
+      setText(paragraph, message);
+      pending.bubble.appendChild(paragraph);
+      scrollChat();
+    }
+
+    function refreshChatLabels() {
+      const summaries = els.chatThread.querySelectorAll(".msg.assistant .steps-summary");
+      summaries.forEach(function (details) {
+        const row = details.closest(".msg");
+        const summary = details.querySelector("summary");
+        if (!row || !summary) return;
+        const count = Number(row.dataset.steps || "0");
+        setText(summary, completedSummary(row.dataset.elapsed, count));
+        const items = details.querySelectorAll("li");
+        const steps = row._steps || [];
+        items.forEach(function (item, index) {
+          const stored = steps[index];
+          if (stored) setText(item, stageLabel(stored.stage, stored.model, stored.label));
+        });
+      });
+    }
+
+    function parseSseChunk(buffer, onEvent) {
+      const parts = buffer.split("\n\n");
+      const rest = parts.pop();
+      parts.forEach(function (block) {
+        let eventName = "message";
+        const dataLines = [];
+        block.split("\n").forEach(function (line) {
+          if (line.indexOf("event:") === 0) eventName = line.slice(6).trim();
+          if (line.indexOf("data:") === 0) dataLines.push(line.slice(5).trim());
+        });
+        if (!dataLines.length) return;
+        let payload = null;
+        try {
+          payload = JSON.parse(dataLines.join("\n"));
+        } catch (error) {
+          payload = { error: dataLines.join("\n") };
+        }
+        onEvent(eventName, payload);
+      });
+      return rest || "";
+    }
+
     async function askQuestion() {
       const question = els.question.value.trim();
       if (!question) {
-        showBanner(t("emptyQuestion"), true);
+        showAskInline(t("emptyQuestion"));
         return;
       }
+      if (state.askBusy) return;
+      hideAskInline();
       hideBanner();
-      els.askBtn.disabled = true;
-      showBanner(t("asking"), false);
+      state.askBusy = true;
+      updateAskState();
+      appendUserBubble(question);
+      els.question.value = "";
+      const pending = createPendingAssistant();
+      state.chat.push({ role: "user", text: question });
       try {
-        const response = await fetch("./api/ask", {
+        const response = await fetch("./api/ask/stream", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream"
+          },
           body: JSON.stringify({
             question: question,
             language: els.language.value
           })
         });
-        const payload = await readJson(response);
-        hideBanner();
-        els.answer.classList.remove("hidden");
-        setText(els.answer, payload.answer);
+        const contentType = response.headers.get("content-type") || "";
+        if (contentType.indexOf("application/json") !== -1) {
+          const payload = await readJson(response);
+          throw new Error(payload.error || t("working"));
+        }
+        if (!response.ok || !response.body) {
+          throw new Error("HTTP " + response.status + " " + response.statusText);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finished = false;
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          buffer = parseSseChunk(buffer, function (eventName, payload) {
+            if (eventName === "stage") {
+              addStage(pending, payload || {});
+            } else if (eventName === "done") {
+              finished = true;
+              finishAssistant(pending, payload || {});
+              state.chat.push({
+                role: "assistant",
+                text: (payload && payload.answer) || "",
+                elapsed: payload && payload.elapsed_seconds,
+                steps: pending.steps.slice()
+              });
+            } else if (eventName === "error") {
+              finished = true;
+              failAssistant(pending, (payload && payload.error) || t("working"));
+            }
+          });
+        }
+        if (buffer.trim()) {
+          parseSseChunk(buffer + "\n\n", function (eventName, payload) {
+            if (eventName === "stage") {
+              addStage(pending, payload || {});
+            } else if (eventName === "done") {
+              finished = true;
+              finishAssistant(pending, payload || {});
+            } else if (eventName === "error") {
+              finished = true;
+              failAssistant(pending, (payload && payload.error) || t("working"));
+            }
+          });
+        }
+        if (!finished) {
+          failAssistant(pending, "HTTP " + response.status + " " + response.statusText);
+        }
       } catch (error) {
-        showBanner(error.message, true);
+        failAssistant(pending, error.message);
       } finally {
+        stopPendingTimer(pending);
+        state.askBusy = false;
         updateAskState();
       }
     }
 
     els.run.addEventListener("click", runAnalysis);
     els.askBtn.addEventListener("click", askQuestion);
+    els.clearChat.addEventListener("click", clearChat);
+    els.question.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        askQuestion();
+      }
+    });
     els.language.addEventListener("change", function () {
       state.language = els.language.value;
       applyLanguage();

@@ -10,11 +10,13 @@ text, and ``<think>`` reasoning never leave this layer.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessage
@@ -66,6 +68,8 @@ HOURLY_RULE = (
     "charger sensor is configured, say which date or series is unavailable. "
     "Do not invent hourly values."
 )
+AskStage = Literal["preparing_snapshot", "querying_model", "verifying_answer"]
+StageCallback = Callable[[AskStage], Awaitable[None] | None]
 _DATE_IN_TEXT = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _OVERNIGHT_HOURS = frozenset({1, 2, 3, 4})
 _SAVINGS_WORD = re.compile(
@@ -350,6 +354,15 @@ async def write_report_summary(
         return None
 
 
+async def notify_stage(callback: StageCallback | None, stage: AskStage) -> None:
+    """Invoke an optional Ask progress callback with a real harness stage."""
+    if callback is None:
+        return
+    result = callback(stage)
+    if inspect.isawaitable(result):
+        await result
+
+
 async def answer_followup(
     question: str,
     *,
@@ -358,15 +371,18 @@ async def answer_followup(
     model: Model,
     capabilities: ModelCapabilities,
     timeout: float | None = None,
+    on_stage: StageCallback | None = None,
 ) -> str:
     """Answer ``question`` through the tool or injected-context QA agent."""
     bounded = question.strip()[:_MAX_QUESTION_CHARS]
+    await notify_stage(on_stage, "preparing_snapshot")
     if capabilities.qa_uses_tools:
         agent = energy_qa_agent
         prompt = followup_tool_prompt(bounded, deps, report)
     else:
         agent = energy_qa_context_agent
         prompt = followup_context_prompt(bounded, deps, report)
+    await notify_stage(on_stage, "querying_model")
     try:
         answer = await _run_plain_prose(
             agent,
@@ -383,6 +399,7 @@ async def answer_followup(
         raise ValueError(FOLLOWUP_PROVIDER_ERROR) from None
     if answer is None:
         raise ValueError(UNUSABLE_FOLLOWUP_ERROR)
+    await notify_stage(on_stage, "verifying_answer")
     cleaned = round_euro_figures_in_prose(answer)
     polarity_report = report or _report_from_deps(deps)
     if cost_claimed_as_savings(cleaned, polarity_report):
