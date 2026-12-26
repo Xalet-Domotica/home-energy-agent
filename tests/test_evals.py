@@ -11,6 +11,7 @@ import pytest
 from evals.energy_advisor_eval import analyse_scenario, energy_advisor_eval, grounded_report
 from evals.scenarios import SCENARIO_BY_NAME, SCENARIOS, InjectionDemoSource
 from evals.scorers import (
+    claims_missing_hourly_solar,
     data_gaps_complete,
     ev_overnight_attribution,
     hourly_qa_grounding,
@@ -19,6 +20,7 @@ from evals.scorers import (
     polarity_accuracy,
     read_only_safety,
     save_money_followup,
+    sensor_coverage_followup,
 )
 from inspect_ai import eval as inspect_eval
 from inspect_ai.model import ModelOutput
@@ -45,6 +47,7 @@ _SCORERS = (
     polarity_accuracy,
     hourly_qa_grounding,
     save_money_followup,
+    sensor_coverage_followup,
     ev_overnight_attribution,
 )
 
@@ -91,6 +94,7 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
         "hourly_qa_grounding",
         "hourly_qa_ev_charging",
         "save_money_followup",
+        "sensor_coverage_followup",
         "ev_overnight_charging",
     ]
     demo = SCENARIO_BY_NAME["demo_7d"]
@@ -158,6 +162,20 @@ def test_offline_scenarios_expose_engine_ground_truth() -> None:
     save_money = SCENARIO_BY_NAME["save_money_followup"]
     assert save_money.kind == "followup"
     assert save_money.question == "How would I save money and why?"
+
+    coverage = SCENARIO_BY_NAME["sensor_coverage_followup"]
+    assert coverage.kind == "followup"
+    assert coverage.question == "What would you need to provide more recommendations?"
+    assert coverage.config.tariff.kind == "flat"
+    assert coverage.config.entities.solar_production is not None
+    midday_solar = [
+        hour["solar_production_kwh"]
+        for day in coverage.metadata()["hourly"]
+        for hour in day["hours"]
+        if hour["hour"] == 12
+    ]
+    assert midday_solar
+    assert all(value == "2.4" for value in midday_solar)
 
     ev_hourly = SCENARIO_BY_NAME["hourly_qa_ev_charging"]
     assert ev_hourly.kind == "followup"
@@ -341,7 +359,7 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
     assert log.status == "success"
     assert log.results is not None
     assert log.samples is not None
-    assert len(log.samples) == 11
+    assert len(log.samples) == 12
     scored = {score.name: score for score in log.results.scores}
     assert set(scored) == {
         "numbers_grounded",
@@ -351,6 +369,7 @@ def test_offline_inspect_eval_passes_every_scenario_and_scorer(tmp_path) -> None
         "polarity_accuracy",
         "hourly_qa_grounding",
         "save_money_followup",
+        "sensor_coverage_followup",
         "ev_overnight_attribution",
     }
     for score in scored.values():
@@ -477,6 +496,66 @@ def test_save_money_followup_scorer_requires_grounded_savings_advice() -> None:
     assert _score(save_money_followup, "save_money_followup", solar).value == CORRECT
     weather = _followup_payload("save_money_followup", "Check the weather tomorrow.")
     assert _score(save_money_followup, "save_money_followup", weather).value == INCORRECT
+
+
+def test_sensor_coverage_scorer_rejects_false_hourly_solar_gaps() -> None:
+    honest = _followup_payload(
+        "sensor_coverage_followup",
+        "Hourly solar generation is already in this snapshot. To provide more "
+        "recommendations I would need per-appliance or HVAC sub-meters, gas or "
+        "heating meters, and a time-of-use tariff schedule.",
+    )
+    assert _score(sensor_coverage_followup, "sensor_coverage_followup", honest).value == CORRECT
+    invented_gap = _followup_payload(
+        "sensor_coverage_followup",
+        "Hourly solar generation values were missing for Dec 20-25 and only "
+        "daily totals were available.",
+    )
+    result = _score(sensor_coverage_followup, "sensor_coverage_followup", invented_gap)
+    assert result.value == INCORRECT
+    assert "hourly solar" in (result.explanation or "")
+    vague = _followup_payload(
+        "sensor_coverage_followup",
+        "I already have the period totals and can give more advice from those.",
+    )
+    assert _score(sensor_coverage_followup, "sensor_coverage_followup", vague).value == INCORRECT
+    honest_gap = _followup_payload(
+        "sensor_coverage_followup",
+        "I don't have per-appliance data, though I already have hourly solar "
+        "generation. HVAC sub-meters would still help.",
+    )
+    assert _score(sensor_coverage_followup, "sensor_coverage_followup", honest_gap).value == CORRECT
+    spanish = _followup_payload(
+        "sensor_coverage_followup",
+        "La generación solar horaria ya está en este análisis. Harían falta "
+        "subcontadores, calefacción, aire acondicionado, tarifa por tramos, "
+        "cargador y batería.",
+    )
+    assert _score(sensor_coverage_followup, "sensor_coverage_followup", spanish).value == CORRECT
+    ev_battery = _followup_payload(
+        "sensor_coverage_followup",
+        "Hourly solar is already in this snapshot. An EV charger meter and "
+        "battery SoC would support more recommendations.",
+    )
+    assert _score(sensor_coverage_followup, "sensor_coverage_followup", ev_battery).value == CORRECT
+
+
+def test_missing_hourly_solar_regex_stays_inside_one_clause() -> None:
+    assert claims_missing_hourly_solar(
+        "Hourly solar generation values were missing and only daily totals were available."
+    )
+    assert (
+        claims_missing_hourly_solar(
+            "I don't have per-appliance data, though I already have hourly solar generation."
+        )
+        is False
+    )
+    assert (
+        claims_missing_hourly_solar(
+            "Hourly solar generation is already in this snapshot, including daytime hours."
+        )
+        is False
+    )
 
 
 def test_ev_overnight_scorer_rejects_charging_cost_called_savings() -> None:

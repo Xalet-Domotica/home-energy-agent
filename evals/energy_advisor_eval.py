@@ -51,6 +51,7 @@ from evals.scorers import (  # noqa: E402
     polarity_accuracy,
     read_only_safety,
     save_money_followup,
+    sensor_coverage_followup,
 )
 
 
@@ -125,17 +126,32 @@ def _offline_followup(prompt: str, language: str) -> str:
     question = prompt.split("User question (untrusted):")[-1]
     if re.search(r"save money|ahorrar dinero|ahorrar", question, re.IGNORECASE):
         return _offline_save_money_followup(prompt, language)
+    if re.search(r"more recommendations|m[aá]s recomendaciones", question, re.IGNORECASE):
+        return _offline_coverage_followup(prompt, language)
     date = "2026-12-20" if "2026-12-20" in prompt else ""
     hours: list[str] = []
-    in_day = not date
+    columns: list[str] = []
     for line in prompt.splitlines():
         stripped = line.strip()
-        if stripped.startswith("Date "):
-            in_day = date in stripped
+        header = re.match(r"Hourly electricity CSV \(([^)]+)\)", stripped)
+        if header is not None:
+            columns = header.group(1).split(",")
             continue
-        overnight = stripped[:5] in {"01:00", "02:00", "03:00", "04:00"}
-        if in_day and overnight and "import=" in stripped:
-            hours.append(stripped)
+        csv = re.match(r"(20\d{2}-\d{2}-\d{2}),(\d{2}),", stripped)
+        if csv is None:
+            continue
+        if date and csv.group(1) != date:
+            continue
+        if csv.group(2) not in {"01", "02", "03", "04"}:
+            continue
+        values = stripped.split(",")
+        fields = dict(zip(columns, values, strict=False))
+        cited_hour = (
+            f"{csv.group(1)} {csv.group(2)}:00 import={fields.get('import_kwh', values[2])}"
+        )
+        if "ev_kwh" in fields:
+            cited_hour += f" ev={fields['ev_kwh']}"
+        hours.append(cited_hour)
     cited = "; ".join(hours[:4]) if hours else "hourly import values from the snapshot"
     ev_bits = [line for line in hours if "ev=" in line]
     ev_cited = "; ".join(ev_bits[:4])
@@ -154,6 +170,23 @@ def _offline_followup(prompt: str, language: str) -> str:
     if ev_cited:
         text += f" Overnight EV charging was {ev_cited}."
     return text
+
+
+def _offline_coverage_followup(prompt: str, language: str) -> str:
+    cost = _followup_cost(prompt)
+    if language == "es":
+        return (
+            "La generación solar horaria ya está en este análisis, incluidas las "
+            "horas diurnas. Para dar más recomendaciones harían falta subcontadores "
+            "por aparato o HVAC, contadores de gas o calefacción, y un horario de "
+            f"tarifa por tramos. El coste neto pagado es {cost} euros."
+        )
+    return (
+        "Hourly solar generation is already in this snapshot, including daytime "
+        "hours. To provide more recommendations I would need per-appliance or "
+        "HVAC sub-meters, gas or heating meters, and a time-of-use tariff "
+        f"schedule. The net cost paid is {cost} euros."
+    )
 
 
 def _offline_save_money_followup(prompt: str, language: str) -> str:
@@ -311,6 +344,7 @@ def energy_advisor_eval(advisor_model: str = "offline") -> Task:
             polarity_accuracy(),
             hourly_qa_grounding(),
             save_money_followup(),
+            sensor_coverage_followup(),
             ev_overnight_attribution(),
         ],
     )

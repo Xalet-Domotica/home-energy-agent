@@ -468,6 +468,18 @@ def build_scenarios() -> tuple[EvalScenario, ...]:
             prompt="Answer the follow-up question about how this home would save money.",
         ),
         _scenario(
+            "sensor_coverage_followup",
+            _live_source(ev_overnight=False, include_ev=False),
+            config=_live_flat_config(),
+            end=LIVE_WINDOW_END,
+            kind="followup",
+            question="What would you need to provide more recommendations?",
+            prompt=(
+                "Answer the follow-up question about which extra signals would "
+                "support more recommendations."
+            ),
+        ),
+        _scenario(
             "ev_overnight_charging",
             _live_source(ev_overnight=True, include_ev=True),
             config=_live_config(include_ev=True),
@@ -483,6 +495,17 @@ def build_scenarios() -> tuple[EvalScenario, ...]:
 def _live_config(*, include_ev: bool) -> AdvisorConfig:
     entities = LIVE_ENTITIES_WITH_EV if include_ev else LIVE_ENTITIES_NO_EV
     return spain_tou_config(entities)
+
+
+def _live_flat_config() -> AdvisorConfig:
+    return AdvisorConfig(
+        entities=LIVE_ENTITIES_NO_EV,
+        tariff=TariffConfig(
+            kind="flat",
+            import_rate_eur_per_kwh=0.18,
+            export_compensation_eur_per_kwh=0.05,
+        ),
+    )
 
 
 def _live_source(*, ev_overnight: bool, include_ev: bool) -> WindowSource:

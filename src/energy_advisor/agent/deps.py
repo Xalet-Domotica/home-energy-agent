@@ -117,6 +117,7 @@ class HourlyBreakdownHour(BaseModel):
     grid_export_kwh: Decimal | None
     solar_production_kwh: Decimal | None
     ev_charge_kwh: Decimal | None = None
+    battery_soc_pct: Decimal | None = None
 
 
 class HourlyDayBreakdown(BaseModel):
@@ -390,16 +391,18 @@ class AdvisorDeps:
             return self._findings
 
     def hourly_breakdown(self, day: str | date | None = None) -> list[HourlyDayBreakdown]:
-        """Per-day hourly import, export, solar, and EV charging.
+        """Per-day hourly import, export, solar, EV charging, and battery SoC.
 
         ``day`` is a local ``YYYY-MM-DD`` date or ``date``. When omitted,
         every day in the cached window is returned. This read never talks
         to Home Assistant again; it uses the hourly series already fetched
-        for metrics and findings.
+        for metrics and findings. EV and battery SoC stay ``None`` when
+        those sensors are not configured.
         """
         wanted = _as_date(day) if day is not None else None
         grouped: dict[date, list[HourlyBreakdownHour]] = {}
         include_ev = self.config.entities.ev_charger is not None
+        include_battery = self.config.entities.battery_soc is not None
         for point in self.hourly_points():
             point_day = point.timestamp.date()
             if wanted is not None and point_day != wanted:
@@ -413,6 +416,9 @@ class AdvisorDeps:
                     solar_production_kwh=optional_decimal(point.solar_production_kwh),
                     ev_charge_kwh=(
                         optional_decimal(point.ev_charge_kwh) if include_ev else None
+                    ),
+                    battery_soc_pct=(
+                        optional_decimal(point.battery_soc_pct) if include_battery else None
                     ),
                 )
             )

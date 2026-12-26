@@ -119,6 +119,7 @@ jobs:
               "language_match",
               "polarity_accuracy",
               "hourly_qa_grounding",
+              "sensor_coverage_followup",
               "ev_overnight_attribution",
           )
           REQUIRED_PERFECT = (

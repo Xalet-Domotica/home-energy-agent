@@ -581,7 +581,257 @@ def test_ask_prompt_scopes_hourly_rows_to_the_asked_date() -> None:
         capabilities=ModelCapabilities(provider="ollama", qa_uses_tools=False),
     )
     blob = "\n".join(seen)
-    assert "Date 2026-06-18:" in blob
-    assert "Date 2026-06-15:" not in blob
-    assert "01:00 import=0.80" in blob
+    rows = _csv_rows(blob)
+    assert "Date 2026-06-18 totals:" in blob
+    assert "Date 2026-06-15 totals:" not in blob
+    assert len(rows) == 24
+    assert all(row.startswith("2026-06-18,") for row in rows)
+    assert any(row.startswith("2026-06-18,01,0.80,") for row in rows)
     assert "Never say that hourly consumption data is missing" not in blob
+
+
+def test_ask_prompt_reports_an_outside_window_date() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    prompt = followup_context_prompt(
+        "What happened on 2026-06-01?",
+        _demo_deps(),
+        None,
+    )
+    assert "Date 2026-06-01: this date is outside the analysis window." in prompt
+    assert _csv_rows(prompt) == []
+    assert "2026-06-18,12," not in prompt
+
+
+def test_context_prompt_includes_every_hour_and_daytime_solar() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    prompt = followup_context_prompt(
+        "What would you need to provide more recommendations?",
+        _demo_deps(),
+        None,
+    )
+    rows = _csv_rows(prompt)
+    assert "Daily totals:" in prompt
+    assert "Date 2026-06-15 totals:" in prompt
+    assert (
+        "Hourly electricity CSV "
+        '(date,hour,import_kwh,export_kwh,solar_kwh,ev_kwh,battery_soc_pct); '
+        '"-" means a missing reading:'
+    ) in prompt
+    assert '"-" means a missing reading' in prompt
+    assert "Configured but no hourly readings" in prompt
+    assert len(rows) == 7 * 24
+    hours_by_day: dict[str, set[str]] = {}
+    for row in rows:
+        day, hour, *_rest = row.split(",")
+        hours_by_day.setdefault(day, set()).add(hour)
+    assert set(hours_by_day) == {
+        "2026-06-15",
+        "2026-06-16",
+        "2026-06-17",
+        "2026-06-18",
+        "2026-06-19",
+        "2026-06-20",
+        "2026-06-21",
+    }
+    assert all(hours == {f"{hour:02d}" for hour in range(24)} for hours in hours_by_day.values())
+    midday = next(row for row in rows if row.startswith("2026-06-18,12,"))
+    solar = Decimal(midday.split(",")[4])
+    assert solar > 0
+    overnight_solar = next(row for row in rows if row.startswith("2026-06-18,01,"))
+    assert overnight_solar.split(",")[4] == "0.00"
+    assert "overnight hours 01:00-04:00" not in prompt
+    assert len(prompt) < 16000
+
+
+def test_tool_prompt_includes_the_full_hourly_csv() -> None:
+    from energy_advisor.agent.harness import followup_tool_prompt
+
+    prompt = followup_tool_prompt(
+        "How much solar was generated at midday?",
+        _demo_deps(),
+        None,
+    )
+    rows = _csv_rows(prompt)
+    assert len(rows) == 7 * 24
+    assert any(row.startswith("2026-06-18,12,") and Decimal(row.split(",")[4]) > 0 for row in rows)
+    assert "Sensor coverage:" in prompt
+    assert "Use the tools for every number." in prompt
+
+
+def test_sensor_coverage_matches_configured_demo_sensors() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    prompt = followup_context_prompt(
+        "What would you need to provide more recommendations?",
+        _demo_deps(),
+        None,
+    )
+    coverage = _coverage_block(prompt)
+    available = coverage["available"]
+    missing = coverage["not_tracked"]
+    assert "hourly grid import" in available
+    assert "hourly grid export" in available
+    assert "hourly solar generation" in available
+    assert "hourly EV charging" in available
+    assert "hourly battery SoC" in available
+    assert "tariff type tou" in available
+    assert "EV charger" not in missing
+    assert "battery SoC" not in missing
+    assert "hourly solar generation" not in missing
+    assert "per-appliance / HVAC / AC sub-meters" in missing
+    assert "gas or heating meters" in missing
+    assert "time-of-use tariff schedule" not in missing
+
+
+def test_sensor_coverage_lists_unconfigured_ev_battery_and_flat_tariff() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+    from energy_advisor.config import EntityMapping, TariffConfig
+    from energy_advisor.demo_data import DemoDataSource
+
+    deps = AdvisorDeps(
+        config=AdvisorConfig(
+            entities=EntityMapping(
+                grid_import="sensor.grid_import_kwh",
+                grid_export="sensor.grid_export_kwh",
+                solar_production="sensor.solar_production_kwh",
+            ),
+            tariff=TariffConfig(
+                kind="flat",
+                import_rate_eur_per_kwh=0.18,
+                export_compensation_eur_per_kwh=0.06,
+            ),
+        ),
+        data_source=DemoDataSource(),
+        days=7,
+    )
+    prompt = followup_context_prompt(
+        "What would you need to provide more recommendations?",
+        deps,
+        None,
+    )
+    coverage = _coverage_block(prompt)
+    available = coverage["available"]
+    missing = coverage["not_tracked"]
+    assert "hourly solar generation" in available
+    assert "tariff type flat" in available
+    assert "hourly EV charging" not in available
+    assert "hourly battery SoC" not in available
+    assert "EV charger" in missing
+    assert "battery SoC" in missing
+    assert "time-of-use tariff schedule" in missing
+    assert "per-appliance / HVAC / AC sub-meters" in missing
+    assert "gas or heating meters" in missing
+    header = next(
+        line for line in prompt.splitlines() if line.startswith("Hourly electricity CSV")
+    )
+    assert "ev_kwh" not in header
+    assert "battery_soc_pct" not in header
+    assert "solar_kwh" in header
+    assert '"-" means a missing reading' in header
+
+
+def test_multi_date_question_keeps_the_full_window_csv() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    prompt = followup_context_prompt(
+        "Compare 2026-06-18 and 2026-06-20 solar, and also 2026-06-01.",
+        _demo_deps(),
+        None,
+    )
+    rows = _csv_rows(prompt)
+    assert len(rows) == 7 * 24
+    assert any(row.startswith("2026-06-18,12,") for row in rows)
+    assert any(row.startswith("2026-06-20,12,") for row in rows)
+    assert "Date 2026-06-15 totals:" in prompt
+    assert "Date 2026-06-01: this date is outside the analysis window." in prompt
+
+
+def test_repeated_single_date_still_focuses_on_that_day() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    prompt = followup_context_prompt(
+        "On 2026-06-18, and again 2026-06-18, what was overnight import?",
+        _demo_deps(),
+        None,
+    )
+    rows = _csv_rows(prompt)
+    assert len(rows) == 24
+    assert all(row.startswith("2026-06-18,") for row in rows)
+    assert "Date 2026-06-15 totals:" not in prompt
+
+
+def test_long_window_caps_hourly_csv_to_the_most_recent_seven_days() -> None:
+    from energy_advisor.agent.harness import followup_context_prompt
+
+    deps = AdvisorDeps(config=_spain_config(), data_source=DemoDataSource(), days=14)
+    prompt = followup_context_prompt(
+        "What would you need to provide more recommendations?",
+        deps,
+        None,
+    )
+    rows = _csv_rows(prompt)
+    days = {row.split(",", 1)[0] for row in rows}
+    assert "Date 2026-06-08 totals:" in prompt
+    assert "Date 2026-06-21 totals:" in prompt
+    assert "Hourly CSV covers 2026-06-15 through 2026-06-21 (most recent 7 days)." in prompt
+    assert len(rows) == 7 * 24
+    assert days == {
+        "2026-06-15",
+        "2026-06-16",
+        "2026-06-17",
+        "2026-06-18",
+        "2026-06-19",
+        "2026-06-20",
+        "2026-06-21",
+    }
+    assert "2026-06-08,12," not in prompt
+    assert len(prompt) < 20000
+
+
+def test_hourly_breakdown_includes_battery_soc_when_configured() -> None:
+    hours = _demo_deps().hourly_breakdown("2026-06-18")[0].hours
+    midday = next(hour for hour in hours if hour.hour == 12)
+    assert midday.battery_soc_pct == Decimal("96")
+    bare = AdvisorDeps(
+        config=AdvisorConfig(
+            entities=DEMO_ENTITIES.model_copy(update={"battery_soc": None, "ev_charger": None}),
+            tariff=_spain_config().tariff,
+        ),
+        data_source=DemoDataSource(),
+        days=7,
+    )
+    bare_midday = next(
+        hour for hour in bare.hourly_breakdown("2026-06-18")[0].hours if hour.hour == 12
+    )
+    assert bare_midday.battery_soc_pct is None
+    assert bare_midday.ev_charge_kwh is None
+
+
+def _csv_rows(prompt: str) -> list[str]:
+    rows: list[str] = []
+    in_csv = False
+    for line in prompt.splitlines():
+        if line.startswith("Hourly electricity CSV"):
+            in_csv = True
+            continue
+        if in_csv:
+            if line.startswith("20") and "," in line:
+                rows.append(line)
+                continue
+            break
+    return rows
+
+
+def _coverage_block(prompt: str) -> dict[str, str]:
+    available = ""
+    not_tracked = ""
+    for line in prompt.splitlines():
+        if line.startswith("Configured / available in this snapshot:"):
+            available = line.split(":", 1)[1]
+        elif line.startswith("Not tracked in this snapshot:"):
+            not_tracked = line.split(":", 1)[1]
+    assert available
+    assert not_tracked
+    return {"available": available, "not_tracked": not_tracked}

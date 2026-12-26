@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.9
+
+- Give Ask the full hourly electricity CSV for the analysis window, including daytime solar, instead of daily totals plus overnight hours only.
+- Keep deterministic period metrics, findings, and daily totals at the top of the snapshot so small models do not have to sum 168 rows.
+- Add a factual Sensor coverage block that lists configured hourly series and names signals that are not tracked, such as EV, battery SoC, per-appliance meters, gas, or a flat-rate tariff schedule.
+- Tell the model to use the CSV rows and pre-computed totals, and to call a series missing only when coverage or a CSV cell says so.
+- Define `"-"` as a missing CSV reading, keep the full-window CSV when a question names more than one date, and cap hourly CSV rows to the most recent 7 days on longer windows.
+
 ## 0.3.8
 
 - Restyle Ask as a chat thread above the question box, with Send / Enter, starter questions, and Clear chat / Limpiar chat.

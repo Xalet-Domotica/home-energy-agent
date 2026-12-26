@@ -145,6 +145,16 @@ def _correct(explanation: str = "matched") -> Score:
     return Score(value=CORRECT, explanation=explanation)
 
 
+def claims_missing_hourly_solar(text: str) -> bool:
+    """Return whether prose claims hourly solar is missing inside one clause."""
+    for clause in re.split(r"[.,;!?\n]+", text):
+        if _ALREADY_HAVE_SOLAR.search(clause):
+            continue
+        if _MISSING_HOURLY_SOLAR.search(clause):
+            return True
+    return False
+
+
 def parse_report(completion: str) -> EnergyReport:
     """Parse a serialized ``EnergyReport``. Raises ``ValueError`` on failure."""
     report, _answer = parse_eval_output(completion)
@@ -425,6 +435,7 @@ _LONG_EUR = re.compile(r"\d+[.,]\d{3,}\s*(?:euros?|eur|€)", re.IGNORECASE)
 _EV_WORD = re.compile(r"\b(ev|charg(?:e|er|ing)|cargador|carga)\b", re.IGNORECASE)
 _HOURLY_FOLLOWUPS = frozenset({"hourly_qa_grounding", "hourly_qa_ev_charging"})
 _SAVE_MONEY_SCENARIO = "save_money_followup"
+_COVERAGE_SCENARIO = "sensor_coverage_followup"
 _BARE_NET_COST = re.compile(
     r"^(?:the net cost paid is|el coste neto pagado es) \d+[.,]\d{2} euros\.?$",
     re.IGNORECASE,
@@ -457,6 +468,44 @@ _MISSING_HOURLY = re.compile(
     r"hourly.{0,40}(missing|unavailable|not available|needed)|"
     r"no (tengo|hay) datos horarios|"
     r"necesito.{0,30}(horario|hora a hora)",
+    re.IGNORECASE,
+)
+_CLAUSE_GAP = r"[^.,;!?\n]{0,48}"
+_MISSING_HOURLY_SOLAR = re.compile(
+    r"(hourly solar|solar"
+    + _CLAUSE_GAP
+    + r"hourly|hourly"
+    + _CLAUSE_GAP
+    + r"solar)"
+    + _CLAUSE_GAP
+    + r"(missing|unavailable|not available|needed|lack)|"
+    r"(missing|unavailable|lack|lacks|don't have|do not have|need|without|"
+    r"only daily)"
+    + _CLAUSE_GAP
+    + r"(hourly solar|solar generation|solar values)|"
+    r"only daily totals"
+    + _CLAUSE_GAP
+    + r"solar|"
+    r"solar"
+    + _CLAUSE_GAP
+    + r"only daily",
+    re.IGNORECASE,
+)
+_ALREADY_HAVE_SOLAR = re.compile(
+    r"\b(?:already have|is already)\b"
+    + _CLAUSE_GAP
+    + r"(?:hourly solar|solar generation|solar values)",
+    re.IGNORECASE,
+)
+_GENUINE_MISSING_SIGNAL = re.compile(
+    r"\b("
+    r"per-appliance|appliance|sub-?meters?|subcontadores?|hvac|"
+    r"air conditioning|aire acondicionado|\bac\b|"
+    r"gas|heating|calefacci[oó]n|time-of-use|tou|tariff bands?|"
+    r"tariff schedule|tarifa por tramos|"
+    r"ev charger|ev charging|\bev\b|charger|cargador|"
+    r"battery(?:\s+soc)?|bater[ií]a|\bsoc\b"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -512,6 +561,33 @@ def hourly_qa_grounding():
             if not _cites_standalone_number(answer, _SPIKE_EV):
                 return _incorrect("answer does not cite the 1.60 kWh overnight EV charge")
         return _correct("follow-up cites hourly overnight kWh")
+
+    return score
+
+
+@scorer(metrics=[accuracy()])
+def sensor_coverage_followup():
+    """Reject answers that claim hourly solar is missing when it is present."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        del target
+        metadata = _metadata(state)
+        try:
+            _report, answer = parse_eval_output(state.output.completion)
+        except ValueError as exc:
+            return _incorrect(f"could not read a follow-up answer: {exc}")
+        if str(metadata.get("scenario")) != _COVERAGE_SCENARIO:
+            return _correct("not a sensor-coverage follow-up sample")
+        if answer is None:
+            return _incorrect("follow-up sample did not return an answer")
+        if claims_missing_hourly_solar(answer):
+            return _incorrect("answer falsely claims hourly solar data is missing")
+        if not _GENUINE_MISSING_SIGNAL.search(answer):
+            return _incorrect(
+                "answer does not name a genuinely missing signal such as "
+                "per-appliance meters, HVAC, gas, heating, or time-of-use bands"
+            )
+        return _correct("follow-up names genuine coverage gaps without inventing a solar hole")
 
     return score
 
