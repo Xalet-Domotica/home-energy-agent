@@ -20,6 +20,8 @@ from energy_advisor.ha_env import redact_secrets
 DEFAULT_OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8099
+# ``/data`` is the add-on's private storage and survives restarts and updates.
+DEFAULT_EVENTS_DB = Path("/data/events.db")
 _ENV_FROM_OPTIONS = {
     "model": "ENERGY_ADVISOR_MODEL",
     "ollama_base_url": "OLLAMA_BASE_URL",
@@ -69,6 +71,7 @@ def validate_options(options: Mapping[str, Any]) -> None:
         if seconds <= 0:
             raise AddonOptionsError("timeout must be a number of seconds greater than 0")
 
+    _as_bool(options.get("allow_automation_apply"), default=False)
     demo = _as_bool(options.get("demo"), default=False)
     auto_discover = _as_bool(options.get("auto_discover"), default=True)
     config_path = _optional_text(options.get("config_path"))
@@ -139,6 +142,11 @@ def serve_argv(options: Mapping[str, Any]) -> list[str]:
     battery = _optional_text(options.get("battery_soc_entity"))
     if battery:
         argv.extend(["--battery-soc-entity", battery])
+    if _as_bool(options.get("allow_automation_apply"), default=False):
+        argv.append("--allow-automation-apply")
+    # Demo proposals never enter the event log.
+    if not demo:
+        argv.extend(["--events-db", str(DEFAULT_EVENTS_DB)])
     return argv
 
 

@@ -1,9 +1,12 @@
 """FastAPI application for the local, Ingress-ready energy advisor UI.
 
-The server is read-only. It never mutates Home Assistant. Secrets stay in
-the environment and are stripped from every HTTP error. The latest analysis
-snapshot stays in memory so a follow-up question does not fetch seven days
-of history again.
+The server is read-only towards Home Assistant: it never mutates it. Each analysis
+checks the proposals against the policy and the constraints and applies nothing.
+Outside demo mode, proposed automations are also looked up with ``search/related``.
+Proposals are logged locally at ``ServeSettings.events_db``, when it is set. Secrets
+stay in the environment and are stripped from every HTTP error. The latest analysis
+snapshot stays in memory so a follow-up question does not fetch seven days of history
+again.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -40,15 +43,23 @@ from energy_advisor.agent.harness import AskStage
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
-from energy_advisor.demo_data import DemoDataSource, demo_advisor_config, demo_home_inventory
+from energy_advisor.constraints.engine import run_constraints
+from energy_advisor.demo_data import (
+    DemoDataSource,
+    demo_advisor_config,
+    demo_home_inventory,
+    demo_related_automations,
+)
 from energy_advisor.engine.detectors import Finding
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
 from energy_advisor.engine.proposals import (
     AutomationProposal,
     Proposal,
     build_proposals,
+    payload_hash,
     render_yaml,
 )
+from energy_advisor.events import EventStore
 from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
@@ -56,9 +67,17 @@ from energy_advisor.ha_env import redact_secrets as redact_env_secrets
 from energy_advisor.inventory.discovery import (
     discover_from_env,
     notes_after_entity_overrides,
+    read_related_automations_from_env,
     scan_home_inventory_from_env,
 )
 from energy_advisor.inventory.models import DiscoveryError, HomeInventory
+from energy_advisor.policy import (
+    Policy,
+    PolicyDecision,
+    PolicyReason,
+    evaluate,
+    load_default_policy,
+)
 from energy_advisor.web.llm_setup import (
     LlmSetupError,
     RuntimeLlm,
@@ -77,9 +96,13 @@ Language = Literal["en", "es"]
 # ``scanned``: the home was read, even if nothing relevant was found.
 # ``unavailable``: it was not, so there are no inventory-based proposals.
 InventoryStatus = Literal["scanned", "unavailable"]
+# Only ``ok`` means the event log was written, or had nothing new to write.
+EventStatus = Literal["ok", "disabled", "unavailable", "chain_broken"]
 
 # How long a finished analysis still waits for the home scan.
 SCAN_GRACE_SECONDS = 10.0
+# How long an analysis waits for the related-automation read.
+RELATED_WAIT_SECONDS = 4.0
 
 _SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
@@ -117,6 +140,7 @@ _RUNTIME_ERRORS = (
 
 SourceFactory = Callable[[], EnergyDataSource]
 InventoryFactory = Callable[[], HomeInventory | None]
+RelatedReader = Callable[[Sequence[str]], Mapping[str, tuple[str, ...]]]
 
 
 class AnalyzeRequest(BaseModel):
@@ -185,6 +209,9 @@ class ServeSettings:
     battery_soc_entity: str | None = None
     source_factory: SourceFactory | None = None
     inventory_factory: InventoryFactory | None = None
+    allow_automation_apply: bool = False
+    events_db: Path | None = None
+    related_factory: RelatedReader | None = None  # tests
 
 
 class RuntimeConfig(NamedTuple):
@@ -213,6 +240,8 @@ class AnalysisSnapshot:
     # For the payload only. Neither may reach AdvisorDeps, the harness or Ask.
     inventory: HomeInventory | None = None
     proposals: tuple[dict[str, Any], ...] = ()
+    events_status: EventStatus = "disabled"
+    events_appended: int = 0
 
 
 @dataclass
@@ -275,6 +304,9 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     """Build the FastAPI app. Tests pass ``settings`` with a mock source."""
     resolved = settings or ServeSettings(demo=True, no_llm=True)
     _validate_settings(resolved)
+    # Not caught: without a policy the server must not start.
+    policy = load_default_policy(allow_automation_apply=resolved.allow_automation_apply)
+    event_store, event_status = _open_event_log(resolved.events_db)
     app = FastAPI(
         title="Xalet Energy",
         version=__version__,
@@ -462,6 +494,12 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             scan.cancel()
             await asyncio.to_thread(close_source, source)
 
+        proposals = _build_proposals(inventory, deps, language)
+        related = await _read_related(related_reader(resolved), _action_targets(proposals))
+        payloads = _proposal_payloads(proposals, policy, inventory, related)
+        events_status, events_appended = await asyncio.to_thread(
+            _record_created, event_store, event_status, proposals
+        )
         snapshot = AnalysisSnapshot(
             source=source_mode(resolved),
             language=language,
@@ -473,7 +511,9 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             warnings=warnings,
             notes=notes,
             inventory=inventory,
-            proposals=_proposal_payloads(inventory, deps, language),
+            proposals=payloads,
+            events_status=events_status,
+            events_appended=events_appended,
         )
         with state.lock:
             state.snapshot = snapshot
@@ -659,6 +699,54 @@ def inventory_scanner(
     return scan_home_inventory_from_env
 
 
+def related_reader(settings: ServeSettings) -> RelatedReader | None:
+    """Return the blocking related-automation read, or ``None`` to leave all unchecked."""
+    if settings.related_factory is not None:
+        return settings.related_factory
+    if settings.demo:
+        return demo_related_automations
+    if settings.inventory_factory is not None:
+        # An injected home is not the one the environment credentials point at.
+        return None
+    return read_related_automations_from_env
+
+
+async def _read_related(
+    read: RelatedReader | None, entity_ids: Sequence[str]
+) -> Mapping[str, tuple[str, ...]]:
+    """Run ``read`` off the event loop for at most ``RELATED_WAIT_SECONDS``.
+
+    Without an answer every entity stays unchecked. It runs on a daemon thread, not
+    in the loop's executor, so a hung read never delays server shutdown.
+    """
+    if read is None or not entity_ids:
+        return {}
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[Mapping[str, tuple[str, ...]]] = loop.create_future()
+
+    def run() -> None:
+        found: Mapping[str, tuple[str, ...]] = {}
+        try:
+            found = dict(read(entity_ids))
+        except Exception as exc:
+            # The message could name automations, so only the type is logged.
+            _LOGGER.warning("related automation read failed: %s", type(exc).__name__)
+        try:
+            loop.call_soon_threadsafe(answer.set_result, found)
+        except RuntimeError:
+            pass  # the loop closed while this was still reading
+
+    threading.Thread(target=run, name="related-automations", daemon=True).start()
+    done, _ = await asyncio.wait({answer}, timeout=RELATED_WAIT_SECONDS)
+    if done:
+        return answer.result()
+    _LOGGER.warning(
+        "related automation read did not finish within %g s; continuing without it",
+        RELATED_WAIT_SECONDS,
+    )
+    return {}
+
+
 async def _scan_inventory(scan: InventoryFactory) -> HomeInventory | None:
     """Run ``scan`` off the event loop. A failure never fails the analysis."""
     try:
@@ -681,10 +769,10 @@ async def _finish_scan(scan: asyncio.Task[HomeInventory | None]) -> HomeInventor
     return None
 
 
-def _proposal_payloads(
+def _build_proposals(
     inventory: HomeInventory | None, deps: AdvisorDeps, language: Language
-) -> tuple[dict[str, Any], ...]:
-    """Build and serialise the proposals, or none if that fails."""
+) -> tuple[Proposal, ...]:
+    """Build the proposals, or none if that fails."""
     try:
         findings = [
             Finding(
@@ -700,14 +788,48 @@ def _proposal_payloads(
             )
             for view in deps.findings()
         ]
-        proposals = build_proposals(inventory, findings, deps.config.tariff, language=language)
-        return tuple(_proposal_payload(proposal) for proposal in proposals)
+        return build_proposals(inventory, findings, deps.config.tariff, language=language)
     except Exception as exc:
         _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)
         return ()
 
 
-def _proposal_payload(proposal: Proposal) -> dict[str, Any]:
+def _action_targets(proposals: Sequence[Proposal]) -> tuple[str, ...]:
+    """The entities that any proposed automation would act on, by entity id."""
+    return tuple(
+        sorted(
+            {
+                action.entity_id
+                for proposal in proposals
+                for spec in proposal.automations
+                for action in spec.actions
+            }
+        )
+    )
+
+
+def _proposal_payloads(
+    proposals: Sequence[Proposal],
+    policy: Policy,
+    inventory: HomeInventory | None,
+    related: Mapping[str, tuple[str, ...]],
+) -> tuple[dict[str, Any], ...]:
+    """Serialise the proposals, or none if that fails."""
+    try:
+        return tuple(
+            _proposal_payload(proposal, policy, inventory, related) for proposal in proposals
+        )
+    except Exception as exc:
+        _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)
+        return ()
+
+
+def _proposal_payload(
+    proposal: Proposal,
+    policy: Policy,
+    inventory: HomeInventory | None,
+    related: Mapping[str, tuple[str, ...]],
+) -> dict[str, Any]:
     """One proposal as JSON. ``yaml`` is ``None`` for manual proposals."""
     data = _jsonable(proposal.model_dump(mode="python"))
     # The detector's note is raw English, not meant for display.
@@ -715,7 +837,63 @@ def _proposal_payload(proposal: Proposal) -> dict[str, Any]:
     data["yaml"] = (
         render_yaml(proposal.automations) if isinstance(proposal, AutomationProposal) else None
     )
+    data.update(_assessment(proposal, policy, inventory, related))
     return data
+
+
+def _assessment(
+    proposal: Proposal,
+    policy: Policy,
+    inventory: HomeInventory | None,
+    related: Mapping[str, tuple[str, ...]],
+) -> dict[str, Any]:
+    """Policy and constraint results. Blocked if either cannot be computed."""
+    try:
+        decision = evaluate(proposal, policy)
+        report = run_constraints(proposal, inventory=inventory, related=related)
+        return {
+            "policy": decision.model_dump(mode="json"),
+            "constraints": report.model_dump(mode="json"),
+        }
+    except Exception as exc:
+        _LOGGER.warning("proposal evaluation failed: %s", type(exc).__name__)
+        failed = PolicyDecision(
+            outcome="blocked", reasons=(PolicyReason(code="evaluation_failed"),)
+        )
+        return {"policy": failed.model_dump(mode="json"), "constraints": None}
+
+
+def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:
+    """Open and verify the event log once. A store is returned only if it can be extended."""
+    if path is None:
+        return None, "disabled"
+    try:
+        store = EventStore(path)
+        broken_at = store.verify_chain()
+    except Exception as exc:
+        _LOGGER.warning("event log unavailable: %s", type(exc).__name__)
+        return None, "unavailable"
+    if broken_at is not None:
+        _LOGGER.warning("event log hash chain is broken; nothing more is recorded")
+        return None, "chain_broken"
+    return store, "ok"
+
+
+def _record_created(
+    store: EventStore | None, status: EventStatus, proposals: Sequence[Proposal]
+) -> tuple[EventStatus, int]:
+    """Log each new proposal once; return the status and the number of rows added.
+
+    Without a store, ``status`` says why. A failure never fails the analysis.
+    """
+    if store is None:
+        return status, 0
+    try:
+        appended = store.record_created((item.id, payload_hash(item)) for item in proposals)
+    except Exception as exc:
+        _LOGGER.warning("event log write failed: %s", type(exc).__name__)
+        return "unavailable", 0
+    return "ok", appended
 
 
 def _inventory_payload(inventory: HomeInventory | None) -> dict[str, Any]:
@@ -783,6 +961,7 @@ def snapshot_payload(snapshot: AnalysisSnapshot) -> dict[str, Any]:
             else _jsonable(snapshot.report.model_dump(mode="python"))
         ),
         "proposals": list(snapshot.proposals),
+        "events": {"status": snapshot.events_status, "appended": snapshot.events_appended},
         "inventory": _inventory_payload(snapshot.inventory),
         "warnings": [public_error(RuntimeError(item)) for item in snapshot.warnings],
         "notes": [public_error(RuntimeError(item)) for item in snapshot.notes],
@@ -949,6 +1128,8 @@ def redact_secrets(message: str, extra: tuple[str | None, ...] = ()) -> str:
 def _validate_settings(settings: ServeSettings) -> None:
     if settings.demo and settings.auto_discover:
         raise ValueError("--demo cannot be combined with --auto-discover")
+    if settings.demo and settings.events_db is not None:
+        raise ValueError("--demo cannot be combined with --events-db")
     if settings.config_path is not None and settings.auto_discover:
         raise ValueError("--config cannot be combined with --auto-discover")
     if not settings.demo and settings.config_path is None and not settings.auto_discover:

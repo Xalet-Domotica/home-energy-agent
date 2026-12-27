@@ -7,8 +7,10 @@ authenticates with the existing bearer token, and sends only read-only
 commands: ``energy/get_prefs``, ``config/entity_registry/list``, and
 ``config/device_registry/list``. It may also ``GET /api/states`` to enrich
 battery percent and EV charger discovery and to build the home inventory. The
-inventory-only scan sends just the entity registry command. It never calls
-``energy/save_prefs`` or any other mutating command.
+inventory-only scan sends just the entity registry command. The related-automation
+read uses its own session, sends only ``search/related``, and keeps only the
+automation ids from each reply. It never calls ``energy/save_prefs`` or any other
+mutating command.
 
 Secrets stay in the environment and are stripped from every error string.
 Registry or ``/api/states`` failures never abort basic Energy Dashboard
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -37,8 +40,13 @@ logger = logging.getLogger(__name__)
 _GET_PREFS = "energy/get_prefs"
 _ENTITY_REGISTRY = "config/entity_registry/list"
 _DEVICE_REGISTRY = "config/device_registry/list"
+_SEARCH_RELATED = "search/related"
 _AUTH = "auth"
-_READ_ONLY_COMMANDS = frozenset({_GET_PREFS, _ENTITY_REGISTRY, _DEVICE_REGISTRY})
+_READ_ONLY_COMMANDS = frozenset(
+    {_GET_PREFS, _ENTITY_REGISTRY, _DEVICE_REGISTRY, _SEARCH_RELATED}
+)
+_AUTOMATION_ID = re.compile(r"automation\.[a-z0-9_]+")
+_MAX_RELATED_CLOSE_SECONDS = 0.5
 _STATES_PATH = "/api/states"
 _MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024
 _MAX_DIAGNOSTIC_REASON_CHARS = 120
@@ -186,6 +194,79 @@ def _fetch_entity_registry(
         return _optional_registry(socket, 1, _ENTITY_REGISTRY, token, deadline)
 
 
+def _fetch_related_automations(
+    base_url: str,
+    token: str,
+    entity_ids: Sequence[str],
+    *,
+    socket_factory: SocketFactory | None,
+    timeout: float,
+) -> dict[str, tuple[str, ...]]:
+    """Map each entity to the automations that ``search/related`` lists for it.
+
+    An entity that could not be checked has no key. Connection and login
+    failures raise. ``timeout`` covers the whole session, closing included.
+    """
+    wanted = tuple(dict.fromkeys(entity_ids))
+    related: dict[str, tuple[str, ...]] = {}
+    if not wanted:
+        return related
+    # The closing handshake comes out of the budget, so a stalled server cannot
+    # hold the caller past ``timeout``.
+    close_timeout = min(_MAX_RELATED_CLOSE_SECONDS, timeout / 4)
+    budget = timeout - close_timeout
+    factory = socket_factory or (
+        lambda uri: _connect(uri, budget, close_timeout=close_timeout)
+    )
+    with _session(
+        base_url, token, socket_factory=factory, timeout=budget
+    ) as (socket, deadline):
+        for message_id, entity_id in enumerate(wanted, start=1):
+            try:
+                result = _command(
+                    socket,
+                    message_id,
+                    _SEARCH_RELATED,
+                    token,
+                    deadline,
+                    params={"item_type": "entity", "item_id": entity_id},
+                )
+            except Exception as exc:
+                # Home Assistant's message can name automations and people.
+                _record_related_failure(type(exc).__name__)
+                if _websocket_unusable(exc):
+                    break
+                continue
+            automations = _automation_ids(result)
+            if automations is None:
+                _record_related_failure("unexpected payload")
+                continue
+            related[entity_id] = automations
+    return related
+
+
+def _automation_ids(result: object) -> tuple[str, ...] | None:
+    """Keep only automation ids from a ``search/related`` reply.
+
+    The reply also names people, areas, devices and more, all dropped here.
+    Home Assistant omits empty sets, so a missing key means none were found.
+    A list with entries but no valid id is unknown, not empty.
+    """
+    if not isinstance(result, dict):
+        return None
+    listed = result.get("automation", [])
+    if not isinstance(listed, list):
+        return None
+    valid = {item for item in listed if isinstance(item, str) and _AUTOMATION_ID.fullmatch(item)}
+    if listed and not valid:
+        return None
+    return tuple(sorted(valid))
+
+
+def _record_related_failure(reason: str) -> None:
+    logger.warning("Related automations could not be read: %s", reason)
+
+
 @contextmanager
 def _session(
     base_url: str,
@@ -218,13 +299,13 @@ def _session(
                 pass
 
 
-def _connect(url: str, timeout: float) -> JsonSocket:
+def _connect(url: str, timeout: float, *, close_timeout: float | None = None) -> JsonSocket:
     from websockets.sync.client import connect
 
     return connect(
         url,
         open_timeout=timeout,
-        close_timeout=timeout,
+        close_timeout=timeout if close_timeout is None else close_timeout,
         proxy=None,
         max_size=_MAX_WS_MESSAGE_BYTES,
     )
@@ -250,10 +331,12 @@ def _command(
     command: str,
     token: str,
     deadline: float,
+    params: Mapping[str, str] | None = None,
 ) -> Any:
     if command not in _READ_ONLY_COMMANDS:
         raise DiscoveryError(f"read-only discovery refused {command}")
-    socket.send(json.dumps({"id": message_id, "type": command}))
+    # ``id`` and ``type`` come last so ``params`` can never replace them.
+    socket.send(json.dumps({**(params or {}), "id": message_id, "type": command}))
     while True:
         message = _recv_json(socket, token, deadline)
         if message.get("id") != message_id:

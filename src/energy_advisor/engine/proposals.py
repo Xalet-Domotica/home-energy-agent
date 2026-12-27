@@ -21,6 +21,8 @@ the language, the entity order, friendly names or current readings.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from collections.abc import Sequence
@@ -30,6 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from energy_advisor.constraints.engine import SAFE_SETPOINT_MAX, SAFE_SETPOINT_MIN
 from energy_advisor.engine.proposal_text import Language, text
 
 if TYPE_CHECKING:
@@ -42,9 +45,6 @@ if TYPE_CHECKING:
 SETBACK_DEGREES = 1.0
 SETBACK_AT = "23:00:00"
 RESTORE_AT = "07:00:00"
-# Accepted current and target setpoints. This also rejects Fahrenheit homes.
-_MIN_SETPOINT = 16.0
-_MAX_SETPOINT = 28.0
 
 _ENTITY_ID_PATTERN = r"[a-z0-9_]+\.[a-z0-9_]+"
 _HEATING_ACTIONS = frozenset({"heating", "preheating"})
@@ -205,6 +205,36 @@ def render_yaml(automations: Sequence[AutomationSpec]) -> str:
     )
 
 
+def payload_hash(proposal: Proposal) -> str:
+    """SHA-256 hex digest of what ``proposal`` would do, ignoring its wording.
+
+    It covers ``kind``, ``code``, the affected entities and each automation
+    without ``alias`` and ``description``, so it does not change with the
+    language, friendly names or the analysis window. It does not identify a
+    proposal: two manual cards about different dates can share a hash.
+
+    This is not the PR 3 approval digest, which must cover the exact spec sent
+    to Home Assistant, text included.
+    """
+    automations: list[dict[str, object]] = []
+    for spec in proposal.automations:
+        config = spec.to_ha_dict()
+        del config["alias"], config["description"]
+        automations.append(config)
+    canonical = json.dumps(
+        {
+            "kind": proposal.kind,
+            "code": proposal.code,
+            "affected_entities": sorted(proposal.affected_entities),
+            "automations": automations,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def build_proposals(
     inventory: HomeInventory | None,
     findings: Sequence[Finding],
@@ -319,7 +349,7 @@ def _night_setback(entity: InventoryEntity, language: Language) -> AutomationPro
     if current is None or not math.isfinite(current):
         return None
     target = float(Decimal(str(current)) - Decimal(str(SETBACK_DEGREES)))
-    if not all(_MIN_SETPOINT <= value <= _MAX_SETPOINT for value in (current, target)):
+    if not all(SAFE_SETPOINT_MIN <= value <= SAFE_SETPOINT_MAX for value in (current, target)):
         return None
 
     code = "climate_night_setback"

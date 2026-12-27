@@ -46,7 +46,40 @@ There are two automation templates:
 - **Night setback**: lowers a thermostat by 1 °C at 23:00 and restores the scanned setpoint at 07:00. It appears for each climate entity that is in `heat` mode and whose current and lowered setpoints are both within 16–28 °C. Fahrenheit setpoints fall outside that range. The scanned setpoint is whatever was set at analysis time, so check that it is your usual daytime value, especially after a run at night or while a schedule was active.
 - **EV off-peak charging**: starts and stops the charger switch around the cheapest hours. It appears only with a time-of-use tariff that has one continuous cheapest window, and exactly one EV charger switch that is available. Every switch that names a known charger in its id, name or registry names and is not an `outlet` counts, including pause, boost, lock or schedule switches, so a second one means no automation. A switch whose name was too long or partly redacted is treated as a possible second charger if its id or any of its names mentions a known charger. Switches named like `Cargador coche` or `Cargador VE` also count, but are never automated on that name alone. Switches whose id or name contains phone, laptop, smart plug or battery charger (also Android, toothbrush, solar charger and inverter charger) are not counted as chargers, even if they name a known one, unless the name was too long or partly redacted. Switches that are hidden, disabled, configuration or diagnostic, or dropped by the privacy filter (for example names with a location word) are not counted either. Chargers with other names or brands are not recognized, so check for a second charger yourself. The single switch is automated only if every other word in its id, name and registry names is a plain charging, car or place word in English or Spanish (or a number), its names hold only letters, numbers, spaces and `-_.:/'` (plus accent marks on letters), and no name is over 120 characters. So an emoji, symbol, bracket or other character in a charger's name blocks the automation. Such a character does not by itself make a switch count as a charger. The demo and auto-discovered homes use flat or sensor tariffs, so it needs a time-of-use YAML in `config_path`.
 
-While the language-model **Recommendations** panel is shown, cards based on report findings are hidden so they are not repeated. Cards based on your devices stay visible. The automations do not check your existing schedules or automations for conflicts.
+While the language-model **Recommendations** panel is shown, cards based on report findings are hidden so they are not repeated. Cards based on your devices stay visible. The cards do not show any policy or safety result, and the YAML templates themselves do not check your existing schedules or automations for conflicts.
+
+## Policy and safety checks
+
+Each analysis also runs a policy check and safety checks on every proposal. The results are in the JSON that `/api/analyze` returns. **They are not shown on the cards yet**, so a card can show YAML for a proposal whose JSON result is `blocked`. This version applies nothing, whatever the results say.
+
+The policy check (`policy.outcome`) says what the policy permits:
+
+| Outcome | Meaning |
+| --- | --- |
+| `read_only` | A manual proposal. |
+| `proposal_only` | An automation proposal while `allow_automation_apply` is off. |
+| `approval_required` | An automation proposal while `allow_automation_apply` is on. A later version would ask you to approve it. |
+| `blocked` | It uses an action other than `climate.set_temperature`, `switch.turn_on` or `switch.turn_off`, it targets a protected entity, or the checks could not be run. |
+
+Protected entities are those whose id looks like a fridge, freezer, router, modem or frost-protection device, in English or Spanish (a fixed list of words, so check your own ids). The match is on the entity id only, so `switch.relay_2` named "Fridge" is not protected.
+
+The safety checks (`constraints`) apply to automation proposals:
+
+- every entity used in a condition or action is in the home inventory and reporting;
+- every climate setpoint is within 16–28 °C;
+- which existing automations Home Assistant relates to each entity the proposal would act on.
+
+Each result is `pass`, `warn`, `fail` or `unknown`. The `verdict` is `blocked` if any result is `fail`, otherwise `unverified` if any result is `unknown`, otherwise `allowed`. So `allowed` means that no result is `fail` or `unknown`. A manual proposal has no checks, so it is `allowed` with no results. It is separate from the policy outcome, and it is `constraints: null` when the checks could not be run. A related automation is a warning for you to judge, and it may only read the entity, for example as a trigger. An entity that could not be checked is `unknown`.
+
+**`allowed` and `none_found` do not prove that a proposal is safe or free of conflicts.** `allowed` can include warnings. `none_found` misses automations that reach the entity through a device, area, label, group or script, and schedules stored in a thermostat. An entity reported as `not_in_inventory` may still exist in Home Assistant, because the privacy filter and the device classification leave entities out. In demo mode no search is made, and every target reads `none_found`.
+
+## Event log
+
+The add-on records the proposals it has made in `/data/events.db`, a SQLite file in its private storage that survives restarts and updates. Demo mode records nothing. A proposal is recorded once for each version of what it would do, including manual and blocked proposals.
+
+Each row holds a sequence number, the proposal id, a version number, the event type (`proposal_created`), a hash of the proposal's content, the time in UTC, and two chain hashes. Proposal ids contain entity ids, which can include room names. No friendly names or YAML are stored, and the log is not sent to a language model.
+
+The `events` field of the `/api/analyze` JSON reports `ok`, `disabled`, `unavailable` or `chain_broken`, and the number of rows added. The chain is checked once when the add-on starts. If it is broken, nothing more is recorded and the file is left as it is. The chain has no key: it finds accidental edits and missing rows, but not someone who rewrites the whole file or removes the last rows. A problem with the log never stops the report.
 
 ## Options
 
@@ -65,6 +98,7 @@ While the language-model **Recommendations** panel is shown, cards based on repo
 | `timeout` | unset | LLM HTTP timeout in seconds. |
 | `language` | `en` | `en` or `es`. |
 | `timezone` | unset | IANA timezone for live hour buckets, for example `Europe/Madrid`. |
+| `allow_automation_apply` | `false` | Reserved for one-click approval in a later version. When on, automation proposals that pass the policy are marked `approval_required` instead of `proposal_only`. This version applies nothing either way. |
 
 Restart the add-on after saving options if you want those values to become the new startup defaults.
 
@@ -92,7 +126,7 @@ The inventory and the proposals are never sent to a language model. The proposal
 
 ## Read-only guarantee
 
-The add-on never writes to Home Assistant. The report reads `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors and build the home inventory. With `config_path`, the inventory scan sends only `config/entity_registry/list` and reads `GET /api/states`. Mutating commands are refused. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
+The add-on never writes to Home Assistant. The report reads `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors and build the home inventory. With `config_path`, the inventory scan sends only `config/entity_registry/list` and reads `GET /api/states`. Outside demo mode, when there are automation proposals, a separate short WebSocket session sends `search/related` for each entity they would act on. Only automation ids are kept from the reply, and automation configurations are never read. Mutating commands are refused. The only thing the add-on writes for proposals is its own event log in `/data`. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
 
 ## Help
 

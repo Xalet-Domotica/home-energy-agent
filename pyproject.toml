@@ -38,6 +38,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 energy_advisor = ["py.typed"]
 "energy_advisor.web" = ["index.html"]
+"energy_advisor.policy" = ["default_policy.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -38,3 +38,6 @@ configuration:
   timezone:
     name: Zona horaria
     description: Zona horaria IANA para las horas en vivo, por ejemplo Europe/Madrid.
+  allow_automation_apply:
+    name: Permitir aplicar automatizaciones
+    description: Reservado para la aprobación con un clic de una versión posterior. Esta versión no aplica nada, aunque esté activado.

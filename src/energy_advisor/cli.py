@@ -181,6 +181,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start in deterministic mode. The UI can still request the advisor later.",
     )
     _add_advisor_arguments(serve)
+    serve.add_argument(
+        "--allow-automation-apply",
+        action="store_true",
+        help="Let the policy mark proposals as needing approval. Nothing is applied yet.",
+    )
+    serve.add_argument(
+        "--events-db",
+        type=Path,
+        metavar="PATH",
+        help="SQLite event log. There is no default. Cannot be used with --demo.",
+    )
     return parser
 
 
@@ -216,6 +227,8 @@ def run_serve(args: argparse.Namespace) -> None:
         timeout=args.timeout,
         ev_charger_entity=args.ev_charger_entity,
         battery_soc_entity=args.battery_soc_entity,
+        allow_automation_apply=bool(args.allow_automation_apply),
+        events_db=args.events_db,
     )
     run_server(settings, host=args.host, port=args.port)
 

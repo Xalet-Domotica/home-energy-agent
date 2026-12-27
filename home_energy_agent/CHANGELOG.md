@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+- Check every proposal against a policy and against safety checks: allowed actions, protected entities (matched on entity ids, not names), entity availability, 16–28 °C setpoint bounds and related automations. The results are in the `/api/analyze` JSON and are not shown on the cards yet. This version applies nothing to Home Assistant.
+- The safety verdict is `blocked` when a check fails, `unverified` when a check could not be made, and `allowed` otherwise.
+- `allowed` and `none_found` do not prove that a proposal is safe or free of conflicts. The search misses automations that reach an entity through a device, area, label, group or script, and schedules stored in a thermostat.
+- New read from Home Assistant: outside demo mode, when there are automation proposals, the WebSocket command `search/related` is sent for each entity they would act on. Automation configurations are never read.
+- Record proposals in a local event log, `/data/events.db`. Rows hold ids, hashes and times. The ids include entity ids, which can include room names, but no friendly names. Demo mode records nothing.
+- Add the `allow_automation_apply` option, off by default. When on, automation proposals that pass the policy are marked `approval_required`; this version still applies nothing.
+- Add the `--allow-automation-apply` and `--events-db PATH` flags to `energy-advisor serve`.
+- Fix the English option translations (`translations/en.yaml`), which did not parse as YAML.
+
 ## 0.4.0
 
 - Add a **Proposals** panel with read-only previews: manual steps from the report findings and an open-window check, and two automation templates (night setback and EV off-peak charging) with YAML to copy by hand. Nothing is written to Home Assistant.

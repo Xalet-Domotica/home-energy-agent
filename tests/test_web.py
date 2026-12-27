@@ -8,8 +8,10 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -25,11 +27,30 @@ from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.cli import build_parser, main
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
-from energy_advisor.demo_data import DemoDataSource, demo_advisor_config, demo_home_inventory
+from energy_advisor.demo_data import (
+    DemoDataSource,
+    demo_advisor_config,
+    demo_entity_registry,
+    demo_home_inventory,
+    demo_inventory_states,
+)
 from energy_advisor.discovery import DiscoveryResult
+from energy_advisor.engine.proposals import (
+    AutomationAction,
+    AutomationProposal,
+    AutomationSpec,
+    AutomationTrigger,
+    build_proposals,
+)
 from energy_advisor.ha_client import HomeAssistantClient
 from energy_advisor.inventory.models import HomeInventory
-from energy_advisor.web.app import ServeSettings, create_app, safe_ingress_path
+from energy_advisor.inventory.transport import _READ_ONLY_COMMANDS
+from energy_advisor.web.app import (
+    ServeSettings,
+    _read_related,
+    create_app,
+    safe_ingress_path,
+)
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
 INDEX_HTML = (
@@ -1745,3 +1766,533 @@ def test_cancelling_the_request_while_waiting_for_the_scan_propagates(
     asyncio.run(run())
     gc.collect()
     assert errors == []
+
+
+_CLIMATE = "climate.living_room"
+
+
+def _event_settings(tmp_path: Path, **overrides: object) -> ServeSettings:
+    values: dict[str, object] = {
+        "inventory_factory": demo_home_inventory,
+        "events_db": tmp_path / "events.db",
+    }
+    values.update(overrides)
+    return replace(_config_settings(), **values)  # type: ignore[arg-type]
+
+
+def _event_rows(path: Path) -> list[tuple[object, ...]]:
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute("SELECT * FROM events ORDER BY seq").fetchall()
+    finally:
+        connection.close()
+
+
+def _automations(payload: dict) -> list[dict]:
+    found = [item for item in payload["proposals"] if item["kind"] == "automation"]
+    assert found
+    return found
+
+
+def _conflicts(payload: dict) -> list[dict]:
+    found = [
+        result
+        for item in _automations(payload)
+        for result in item["constraints"]["results"]
+        if result["check"] == "automation_conflict"
+    ]
+    assert found
+    return found
+
+
+def _with_proposal(monkeypatch: pytest.MonkeyPatch, extra: AutomationProposal) -> None:
+    def build(*args: object, **kwargs: object) -> object:
+        return (*build_proposals(*args, **kwargs), extra)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("energy_advisor.web.app.build_proposals", build)
+
+
+def _setpoint_proposal(temperature: float) -> AutomationProposal:
+    return AutomationProposal(
+        id="inventory:test_setpoint",
+        source="inventory",
+        code="test_setpoint",
+        title="Test",
+        summary="Test",
+        affected_entities=(_CLIMATE,),
+        automations=(
+            AutomationSpec(
+                alias="Test",
+                description="Test",
+                triggers=(AutomationTrigger(at="23:00:00"),),
+                actions=(
+                    AutomationAction(
+                        action="climate.set_temperature",
+                        entity_id=_CLIMATE,
+                        temperature=temperature,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def test_every_proposal_has_policy_and_constraints() -> None:
+    payload = _analyze(_client())
+    assert payload["events"] == {"status": "disabled", "appended": 0}
+    assert {item["kind"] for item in payload["proposals"]} == {"manual", "automation"}
+    for item in payload["proposals"]:
+        if item["kind"] == "manual":
+            assert item["policy"] == {"outcome": "read_only", "reasons": []}
+            assert item["constraints"] == {"verdict": "allowed", "results": []}
+        else:
+            assert item["policy"] == {
+                "outcome": "proposal_only",
+                "reasons": [{"code": "automation_apply_disabled", "subject": ""}],
+            }
+            assert item["constraints"]["verdict"] == "allowed"
+            assert item["constraints"]["results"]
+    setback = next(
+        item for item in _automations(payload) if item["code"] == "climate_night_setback"
+    )
+    base = {"entity_id": _CLIMATE, "status": "pass", "related": [], "related_total": 0}
+    assert setback["constraints"]["results"] == [
+        {"check": "entity_available", "code": "ok", **base},
+        {"check": "setpoint_bounds", "code": "ok", **base},
+        {"check": "automation_conflict", "code": "none_found", **base},
+    ]
+
+
+def test_apply_flag_changes_only_the_policy_outcome() -> None:
+    off = _analyze(_client())["proposals"]
+    on = _analyze(_client(_demo_settings(allow_automation_apply=True)))["proposals"]
+    assert len(off) == len(on)
+    for before, after in zip(off, on, strict=True):
+        expected = before["policy"]
+        if before["kind"] == "automation":
+            expected = {"outcome": "approval_required", "reasons": []}
+        assert after["policy"] == expected
+        assert {**after, "policy": None} == {**before, "policy": None}
+
+
+def test_failed_constraint_gives_a_blocked_verdict_even_with_the_apply_flag_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _with_proposal(monkeypatch, _setpoint_proposal(30.0))
+    payload = _analyze(
+        TestClient(create_app(_event_settings(tmp_path, allow_automation_apply=True)))
+    )
+    blocked = payload["proposals"][-1]
+    assert blocked["id"] == "inventory:test_setpoint"
+    assert blocked["policy"]["outcome"] == "approval_required"
+    assert blocked["constraints"]["verdict"] == "blocked"
+    assert "setpoint_out_of_range" in [r["code"] for r in blocked["constraints"]["results"]]
+    # A blocked proposal is still recorded.
+    assert payload["events"] == {"status": "ok", "appended": len(payload["proposals"])}
+
+
+def test_repeated_analysis_appends_nothing(tmp_path: Path) -> None:
+    client = TestClient(create_app(_event_settings(tmp_path)))
+    first = _analyze(client)
+    assert first["events"] == {"status": "ok", "appended": len(first["proposals"])}
+    assert first["events"]["appended"] > 0
+    assert _analyze(client)["events"] == {"status": "ok", "appended": 0}
+    # A restart does not record them again either.
+    restarted = TestClient(create_app(_event_settings(tmp_path)))
+    assert _analyze(restarted)["events"] == {"status": "ok", "appended": 0}
+    assert len(_event_rows(tmp_path / "events.db")) == first["events"]["appended"]
+
+
+def test_language_change_appends_nothing(tmp_path: Path) -> None:
+    client = TestClient(create_app(_event_settings(tmp_path)))
+    english = _analyze(client, language="en")
+    spanish = _analyze(client, language="es")
+    assert english["proposals"][0]["title"] != spanish["proposals"][0]["title"]
+    assert english["events"]["appended"] > 0
+    assert spanish["events"] == {"status": "ok", "appended": 0}
+
+
+def test_event_log_holds_no_names(tmp_path: Path) -> None:
+    client = TestClient(create_app(_event_settings(tmp_path)))
+    proposals = _analyze(client)["proposals"] + _analyze(client, language="es")["proposals"]
+    names = {
+        item["attributes"]["friendly_name"]
+        for item in demo_inventory_states()
+        if item["attributes"].get("friendly_name")
+    }
+    names.update(item["title"] for item in proposals)
+    stored = b"".join(path.read_bytes() for path in tmp_path.iterdir())
+    assert _CLIMATE.encode() in stored  # the ids are there
+    for name in names:
+        assert name.encode() not in stored
+
+
+def test_events_are_recorded_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[int] = []
+
+    def record(_store: object, items: object) -> int:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        calls.append(len(list(items)))  # type: ignore[call-overload]
+        return 0
+
+    monkeypatch.setattr("energy_advisor.web.app.EventStore.record_created", record)
+    payload = _analyze(TestClient(create_app(_event_settings(tmp_path))))
+    assert calls == [len(payload["proposals"])]
+
+
+@pytest.mark.parametrize("problem", ["not_a_database", "directory", "missing_parent", "removed"])
+def test_unusable_event_db_keeps_the_report(
+    problem: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "events.db"
+    if problem == "not_a_database":
+        path.write_bytes(b"not a database " * 100)
+    elif problem == "directory":
+        path.mkdir()
+    elif problem == "missing_parent":
+        path = tmp_path / "missing" / "events.db"
+    before = path.read_bytes() if path.is_file() else None
+
+    with caplog.at_level(logging.WARNING):
+        client = TestClient(create_app(_event_settings(tmp_path, events_db=path)))
+        if problem == "removed":  # usable at startup, gone at the first write
+            for item in tmp_path.iterdir():
+                item.unlink()
+        payload = _analyze(client)
+
+    assert payload["events"] == {"status": "unavailable", "appended": 0}
+    assert payload["findings"]
+    for item in _automations(payload):
+        assert item["policy"]["outcome"] == "proposal_only"
+    assert "EventStoreError" in caplog.text
+    assert str(tmp_path) not in caplog.text
+    if before is not None:
+        assert path.read_bytes() == before
+    if problem == "removed":
+        assert not path.exists()
+
+
+def test_broken_chain_is_reported_and_not_extended(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "events.db"
+    _analyze(TestClient(create_app(_event_settings(tmp_path))))
+    connection = sqlite3.connect(path)
+    with connection:
+        (trigger,) = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'events_no_update'"
+        ).fetchone()
+        connection.execute("DROP TRIGGER events_no_update")
+        # The first proposal now looks unrecorded, so a write would add a row.
+        connection.execute("UPDATE events SET payload_hash = 'edited' WHERE seq = 1")
+        connection.execute(trigger)  # without it the file is refused, not read
+    connection.close()
+    before = _event_rows(path)
+
+    with caplog.at_level(logging.WARNING):
+        payload = _analyze(TestClient(create_app(_event_settings(tmp_path))))
+
+    assert payload["events"] == {"status": "chain_broken", "appended": 0}
+    assert payload["proposals"]
+    assert _event_rows(path) == before
+    assert "hash chain is broken" in caplog.text
+
+
+@pytest.mark.parametrize("failing", ["evaluate", "run_constraints"])
+def test_evaluation_failure_blocks_the_proposal_and_keeps_the_report(
+    failing: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("raw-state-data")
+
+    monkeypatch.setattr(f"energy_advisor.web.app.{failing}", boom)
+    with caplog.at_level(logging.WARNING):
+        payload = _analyze(TestClient(create_app(_event_settings(tmp_path))))
+
+    assert payload["findings"]
+    assert payload["proposals"]
+    for item in payload["proposals"]:
+        assert item["policy"] == {
+            "outcome": "blocked",
+            "reasons": [{"code": "evaluation_failed", "subject": ""}],
+        }
+        assert item["constraints"] is None
+    assert payload["events"] == {"status": "ok", "appended": len(payload["proposals"])}
+    assert "RuntimeError" in caplog.text
+    assert "raw-state-data" not in caplog.text
+
+
+def test_automation_proposal_without_automations_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty = AutomationProposal.model_construct(
+        **{**dict(_setpoint_proposal(20.0)), "automations": ()}
+    )
+    _with_proposal(monkeypatch, empty)
+    proposals = _analyze(_client())["proposals"]
+    assert proposals[-1]["policy"]["reasons"] == [{"code": "evaluation_failed", "subject": ""}]
+    assert proposals[-1]["policy"]["outcome"] == "blocked"
+    assert proposals[-1]["constraints"] is None
+    assert proposals[0]["constraints"] is not None
+
+
+def test_unloadable_policy_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(**_kwargs: object) -> None:
+        raise ValueError("policy file is broken")
+
+    monkeypatch.setattr("energy_advisor.web.app.load_default_policy", boom)
+    with pytest.raises(ValueError, match="policy file is broken"):
+        create_app(_demo_settings())
+
+
+def test_demo_opens_no_socket_and_no_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With credentials set, a wrong turn would reach for the network.
+    monkeypatch.setenv("HA_URL", "http://ha.local:8123")
+    monkeypatch.setenv("HA_TOKEN", "test-token")
+    calls: list[str] = []
+    for target in (
+        "energy_advisor.inventory.transport._connect",
+        "energy_advisor.web.app.read_related_automations_from_env",
+        "energy_advisor.web.app.EventStore",
+    ):
+        monkeypatch.setattr(target, lambda *a, _name=target, **k: calls.append(_name))
+
+    payload = _analyze(_client())
+
+    assert calls == []
+    assert payload["events"] == {"status": "disabled", "appended": 0}
+    assert {item["code"] for item in _conflicts(payload)} == {"none_found"}
+
+
+def test_injected_inventory_never_reads_related(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+    monkeypatch.setattr(
+        "energy_advisor.web.app.read_related_automations_from_env", calls.append
+    )
+    client = TestClient(create_app(_config_settings(inventory_factory=demo_home_inventory)))
+    payload = _analyze(client)
+    assert calls == []
+    for item in _conflicts(payload):
+        assert (item["status"], item["code"]) == ("unknown", "related_unavailable")
+    assert {item["constraints"]["verdict"] for item in _automations(payload)} == {"unverified"}
+
+
+def test_live_read_covers_action_targets_and_names_only_inventory_automations(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def read(entity_ids: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        calls.append(tuple(entity_ids))
+        return {_CLIMATE: ("automation.porch_light_at_sunset", "automation.alex_exemplar_home")}
+
+    monkeypatch.setattr(
+        "energy_advisor.web.app.scan_home_inventory_from_env", demo_home_inventory
+    )
+    monkeypatch.setattr("energy_advisor.web.app.read_related_automations_from_env", read)
+    with caplog.at_level(logging.DEBUG):
+        response = TestClient(create_app(_config_settings())).post("/api/analyze", json={})
+
+    # The open window is in a manual proposal, so it is not read.
+    assert calls == [(_CLIMATE,)]
+    (conflict,) = _conflicts(response.json())
+    assert conflict["status"] == "warn"
+    assert conflict["related"] == ["automation.porch_light_at_sunset"]
+    assert conflict["related_total"] == 2
+    assert "alex_exemplar_home" not in response.text + caplog.text
+    assert "porch_light_at_sunset" not in caplog.text
+
+
+def test_failed_related_read_is_unknown(caplog: pytest.LogCaptureFixture) -> None:
+    def read(_entity_ids: object) -> None:
+        raise RuntimeError("automation.alex_exemplar_home")
+
+    with caplog.at_level(logging.WARNING):
+        payload = _analyze(_client(_demo_settings(related_factory=read)))
+    assert {item["code"] for item in _conflicts(payload)} == {"related_unavailable"}
+    assert "RuntimeError" in caplog.text
+    assert "alex_exemplar_home" not in caplog.text
+
+
+def test_slow_related_read_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("energy_advisor.web.app.RELATED_WAIT_SECONDS", 0.05)
+    release = threading.Event()
+    released: list[bool] = []
+
+    def read(entity_ids: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+        released.append(release.wait(timeout=10))
+        return {entity_id: () for entity_id in entity_ids}
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            payload = _analyze(_client(_demo_settings(related_factory=read)))
+        # The response and the loop shutdown both finished while the read still hung.
+        assert released == []
+    finally:
+        release.set()
+    assert {item["code"] for item in _conflicts(payload)} == {"related_unavailable"}
+    assert "related automation read did not finish" in caplog.text
+
+
+def test_related_read_runs_on_a_daemon_thread() -> None:
+    daemon: list[bool] = []
+
+    def read(_entity_ids: object) -> dict[str, tuple[str, ...]]:
+        daemon.append(threading.current_thread().daemon)
+        return {}
+
+    # A new thread inherits the flag, and TestClient's loop thread is a daemon.
+    assert not threading.current_thread().daemon
+    asyncio.run(_read_related(read, (_CLIMATE,)))
+
+    # A hung read must not keep the process alive.
+    assert daemon == [True]
+
+
+@pytest.mark.parametrize("mode", ["unscanned", "no_eligible_device"])
+def test_no_automation_proposals_means_no_related_read(mode: str) -> None:
+    calls: list[object] = []
+    inventory = None if mode == "unscanned" else HomeInventory()
+    client = _client(
+        _demo_settings(inventory_factory=lambda: inventory, related_factory=calls.append)
+    )
+    payload = _analyze(client)
+    assert payload["proposals"]
+    assert {item["kind"] for item in payload["proposals"]} == {"manual"}
+    assert calls == []
+
+
+def test_new_fields_never_reach_the_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[str] = []
+
+    def spy(model: FunctionModel) -> FunctionModel:
+        inner = model.function
+        assert inner is not None
+
+        def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(repr(messages) + repr(info))
+            return inner(messages, info)  # type: ignore[return-value]
+
+        return FunctionModel(script)
+
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda *args, **kwargs: spy(_offline_report_model()),
+    )
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.resolve_model",
+        lambda *args, **kwargs: spy(_offline_qa_model()),
+    )
+    client = TestClient(
+        create_app(
+            _event_settings(
+                tmp_path,
+                no_llm=False,
+                model="ollama:llama3.2",
+                allow_automation_apply=True,
+                related_factory=lambda ids: {
+                    item: ("automation.porch_light_at_sunset",) for item in ids
+                },
+            )
+        )
+    )
+    analyze = client.post("/api/analyze", json={})
+    assert analyze.status_code == 200
+    analysis_calls = len(seen)
+    ask = client.post("/api/ask", json={"question": "Which automations should I apply?"})
+    assert ask.status_code == 200
+    assert 0 < analysis_calls < len(seen)
+
+    markers = (
+        "automation.porch_light_at_sunset",
+        "approval_required",
+        "related_automations",
+        "entity_available",
+        "verdict",
+        "appended",
+    )
+    for marker in markers:
+        assert marker in analyze.text  # the response has it
+        assert marker not in "".join(seen)  # the model never did
+
+
+class _ReadOnlyHaSocket:
+    """A Home Assistant WebSocket that answers reads and keeps every message sent."""
+
+    def __init__(self, sent: list[dict[str, object]]) -> None:
+        self.sent = sent
+        self.replies: list[dict[str, object]] = [{"type": "auth_required"}]
+
+    def send(self, message: str) -> None:
+        request = json.loads(message)
+        self.sent.append(request)
+        if request["type"] == "auth":
+            self.replies.append({"type": "auth_ok"})
+            return
+        result: object = demo_entity_registry()
+        if request["type"] == "search/related":
+            result = {"automation": ["automation.porch_light_at_sunset"]}
+        self.replies.append(
+            {"id": request["id"], "type": "result", "success": True, "result": result}
+        )
+
+    def recv(self, timeout: float | None = None) -> str:
+        del timeout
+        return json.dumps(self.replies.pop(0))
+
+    def close(self) -> None:
+        return None
+
+
+def test_analysis_sends_no_home_assistant_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[dict[str, object]] = []
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.url.path == "/api/states":
+            return httpx.Response(200, json=demo_inventory_states())
+        return _live_handler(request)
+
+    def client_factory(**kwargs: object) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return _REAL_HTTPX_CLIENT(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("HA_URL", "http://ha.local:8123")
+    monkeypatch.setenv("HA_TOKEN", "test-token")
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    monkeypatch.setattr(
+        "energy_advisor.inventory.transport._connect",
+        lambda *args, **kwargs: _ReadOnlyHaSocket(sent),
+    )
+    settings = ServeSettings(
+        config_path=EXAMPLE,
+        no_llm=True,
+        timezone="Europe/Madrid",
+        days=1,
+        allow_automation_apply=True,
+        events_db=tmp_path / "events.db",
+    )
+
+    payload = _analyze(TestClient(create_app(settings)))
+
+    (conflict,) = _conflicts(payload)
+    assert conflict["code"] == "related_automations"
+    assert methods and set(methods) == {"GET"}
+    commands = {message["type"] for message in sent}
+    assert "search/related" in commands
+    assert commands <= _READ_ONLY_COMMANDS | {"auth"}

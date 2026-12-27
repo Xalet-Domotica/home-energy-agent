@@ -20,6 +20,7 @@ from energy_advisor.config import AdvisorConfig
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
 from energy_advisor.formatters import format_energy_report, format_eur, format_kwh
 from energy_advisor.ha_client import HomeAssistantClient
+from energy_advisor.web.app import ServeSettings, create_app
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
 
@@ -886,3 +887,59 @@ def test_shared_language_and_timeout_choices_are_rejected(
     assert timeout_code != 0
     assert "must be a finite number greater than 0" in timeout_err
     assert "Traceback" not in timeout_err
+
+
+def test_serve_rejects_demo_with_events_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    started: list[object] = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **_kwargs: started.append(app))
+    events_db = tmp_path / "events.db"
+
+    code = main(["serve", "--demo", "--events-db", str(events_db)])
+
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "--demo cannot be combined with --events-db" in captured.err
+    assert "Traceback" not in captured.err
+    assert started == []
+    assert not events_db.exists()
+    with pytest.raises(ValueError, match="--events-db"):
+        create_app(ServeSettings(demo=True, events_db=events_db))
+
+
+def test_serve_passes_apply_flag_and_events_db_to_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[ServeSettings] = []
+
+    def fake_run(settings: ServeSettings, *, host: str, port: int) -> None:
+        seen.append(settings)
+
+    monkeypatch.setattr("energy_advisor.web.app.run_server", fake_run)
+    monkeypatch.setenv("HA_URL", "http://homeassistant.test:8123")
+    monkeypatch.setenv("HA_TOKEN", "test-token")
+    events_db = tmp_path / "events.db"
+
+    assert main(["serve", "--demo"]) == 0
+    assert (
+        main(
+            [
+                "serve",
+                "--auto-discover",
+                "--allow-automation-apply",
+                "--events-db",
+                str(events_db),
+            ]
+        )
+        == 0
+    )
+
+    default, custom = seen
+    assert default.allow_automation_apply is False
+    assert default.events_db is None
+    assert default.related_factory is None
+    assert custom.allow_automation_apply is True
+    assert custom.events_db == events_db

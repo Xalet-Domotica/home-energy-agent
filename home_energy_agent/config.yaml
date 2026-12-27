@@ -1,5 +1,5 @@
 name: "Xalet Energy"
-version: "0.4.0"
+version: "0.5.0"
 slug: "home_energy_agent"
 description: "Read-only energy advisor with Energy Dashboard auto-discovery"
 url: "https://github.com/Xalet-Domotica/home-energy-agent"
@@ -21,6 +21,7 @@ options:
   demo: false
   no_llm: true
   language: "en"
+  allow_automation_apply: false
 schema:
   auto_discover: bool
   demo: bool
@@ -35,3 +36,4 @@ schema:
   timeout: "float(1,)?"
   language: "list(en|es)"
   timezone: "str?"
+  allow_automation_apply: bool

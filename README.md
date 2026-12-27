@@ -123,7 +123,7 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare read-only proposals.
+`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare read-only proposals, and, when there are automation proposals, sends the read-only WebSocket command `search/related` for each entity they would act on.
 
 Copy `config.example.yaml` to `config.yaml` (gitignored) when you want a manual entity map. Secrets never belong in YAML.
 
@@ -136,7 +136,7 @@ energy-advisor discover > config.yaml
 energy-advisor analyze --auto-discover --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states`. `HA_TOKEN` is never printed.
+Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states`. It does not send `search/related`; only the web UI does. `HA_TOKEN` is never printed.
 
 ### Language-model CLI
 
@@ -169,6 +169,11 @@ energy-advisor serve --auto-discover --host 0.0.0.0 --timezone Europe/Madrid
 ```
 
 The web server never writes to Home Assistant and never returns `HA_TOKEN` or LLM API keys.
+
+`/api/analyze` returns a policy outcome and safety-check results with each proposal. They are not shown on the cards yet, and `allowed` or `none_found` do not prove that a proposal is safe or free of conflicts. See [Policy and safety checks](home_energy_agent/DOCS.md#policy-and-safety-checks). `serve` takes two related flags:
+
+- `--allow-automation-apply` marks automation proposals that pass the policy as `approval_required` instead of `proposal_only`. This version applies nothing either way.
+- `--events-db PATH` records proposals in a local SQLite event log. There is no default path and no environment variable, the parent directory must already exist, and it cannot be combined with `--demo`. The rows hold entity ids, which can include room names, but no friendly names.
 
 ## How the engine stays honest
 

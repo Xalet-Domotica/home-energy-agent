@@ -1,0 +1,29 @@
+# Authorization policy for Xalet Energy. Anything not listed here is denied.
+# Whether automations may be applied is not set here: it is the add-on option.
+
+allowed_actions:
+  - climate.set_temperature
+  - switch.turn_on
+  - switch.turn_off
+
+# Entity id globs that no action may target. They match ids, not friendly names.
+protected_entities:
+  - "*.*fridge*"
+  - "*.*freez*"
+  - "*.*frigo*"
+  - "*.*nevera*"
+  - "*.*congelador*"
+  - "*.*router*"
+  - "*.*modem*"
+  - "*.*antifreeze*"
+  - "*.*anti_freeze*"
+  - "*.*anticongel*"
+  # Not "*.*refriger*": Spanish "refrigeracion" is cooling, a legitimate target.
+  - "*.*refrigerad*"
+  - "*.*refrigerator*"
+  - "*.*frost*"
+  - "*.*antihielo*"
+  - "*.*anti_hielo*"
+  - "*.*antihelada*"
+  - "*.*anti_helada*"
+  - "*.*enrutador*"

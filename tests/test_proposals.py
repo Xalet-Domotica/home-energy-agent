@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,7 @@ from energy_advisor.engine.proposals import (
     AutomationTrigger,
     Proposal,
     build_proposals,
+    payload_hash,
     render_yaml,
 )
 from energy_advisor.inventory.classifier import classify_states
@@ -973,3 +976,120 @@ def test_unreadable_characters_block_the_charger_automation(key: str, value: str
 def test_readable_charger_names_still_get_an_automation(name: str) -> None:
     (proposal,) = _from_raw(("switch.wallbox", name, None))
     assert proposal.affected_entities == ("switch.wallbox",)
+
+
+def test_payload_hash_ignores_language_and_friendly_name() -> None:
+    inventory = demo_home_inventory()
+    renamed = HomeInventory(
+        entities=tuple(replace(item, friendly_name="Renamed") for item in inventory.entities)
+    )
+    findings = _demo_findings()
+    english, spanish, other_names = (
+        build_proposals(home, findings, _NIGHT_TOU, language=language)
+        for home, language in ((inventory, "en"), (inventory, "es"), (renamed, "en"))
+    )
+
+    assert {item.kind for item in english} == {"manual", "automation"}
+    hashes = [payload_hash(item) for item in english]
+    assert [payload_hash(item) for item in spanish] == hashes
+    assert [payload_hash(item) for item in other_names] == hashes
+
+
+def _switch_hash(action: str) -> str:
+    spec = _spec(conditions=(), actions=(AutomationAction(action=action, entity_id=_CHARGER),))
+    return payload_hash(_automation(affected_entities=(_CHARGER,), automations=(spec,)))
+
+
+def test_payload_hash_changes_with_setpoint_time_action_and_condition() -> None:
+    setpoint = AutomationAction(
+        action="climate.set_temperature", entity_id=_CLIMATE, temperature=18.5
+    )
+    specs = (
+        _spec(),
+        _spec(actions=(setpoint,)),
+        _spec(triggers=(AutomationTrigger(at="22:00:00"),)),
+        _spec(conditions=(AutomationCondition(entity_id=_CLIMATE, state="off"),)),
+        _spec(conditions=()),
+    )
+    hashes = [payload_hash(_automation(automations=(spec,))) for spec in specs]
+
+    assert len(set(hashes)) == len(specs)
+    assert _switch_hash("switch.turn_on") != _switch_hash("switch.turn_off")
+
+
+def test_payload_hash_ignores_evidence_and_impact() -> None:
+    plain = _automation(affected_entities=(_CLIMATE, _CHARGER))
+    other = _automation(
+        id="another",
+        source="finding",
+        title="Other title",
+        summary="Other summary",
+        steps=("Other step",),
+        affected_entities=(_CHARGER, _CLIMATE),
+        evidence={"date": "2026-06-18"},
+        impact_eur=1.5,
+        impact_kind="extra_cost",
+        automations=(_spec(alias="Other alias", description="Other description"),),
+    )
+
+    assert payload_hash(plain) == payload_hash(other)
+
+
+def test_payload_hash_covers_every_non_text_spec_field() -> None:
+    changed: dict[str, Any] = {
+        "triggers": (AutomationTrigger(at="22:00:00"),),
+        "conditions": (),
+        "actions": (
+            AutomationAction(
+                action="climate.set_temperature", entity_id=_CLIMATE, temperature=18.5
+            ),
+        ),
+    }
+    # A new spec field fails here until it is shown to change the hash.
+    assert set(AutomationSpec.model_fields) == {"alias", "description", *changed}
+    base = payload_hash(_automation())
+    for name, value in changed.items():
+        assert payload_hash(_automation(automations=(_spec(**{name: value}),))) != base, name
+
+    # The exact hashed bytes, including the fixed ``mode`` of the rendered automation.
+    canonical = (
+        '{"affected_entities":["climate.living_room"],"automations":[{'
+        '"actions":[{"action":"climate.set_temperature","data":{"temperature":19.0},'
+        '"target":{"entity_id":"climate.living_room"}}],'
+        '"conditions":[{"condition":"state","entity_id":"climate.living_room","state":"heat"}],'
+        '"mode":"single","triggers":[{"at":"23:00:00","trigger":"time"}]}],'
+        '"code":"night_setback","kind":"automation"}'
+    )
+    assert base == hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def test_payload_hash_includes_a_later_ha_key_by_default() -> None:
+    class _WithExtra(AutomationSpec):
+        def to_ha_dict(self) -> dict[str, object]:
+            return {**super().to_ha_dict(), "max_exceeded": "silent"}
+
+    later = _WithExtra(**_spec().model_dump())
+
+    assert payload_hash(_automation(automations=(later,))) != payload_hash(_automation())
+
+
+def test_payload_hash_depends_on_kind_code_and_entities() -> None:
+    hashes = {
+        payload_hash(item)
+        for item in (
+            _manual(),
+            _manual(code="other"),
+            _manual(affected_entities=(_CLIMATE,)),
+            _automation(code="close_window"),
+        )
+    }
+
+    assert len(hashes) == 4
+
+
+def test_payload_hash_refuses_a_non_finite_number() -> None:
+    action = AutomationAction.model_construct(
+        action="climate.set_temperature", entity_id=_CLIMATE, temperature=float("nan")
+    )
+    with pytest.raises(ValueError, match="JSON"):
+        payload_hash(_automation(automations=(_spec(actions=(action,)),)))

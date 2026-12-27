@@ -10,7 +10,11 @@ import httpx
 import pytest
 
 from energy_advisor.config import apply_entity_overrides
-from energy_advisor.demo_data import demo_entity_registry, demo_inventory_states
+from energy_advisor.demo_data import (
+    demo_entity_registry,
+    demo_inventory_states,
+    demo_related_automations,
+)
 from energy_advisor.discovery import (
     DiscoveryError,
     _command,
@@ -21,6 +25,7 @@ from energy_advisor.discovery import (
     scan_home_inventory_from_env,
     websocket_url,
 )
+from energy_advisor.inventory.discovery import read_related_automations_from_env
 from energy_advisor.inventory.models import HomeInventory
 
 
@@ -1980,3 +1985,263 @@ def test_scan_with_an_unusable_registry_returns_none(registry: list[object]) -> 
     )
 
     assert inventory is None
+
+
+_HEATING = "climate.living_room"
+_WALLBOX = "switch.wallbox_charging"
+_PLUG = "switch.desk_plug"
+
+
+def _related_reply(message_id: int, result: object) -> dict[str, object]:
+    return {"id": message_id, "type": "result", "success": True, "result": result}
+
+
+def _related_error(message_id: int, code: str, message: str) -> dict[str, object]:
+    return {
+        "id": message_id,
+        "type": "result",
+        "success": False,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _related_socket(*replies: dict[str, object]) -> FakeSocket:
+    return FakeSocket([{"type": "auth_required"}, {"type": "auth_ok"}, *replies])
+
+
+def _read_related(socket: FakeSocket, *entity_ids: str) -> dict[str, tuple[str, ...]]:
+    return read_related_automations_from_env(entity_ids, socket_factory=_factory(socket))
+
+
+def _search(message_id: int, entity_id: str) -> dict[str, object]:
+    return {
+        "id": message_id,
+        "type": "search/related",
+        "item_type": "entity",
+        "item_id": entity_id,
+    }
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_sends_only_auth_and_search_related() -> None:
+    socket = _related_socket(_related_reply(1, {}), _related_reply(2, {}))
+
+    _read_related(socket, _HEATING, _WALLBOX, _HEATING)
+
+    assert socket.sent == [
+        {"type": "auth", "access_token": _SCAN_TOKEN},
+        _search(1, _HEATING),
+        _search(2, _WALLBOX),
+    ]
+    assert socket.closed is True
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_keeps_only_automation_ids() -> None:
+    reply = {
+        "automation": [
+            "automation.night_setback",
+            "automation.away_mode",
+            "automation.Exemplar Name",
+            "person.alex_exemplar",
+            7,
+        ],
+        "person": ["person.alex_exemplar"],
+        "area": ["exemplar_bedroom"],
+        "device": ["exemplar-device-id"],
+        "script": ["script.exemplar"],
+        "label": ["exemplar_label"],
+    }
+
+    related = _read_related(_related_socket(_related_reply(1, reply)), _HEATING)
+
+    assert related == {_HEATING: ("automation.away_mode", "automation.night_setback")}
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize("result", [{}, {"area": ["kitchen"]}, {"automation": []}])
+def test_related_empty_result_is_checked(result: dict[str, object]) -> None:
+    related = _read_related(_related_socket(_related_reply(1, result)), _HEATING)
+
+    assert related == {_HEATING: ()}
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize(
+    "listed",
+    [[123, {"entity_id": "automation.night_setback"}], ["automation.Night"]],
+)
+def test_related_list_without_a_valid_id_is_unknown(listed: list[object]) -> None:
+    socket = _related_socket(
+        _related_reply(1, {"automation": listed}), _related_reply(2, {})
+    )
+
+    assert _read_related(socket, _HEATING, _WALLBOX) == {_WALLBOX: ()}
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize("code", ["unknown_command", "unknown_error"])
+def test_related_error_leaves_entity_unknown(code: str) -> None:
+    socket = _related_socket(
+        _related_error(1, code, "Unknown command."), _related_reply(2, {})
+    )
+
+    assert _read_related(socket, _HEATING, _WALLBOX) == {_WALLBOX: ()}
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_timeout_keeps_earlier_answers() -> None:
+    class StallingSocket(FakeSocket):
+        def recv(self, timeout: float | None = None) -> str:
+            if not self.incoming:
+                raise TimeoutError("stalled")
+            return super().recv(timeout)
+
+    socket = StallingSocket(
+        [{"type": "auth_required"}, {"type": "auth_ok"}, _related_reply(1, {})]
+    )
+
+    assert _read_related(socket, _HEATING, _WALLBOX, _PLUG) == {_HEATING: ()}
+    assert [message.get("item_id") for message in socket.sent[1:]] == [_HEATING, _WALLBOX]
+    assert socket.closed is True
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_lost_connection_keeps_earlier_answers() -> None:
+    class DroppingSocket(FakeSocket):
+        def send(self, message: str) -> None:
+            if not self.incoming:
+                raise ConnectionResetError("reset by peer")
+            super().send(message)
+
+    socket = DroppingSocket(
+        [{"type": "auth_required"}, {"type": "auth_ok"}, _related_reply(1, {})]
+    )
+
+    assert _read_related(socket, _HEATING, _WALLBOX, _PLUG) == {_HEATING: ()}
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize(
+    "result",
+    [None, [], "automation.a", {"automation": "automation.a"}, {"automation": None}],
+)
+def test_related_malformed_payload_is_unknown(result: object) -> None:
+    socket = _related_socket(_related_reply(1, result), _related_reply(2, {}))
+
+    assert _read_related(socket, _HEATING, _WALLBOX) == {_WALLBOX: ()}
+
+
+def test_related_without_credentials_does_not_connect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("HA_URL", "HA_TOKEN", "SUPERVISOR_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(url: str) -> FakeSocket:
+        raise AssertionError(f"unexpected connection to {url}")
+
+    assert read_related_automations_from_env([_HEATING], socket_factory=refuse) == {}
+    assert "Related automation check skipped" in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_without_entities_does_not_connect() -> None:
+    def refuse(url: str) -> FakeSocket:
+        raise AssertionError(f"unexpected connection to {url}")
+
+    assert read_related_automations_from_env([], socket_factory=refuse) == {}
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_failure_redacts_the_token(caplog: pytest.LogCaptureFixture) -> None:
+    def refuse(url: str) -> FakeSocket:
+        raise OSError(f"refused {url}?token={_SCAN_TOKEN}")
+
+    socket = _related_socket(_related_error(1, "unknown_error", f"bad {_SCAN_TOKEN}"))
+
+    with caplog.at_level(logging.DEBUG):
+        assert read_related_automations_from_env([_HEATING], socket_factory=refuse) == {}
+        assert _read_related(socket, _HEATING) == {}
+
+    assert caplog.text.count("Related automations could not be read: DiscoveryError") == 2
+    assert _SCAN_TOKEN not in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_failure_never_logs_the_error_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    detail = "automation.alex_bedtime blocked for person.alex_exemplar"
+
+    def refuse(url: str) -> FakeSocket:
+        raise OSError(detail)
+
+    socket = _related_socket(_related_error(1, "unknown_error", detail))
+
+    with caplog.at_level(logging.DEBUG):
+        assert read_related_automations_from_env([_HEATING], socket_factory=refuse) == {}
+        assert _read_related(socket, _HEATING) == {}
+
+    assert caplog.text.count("Related automations could not be read: DiscoveryError") == 2
+    assert "alex_bedtime" not in caplog.text
+    assert "alex_exemplar" not in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_rejected_login_is_unknown() -> None:
+    socket = FakeSocket([{"type": "auth_required"}, {"type": "auth_invalid"}])
+
+    assert _read_related(socket, _HEATING) == {}
+    assert socket.closed is True
+
+
+def test_related_invalid_url_is_unknown(
+    scan_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HA_URL", "ha.local")
+
+    assert read_related_automations_from_env([_HEATING]) == {}
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_related_timeout_bounds_the_whole_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, float] = {}
+    waits: list[float] = []
+
+    class TimedSocket(FakeSocket):
+        def recv(self, timeout: float | None = None) -> str:
+            assert timeout is not None
+            waits.append(timeout)
+            return super().recv(timeout)
+
+    def fake_connect(url: str, **kwargs: float) -> FakeSocket:
+        captured.update(kwargs)
+        return TimedSocket(
+            [{"type": "auth_required"}, {"type": "auth_ok"}, _related_reply(1, {})]
+        )
+
+    monkeypatch.setattr("websockets.sync.client.connect", fake_connect)
+
+    assert read_related_automations_from_env([_HEATING], timeout=3.0) == {_HEATING: ()}
+    assert captured["open_timeout"] + captured["close_timeout"] <= 3.0
+    assert max(waits) <= captured["open_timeout"]
+
+
+def test_command_params_cannot_replace_the_type() -> None:
+    socket = FakeSocket([_related_reply(4, {})])
+
+    _command(
+        socket,
+        4,
+        "search/related",
+        "secret-token",
+        deadline=10**9,
+        params={"type": "energy/save_prefs", "id": "99", "item_id": _HEATING},
+    )
+
+    assert socket.sent == [{"id": 4, "type": "search/related", "item_id": _HEATING}]
+
+
+def test_demo_related_automations_reports_every_entity_as_checked() -> None:
+    assert demo_related_automations([_HEATING, _WALLBOX]) == {_HEATING: (), _WALLBOX: ()}

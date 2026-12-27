@@ -346,3 +346,11 @@ def demo_entity_registry() -> list[dict[str, Any]]:
 def demo_home_inventory() -> HomeInventory:
     """The demo home's inventory, built by the same pipeline as a real scan."""
     return classify_states(sanitize_states(demo_inventory_states(), demo_entity_registry()))
+
+
+def demo_related_automations(entity_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """Report every entity as checked, with no related automation.
+
+    The demo home's only automation is a porch light, which targets none of them.
+    """
+    return {entity_id: () for entity_id in entity_ids}

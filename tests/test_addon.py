@@ -15,7 +15,7 @@ from energy_advisor.addon import (
     public_options_summary,
     serve_argv,
 )
-from energy_advisor.cli import main
+from energy_advisor.cli import build_parser, main
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDON = ROOT / "home_energy_agent"
@@ -48,7 +48,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["language"] == "list(en|es)"
     assert payload["schema"]["ev_charger_entity"] == "str?"
     assert payload["schema"]["battery_soc_entity"] == "str?"
-    assert payload["version"] == "0.4.0"
+    assert payload["version"] == "0.5.0"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()
@@ -224,6 +224,68 @@ def test_invalid_options_are_rejected(tmp_path: Path) -> None:
     missing = tmp_path / "missing.json"
     with pytest.raises(AddonOptionsError, match="not found"):
         load_options(missing)
+
+
+def _write_options(tmp_path: Path, **extra: object) -> Path:
+    path = tmp_path / "options.json"
+    options = {"auto_discover": True, "demo": False, "no_llm": True, "language": "en"}
+    path.write_text(json.dumps({**options, **extra}), encoding="utf-8")
+    return path
+
+
+def test_apply_flag_is_off_by_default_and_when_missing(tmp_path: Path) -> None:
+    payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["options"]["allow_automation_apply"] is False
+    assert payload["schema"]["allow_automation_apply"] == "bool"
+
+    # An options.json written before the option existed.
+    missing = load_options(_write_options(tmp_path))
+    assert "allow_automation_apply" not in missing
+    assert "--allow-automation-apply" not in serve_argv(missing)
+
+    off = load_options(_write_options(tmp_path, allow_automation_apply=False))
+    assert "--allow-automation-apply" not in serve_argv(off)
+
+
+def test_apply_flag_reaches_serve_argv(tmp_path: Path) -> None:
+    options = load_options(_write_options(tmp_path, allow_automation_apply=True))
+    argv = serve_argv(options)
+    assert argv.count("--allow-automation-apply") == 1
+    assert build_parser().parse_args(argv).allow_automation_apply is True
+
+
+@pytest.mark.parametrize("value", ["maybe", 1, 0, [], {}])
+def test_invalid_apply_flag_is_rejected(tmp_path: Path, value: object) -> None:
+    path = _write_options(tmp_path, allow_automation_apply=value)
+    with pytest.raises(AddonOptionsError, match="boolean"):
+        load_options(path)
+    with pytest.raises(AddonOptionsError, match="boolean"):
+        serve_argv({"allow_automation_apply": value})
+
+
+def test_live_addon_passes_events_db_and_demo_does_not(tmp_path: Path) -> None:
+    config = tmp_path / "advisor.yaml"
+    config.write_text("entities:\n  grid_import: sensor.grid\n", encoding="utf-8")
+    for live in ({"auto_discover": True}, {"config_path": str(config)}):
+        argv = serve_argv(live)
+        assert argv[argv.index("--events-db") + 1] == "/data/events.db"
+        assert build_parser().parse_args(argv).events_db == Path("/data/events.db")
+
+    demo_argv = serve_argv({"demo": True, "allow_automation_apply": True})
+    assert "--events-db" not in demo_argv
+    assert build_parser().parse_args(demo_argv).events_db is None
+
+
+@pytest.mark.parametrize("language", ["en", "es"])
+def test_option_is_translated_in_both_languages(language: str) -> None:
+    path = ADDON / "translations" / f"{language}.yaml"
+    entries = yaml.safe_load(path.read_text(encoding="utf-8"))["configuration"]
+    schema = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))["schema"]
+    assert set(entries) == set(schema)
+    option = entries["allow_automation_apply"]
+    assert option["name"].strip()
+    nothing_applied = {"en": "applies nothing", "es": "no aplica nada"}[language]
+    assert nothing_applied in option["description"]
 
 
 def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:

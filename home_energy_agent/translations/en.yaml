@@ -25,10 +25,10 @@ configuration:
     description: OpenAI-compatible Ollama URL, for example http://192.168.1.10:11434/v1.
   openai_api_key:
     name: OpenAI API key
-    description: Required for openai: models. Never written to the add-on log.
+    description: "Required for openai: models. Never written to the add-on log."
   anthropic_api_key:
     name: Anthropic API key
-    description: Required for anthropic: models. Never written to the add-on log.
+    description: "Required for anthropic: models. Never written to the add-on log."
   timeout:
     name: LLM timeout
     description: Language-model HTTP timeout in seconds.
@@ -38,3 +38,6 @@ configuration:
   timezone:
     name: Time zone
     description: IANA time zone for live hour buckets, for example Europe/Madrid.
+  allow_automation_apply:
+    name: Allow applying automations
+    description: Reserved for one-click approval in a later version. This version applies nothing, even when this is on.

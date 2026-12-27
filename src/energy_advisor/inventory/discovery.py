@@ -42,6 +42,7 @@ from energy_advisor.inventory.transport import (
     SocketFactory,
     StatesFetcher,
     _fetch_entity_registry,
+    _fetch_related_automations,
     _load_states,
     _optional_skip_note,
     _record_optional_failure,
@@ -161,6 +162,32 @@ def scan_home_inventory_from_env(
             _record_scan_failure("current states", "no data")
         return None
     return _build_inventory(states.items, registry.items)
+
+
+def read_related_automations_from_env(
+    entity_ids: Sequence[str],
+    *,
+    socket_factory: SocketFactory | None = None,
+    timeout: float = 3.0,
+) -> dict[str, tuple[str, ...]]:
+    """Read which automations are related to each entity. Read-only, never raises.
+
+    An entity without a key was not checked. An empty tuple means it was checked
+    and Home Assistant listed no related automation.
+    """
+    try:
+        url, token = resolve_home_assistant_auth()
+    except ValueError as exc:
+        logger.warning("Related automation check skipped: %s", redact_secrets(str(exc)))
+        return {}
+    try:
+        return _fetch_related_automations(
+            url, token, entity_ids, socket_factory=socket_factory, timeout=timeout
+        )
+    except Exception as exc:
+        # The message could name automations and people, so only the type is logged.
+        logger.warning("Related automations could not be read: %s", type(exc).__name__)
+        return {}
 
 
 def _build_inventory(
