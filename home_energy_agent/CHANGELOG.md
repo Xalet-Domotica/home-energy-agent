@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.12
+
+- Reorganize the discovery and answer-checking code into separate internal packages. Nothing changes in how the add-on behaves.
+
 ## 0.3.11
 
 - Collapse Deterministic findings into a closed details section at the bottom of the Ingress report, with the finding count in the heading.

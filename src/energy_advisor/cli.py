@@ -29,13 +29,6 @@ from energy_advisor.agent.advisor import run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
-from energy_advisor.discovery import (
-    DiscoveryError,
-    DiscoveryResult,
-    config_to_yaml,
-    discover_from_env,
-    notes_after_entity_overrides,
-)
 from energy_advisor.formatters import (
     DeterministicResult,
     Language,
@@ -45,6 +38,12 @@ from energy_advisor.formatters import (
 )
 from energy_advisor.ha_client import HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import redact_secrets
+from energy_advisor.inventory.discovery import (
+    discover_from_env,
+    notes_after_entity_overrides,
+)
+from energy_advisor.inventory.energy_prefs import config_to_yaml
+from energy_advisor.inventory.models import DiscoveryError, DiscoveryResult
 
 _RUNTIME_ERRORS = (
     HomeAssistantError,

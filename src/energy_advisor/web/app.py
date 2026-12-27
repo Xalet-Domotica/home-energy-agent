@@ -41,16 +41,16 @@ from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
-from energy_advisor.discovery import (
-    DiscoveryError,
-    discover_from_env,
-    notes_after_entity_overrides,
-)
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
 from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
+from energy_advisor.inventory.discovery import (
+    discover_from_env,
+    notes_after_entity_overrides,
+)
+from energy_advisor.inventory.models import DiscoveryError
 from energy_advisor.web.llm_setup import (
     LlmSetupError,
     RuntimeLlm,

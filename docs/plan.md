@@ -49,8 +49,11 @@ Refactor the codebase into explicit subdomains *before* adding new features, kee
 ```text
 src/energy_advisor/
 ├── inventory/          # Block 5 (privacy boundary) + full-sensor discovery
-│   ├── discovery.py    # Split/refactored from current 52 KB discovery.py
-│   ├── classifier.py   # Domain/device_class/unit grouping + existing automations
+│   ├── discovery.py    # Discovery orchestration (split from the 52 KB discovery.py)
+│   ├── transport.py    # Read-only WebSocket/REST reads + secret redaction
+│   ├── energy_prefs.py # Energy Dashboard prefs -> advisor config/YAML
+│   ├── models.py       # DiscoveryResult + DiscoveryError
+│   ├── classifier.py   # EV/battery heuristics; PR 1 adds domain/device_class/unit grouping
 │   └── privacy.py      # Deterministic PII/secret filter (strips person.*, GPS, tokens)
 ├── engine/             # Existing deterministic calculators, detectors, & Proposal models
 │   ├── detectors.py
@@ -81,8 +84,8 @@ src/energy_advisor/
 
 | PR | Scope | Outcome & Verification |
 |---|---|---|
-| **PR 0 — Subdomain Refactor (zero behavior change)** | Establish the clean package boundaries (`inventory/`, `policy/`, `constraints/`, `events/`, `gateway/`), split the 52 KB `discovery.py` into `inventory/`, move existing safety/polarity guards into `constraints/`, and define the typed domain contracts (`Proposal`, `PolicyDecision`, `ConstraintResult`, `ProposalEvent`). Keep it strictly disciplined: no speculative dead code, only real contracts + migrated existing logic. | All 335 existing tests pass unchanged; zero user-facing regressions; clean architecture ready for PR 1–4. |
-| **PR 1 — Full-Sensor Inventory, Privacy Filter & Proposal Previews (read-only)** | Implement `inventory/classifier.py` + `inventory/privacy.py` to scan all relevant HA domains (`sensor`, `binary_sensor`, `climate`, `switch`, `water_heater`, `number`, `automation`), filter out PII/noise, and generate typed `Proposal` objects (`manual` vs. `automation`) in `engine/proposals.py`. Render previews (plain-English triggers/actions + expandable YAML) in Ingress UI. | Zero HA writes; full-sensor scan works on real HA instances without bloating Ollama prompts. |
+| **PR 0 — Subdomain Refactor (zero behavior change)** | Split the 52 KB `discovery.py` into `inventory/` (`models.py`, `transport.py`, `energy_prefs.py`, `classifier.py`, `discovery.py`) and move the existing safety/polarity guards into `constraints/prose_guards.py`. `energy_advisor.discovery` stays as a re-export shim. No speculative dead code: `policy/`, `events/`, `gateway/` and the typed contracts (`Proposal`, `PolicyDecision`, `ConstraintResult`, `ProposalEvent`) arrive with their first consumer in PR 1–3. | All 335 existing tests pass, with only the pinned add-on version and Ollama eval trigger list updated; zero user-facing regressions; clean architecture ready for PR 1–4. |
+| **PR 1 — Full-Sensor Inventory, Privacy Filter & Proposal Previews (read-only)** | Extend `inventory/classifier.py` and add `inventory/privacy.py` to scan all relevant HA domains (`sensor`, `binary_sensor`, `climate`, `switch`, `water_heater`, `number`, `automation`), filter out PII/noise, and generate typed `Proposal` objects (`manual` vs. `automation`) in `engine/proposals.py`. Render previews (plain-English triggers/actions + expandable YAML) in Ingress UI. | Zero HA writes; full-sensor scan works on real HA instances without bloating Ollama prompts. |
 | **PR 2 — Policy Engine, Constraint Engine & SQLite Event Store** | Implement `policy/` (`default_policy.yaml` + evaluator + `allow_automation_apply: false` add-on option), `constraints/ha_invariants.py` (live entity existence, safe bounds, protected entities, conflict detection), and `events/store.py` (append-only SQLite log with optimistic concurrency `expected_version`). Verify HA write-API auth in a small spike. | Full unit test coverage on policy allow/deny, constraint violations, and concurrent approve race conditions. |
 | **PR 3 — Signed Action Gateway & 1-Click Approve / Rollback UI** | Implement `gateway/digest.py` + `gateway/executor.py` (re-checks policy, constraints, payload SHA-256 digest, and `expected_version` before calling HA). Add gated write methods in `ha_client.py` (`xalet_energy_` prefix only) and wire `/api/proposals/<id>/approve`, `reject`, `disable`, and `remove` in Ingress UI with audit history view. | 1-click **Approve & Apply** creates and reloads the automation in HA with zero manual YAML copy-paste, plus 1-click **Disable / Remove** rollback. |
 | **PR 4 — Expanded Automation Library & Ask Integration** | Expand deterministic automation templates (EV solar/off-peak charging, overnight standby plug shutoff, climate/AC setback, hybrid heating cost switch) and let Ask explain or suggest adjustments to a pending proposal before the user approves it. | Community-ready library of safe, high-value automations across diverse HA setups. |

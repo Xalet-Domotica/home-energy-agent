@@ -17,16 +17,18 @@ from pydantic_ai.models import Model
 from energy_advisor.agent.deps import AdvisorDeps, FindingView, PeriodMetrics, SensorHealth
 from energy_advisor.agent.harness import (
     INFORMATIONAL_FINDING_CODES,
-    cost_claimed_as_savings,
     energy_advisor_agent,
-    format_eur_2,
-    round_euro_figures_in_prose,
     summary_prompt,
     write_report_summary,
 )
 from energy_advisor.agent.llm import resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig
+from energy_advisor.constraints.prose_guards import (
+    cost_claimed_as_savings,
+    format_eur_2,
+    round_euro_figures_in_prose,
+)
 from energy_advisor.ha_client import EnergyDataSource
 
 _OVERNIGHT_WORD = re.compile(r"overnight|nocturn", re.IGNORECASE)

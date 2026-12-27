@@ -37,6 +37,7 @@ def test_ollama_eval_workflow_triggers_permissions_and_command() -> None:
     assert pull_request["paths"] == [
         "src/energy_advisor/agent/**",
         "src/energy_advisor/engine/**",
+        "src/energy_advisor/constraints/**",
         "src/energy_advisor/demo_data.py",
         "src/energy_advisor/config.py",
         "src/energy_advisor/ha_client.py",
