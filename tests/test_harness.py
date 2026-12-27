@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from decimal import Decimal
 
 import pydantic_ai.models as pydantic_models
 import pytest
 from fastapi.testclient import TestClient
 from pydantic_ai import ModelResponse, TextPart, capture_run_messages
-from pydantic_ai.messages import ModelMessage, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
@@ -24,7 +31,16 @@ from energy_advisor.agent.harness import (
 from energy_advisor.agent.llm import ModelCapabilities, model_capabilities, resolve_model
 from energy_advisor.agent.qa import run_followup_sync
 from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod
-from energy_advisor.demo_data import DEMO_ENTITIES, DemoDataSource
+from energy_advisor.demo_data import (
+    DEMO_ENTITIES,
+    DemoDataSource,
+    demo_advisor_config,
+    demo_entity_registry,
+    demo_inventory_states,
+)
+from energy_advisor.inventory.classifier import classify_states
+from energy_advisor.inventory.models import HomeInventory
+from energy_advisor.inventory.privacy import sanitize_states
 from energy_advisor.web.app import ServeSettings, create_app
 
 pydantic_models.ALLOW_MODEL_REQUESTS = False
@@ -835,3 +851,136 @@ def _coverage_block(prompt: str) -> dict[str, str]:
     assert available
     assert not_tracked
     return {"available": available, "not_tracked": not_tracked}
+
+
+_ASK_TOOLS = {
+    "get_tariff_and_setup",
+    "get_period_metrics",
+    "get_detected_findings",
+    "get_sensor_health",
+    "get_hourly_breakdown",
+}
+
+
+def _marked_states() -> list[dict]:
+    """Demo home states plus devices whose ids and names exist nowhere else."""
+
+    def item(entity_id: str, state: str, name: str, **attributes: object) -> dict:
+        attributes = {"friendly_name": name, **attributes}
+        return {"entity_id": entity_id, "state": state, "attributes": attributes}
+
+    return [
+        *demo_inventory_states(),
+        item(
+            "climate.zzmarker_lounge",
+            "heat",
+            "Quillfeather lounge",
+            temperature=21,
+            hvac_action="heating",
+        ),
+        item("binary_sensor.zzmarker_skylight", "on", "Quillfeather skylight",
+             device_class="window"),
+        item("switch.zzmarker_plug", "on", "Quillfeather plug", device_class="outlet"),
+    ]
+
+
+def _marked_inventory() -> HomeInventory:
+    return classify_states(sanitize_states(_marked_states(), demo_entity_registry()))
+
+
+def _recording_model(sent: list[str], tools: list[set[str]]) -> FunctionModel:
+    """Record everything a request carries, calling every offered tool once."""
+
+    def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools.append({tool.name for tool in info.function_tools})
+        sent.append(ModelMessagesTypeAdapter.dump_json(messages).decode())
+        sent.append(repr((info.function_tools, info.instructions)))
+        returned = {
+            part.tool_name
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        pending = sorted(tools[-1] - returned)
+        if pending:
+            return ModelResponse(parts=[ToolCallPart(name, {}) for name in pending])
+        return ModelResponse(parts=[TextPart("Read-only answer from the snapshot.")])
+
+    return FunctionModel(script)
+
+
+@pytest.mark.parametrize("language", ["en", "es"])
+@pytest.mark.parametrize("qa_uses_tools", [True, False])
+def test_inventory_and_proposals_never_reach_the_model(
+    monkeypatch: pytest.MonkeyPatch, qa_uses_tools: bool, language: str
+) -> None:
+    sent: list[str] = []
+    tools: list[set[str]] = []
+    model = _recording_model(sent, tools)
+    for target in ("advisor", "qa"):
+        monkeypatch.setattr(
+            f"energy_advisor.agent.{target}.resolve_model", lambda *args, **kwargs: model
+        )
+    monkeypatch.setattr(
+        "energy_advisor.agent.qa.model_capabilities",
+        lambda *args, **kwargs: ModelCapabilities(provider="ollama", qa_uses_tools=qa_uses_tools),
+    )
+    client = TestClient(
+        create_app(
+            ServeSettings(
+                demo=True,
+                no_llm=False,
+                model="ollama:llama3.2",
+                inventory_factory=_marked_inventory,
+            )
+        )
+    )
+
+    analyzed = client.post("/api/analyze", json={"language": language})
+    assert analyzed.status_code == 200
+    analysis_requests = len(tools)
+    question = {"question": "What should I change?"}
+    assert client.post("/api/ask", json=question).status_code == 200
+    assert "event: done" in client.post("/api/ask/stream", json=question).text
+
+    assert tools[:analysis_requests] == [set()] * analysis_requests
+    expected_tools = _ASK_TOOLS if qa_uses_tools else set()
+    assert len(tools) > analysis_requests >= 1
+    assert all(names == expected_tools for names in tools[analysis_requests:])
+
+    blob = "\n".join(sent)
+    # The demo battery sensor is unavailable, so every Ask prompt names it.
+    assert DEMO_ENTITIES.battery_soc in blob
+    assert "What should I change?" in blob
+
+    config = demo_advisor_config()
+    configured = {value for value in config.entities.model_dump().values() if value}
+    configured.update(config.tariff.price_entity_ids())
+    inventory_only = [
+        item for item in _marked_states() if item["entity_id"] not in configured
+    ]
+    proposals = analyzed.json()["proposals"]
+    assert {item["kind"] for item in proposals} == {"manual", "automation"}
+    assert any("Quillfeather" in item["title"] + str(item["yaml"]) for item in proposals)
+    forbidden = {item["entity_id"] for item in inventory_only}
+    forbidden.update(item["attributes"]["friendly_name"] for item in inventory_only)
+    forbidden.update(item["title"] for item in proposals if item["source"] == "inventory")
+    forbidden.update(("zzmarker", "Quillfeather", "exemplar", "climate.set_temperature"))
+    for proposal in proposals:
+        forbidden.update(
+            line.strip().removeprefix("- ")
+            for line in (proposal["yaml"] or "").splitlines()
+            if "alias:" in line or "description:" in line
+        )
+    assert [text for text in sorted(forbidden) if text.lower() in blob.lower()] == []
+
+
+def test_advisor_deps_carry_no_inventory_or_proposals() -> None:
+    assert {item.name for item in fields(AdvisorDeps) if item.init} == {
+        "config",
+        "data_source",
+        "days",
+        "language",
+        "end",
+        "timezone",
+    }

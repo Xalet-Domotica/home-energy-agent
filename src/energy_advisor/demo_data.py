@@ -4,6 +4,11 @@ The series is 168 naive local hours from ``DEMO_START`` up to ``DEMO_END``.
 It does not talk to Home Assistant. Pass the same naive clock the engine uses;
 aware bounds are rejected so the week cannot be shifted by accident.
 
+It also has a fixed set of current states for the home inventory. They include
+private decoys (people, location, camera, phone, hidden and diagnostic
+entities) that must never reach the inventory. All of it is fictional, and
+every decoy id contains ``exemplar``.
+
 The house has solar, a battery, and an EV charger, plus three scripted issues:
 
 - One sensor gap. Grid import is missing on 2026-06-17 for hours 10, 11, 12,
@@ -21,10 +26,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.engine.metrics import HourlyEnergyPoint
 from energy_advisor.ha_client import EntityStatus
+from energy_advisor.inventory.classifier import classify_states
+from energy_advisor.inventory.models import HomeInventory
+from energy_advisor.inventory.privacy import sanitize_states
 
 DEMO_START = datetime(2026, 6, 15)
 DEMO_END = datetime(2026, 6, 22)
@@ -197,3 +206,143 @@ class DemoDataSource:
                 unit=None,
             )
         return statuses
+
+
+def demo_inventory_states() -> list[dict[str, Any]]:
+    """Current states of the demo home, shaped like ``GET /api/states``."""
+    energy = {
+        "device_class": "energy",
+        "unit_of_measurement": "kWh",
+        "state_class": "total_increasing",
+    }
+    percent = {"device_class": "battery", "unit_of_measurement": "%"}
+    celsius = {"device_class": "temperature", "unit_of_measurement": "\u00b0C"}
+    latitude, longitude = 0.123456, -0.654321
+
+    def item(entity_id: str, state: str, name: str, **attributes: object) -> dict[str, Any]:
+        return {
+            "entity_id": entity_id,
+            "state": state,
+            "attributes": {"friendly_name": name, **attributes},
+        }
+
+    return [
+        item(DEMO_ENTITIES.grid_import, "4211.4", "Grid import", **energy),
+        item(DEMO_ENTITIES.grid_export, "1630.2", "Grid export", **energy),
+        item(DEMO_ENTITIES.solar_production, "5120.8", "Solar production", **energy),
+        item(DEMO_ENTITIES.ev_charger, "980.5", "EV charger energy", **energy),
+        item(DEMO_ENTITIES.battery_soc, "unavailable", "Home battery", **percent),
+        item(
+            "sensor.house_power",
+            "640",
+            "House power",
+            device_class="power",
+            unit_of_measurement="W",
+            state_class="measurement",
+        ),
+        item("sensor.living_room_temperature", "20.4", "Living room temperature", **celsius),
+        item(
+            "climate.living_room",
+            "heat",
+            "Living room heating",
+            temperature=21,
+            hvac_action="heating",
+        ),
+        item(
+            "binary_sensor.living_room_window",
+            "on",
+            "Living room window",
+            device_class="window",
+        ),
+        item("switch.wallbox_charging", "off", "Wallbox charging"),
+        item("switch.desk_plug", "on", "Desk plug", device_class="outlet"),
+        item("water_heater.hot_water_tank", "eco", "Hot water tank", temperature=55),
+        item("automation.porch_light_at_sunset", "on", "Porch light at sunset"),
+        # Private decoys from here on.
+        item(
+            "person.alex_exemplar",
+            "home",
+            "Alex Exemplar",
+            latitude=latitude,
+            longitude=longitude,
+        ),
+        item(
+            "device_tracker.exemplar_phone",
+            "home",
+            "Alex Exemplar phone",
+            latitude=latitude,
+            longitude=longitude,
+            gps_accuracy=12,
+        ),
+        item(
+            "zone.exemplar_cottage",
+            "1",
+            "Exemplar Cottage",
+            latitude=latitude,
+            longitude=longitude,
+            radius=100,
+        ),
+        item(
+            "camera.exemplar_front_door",
+            "idle",
+            "Exemplar front door camera",
+            access_token="exemplar-camera-access-token",
+            entity_picture="/api/camera_proxy/camera.exemplar_front_door",
+        ),
+        item(
+            "calendar.exemplar_family",
+            "on",
+            "Exemplar family calendar",
+            message="Exemplar dentist visit",
+        ),
+        item(
+            "sensor.exemplar_phone_geocoded_location",
+            "1 Exemplar Lane, Nowhereville",
+            "Exemplar phone geocoded location",
+        ),
+        item("sensor.exemplar_phone_ssid", "Exemplar-Home-WiFi", "Exemplar phone SSID"),
+        item("sensor.exemplar_phone_battery", "73", "Exemplar phone battery", **percent),
+        item(
+            "switch.exemplar_greenhouse_plug",
+            "on",
+            "Exemplar greenhouse plug",
+            device_class="outlet",
+        ),
+        item(
+            "sensor.exemplar_inverter_temperature",
+            "48.5",
+            "Exemplar inverter temperature",
+            **celsius,
+        ),
+    ]
+
+
+def demo_entity_registry() -> list[dict[str, Any]]:
+    """Entity registry entries matching :func:`demo_inventory_states`."""
+    platforms = {
+        "switch.wallbox_charging": "wallbox",
+        "sensor.exemplar_phone_geocoded_location": "mobile_app",
+        "sensor.exemplar_phone_ssid": "mobile_app",
+        "sensor.exemplar_phone_battery": "mobile_app",
+        "device_tracker.exemplar_phone": "mobile_app",
+    }
+    overrides: dict[str, dict[str, str]] = {
+        "switch.exemplar_greenhouse_plug": {"hidden_by": "user"},
+        "sensor.exemplar_inverter_temperature": {"entity_category": "diagnostic"},
+    }
+    return [
+        {
+            "entity_id": item["entity_id"],
+            "platform": platforms.get(item["entity_id"], "demo"),
+            "disabled_by": None,
+            "hidden_by": None,
+            "entity_category": None,
+            **overrides.get(item["entity_id"], {}),
+        }
+        for item in demo_inventory_states()
+    ]
+
+
+def demo_home_inventory() -> HomeInventory:
+    """The demo home's inventory, built by the same pipeline as a real scan."""
+    return classify_states(sanitize_states(demo_inventory_states(), demo_entity_registry()))

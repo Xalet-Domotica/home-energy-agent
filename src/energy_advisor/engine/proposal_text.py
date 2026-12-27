@@ -1,0 +1,224 @@
+"""English and Spanish wording for generated proposals.
+
+Each key holds one ``(en, es)`` pair, so a text cannot exist in one language
+only. Extra cost is never worded as savings. Placeholders are filled once, so
+braces inside a device name stay plain text.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+Language = Literal["en", "es"]
+
+_INDEX: dict[Language, int] = {"en": 0, "es": 1}
+
+_TEXT: dict[str, tuple[str, str]] = {
+    # Findings
+    "sensor_unavailable.title": ("{entity} is unavailable", "{entity} no está disponible"),
+    "sensor_unavailable.summary": (
+        "Advice stays incomplete while this sensor is missing.",
+        "El consejo sigue incompleto mientras falte este sensor.",
+    ),
+    "sensor_unavailable.step": (
+        "Restore or replace {entity} in Home Assistant.",
+        "Restablece o sustituye {entity} en Home Assistant.",
+    ),
+    "import_data_gaps.title": (
+        "Grid import readings are missing",
+        "Faltan lecturas de importación de red",
+    ),
+    "import_data_gaps.summary": (
+        "Hours without a grid import reading: {hours}. They are not counted as zero, "
+        "so totals are partial.",
+        "Horas sin lectura de importación de red: {hours}. No se cuentan como cero, "
+        "así que los totales son parciales.",
+    ),
+    "import_data_gaps.step": (
+        "Check the history of your grid import meter in Home Assistant.",
+        "Revisa el histórico del contador de importación en Home Assistant.",
+    ),
+    "price_data_gaps.title": ("Price readings are missing", "Faltan lecturas de precio"),
+    "price_data_gaps.summary": (
+        "Hours without a price: {hours}. A missing price is not a price of zero, "
+        "so cost for those hours is incomplete.",
+        "Horas sin precio: {hours}. Un precio ausente no es un precio de cero, "
+        "así que el coste de esas horas queda incompleto.",
+    ),
+    "price_data_gaps.step": (
+        "Check the history of your price sensor in Home Assistant.",
+        "Revisa el histórico del sensor de precio en Home Assistant.",
+    ),
+    "high_overnight_baseload.title": (
+        "Extra overnight electricity cost on {date}",
+        "Coste extra de electricidad nocturna el {date}",
+    ),
+    "high_overnight_baseload.summary": (
+        "Use between 01:00 and 05:00 was well above your usual night. "
+        "This is extra electricity cost, not savings.",
+        "El consumo entre las 01:00 y las 05:00 fue muy superior al de una noche habitual. "
+        "Es un coste extra de electricidad, no un ahorro.",
+    ),
+    "high_overnight_baseload.check": (
+        "Check whether something was running on purpose that night, such as an EV charger, "
+        "water heater or heat pump.",
+        "Comprueba si había algo encendido a propósito esa noche, como un cargador de VE, "
+        "un termo o una bomba de calor.",
+    ),
+    "high_overnight_baseload.check_without_ev": (
+        "The EV charger does not explain the remaining overnight cost. Check whether a "
+        "water heater, heat pump or other load was running on purpose.",
+        "El cargador del VE no explica el coste nocturno restante. Comprueba si un termo, "
+        "una bomba de calor u otra carga estaba encendida a propósito.",
+    ),
+    "high_overnight_baseload.act": (
+        "If it was not intentional, turn that load off or move it.",
+        "Si no era intencionado, apaga o desplaza esa carga.",
+    ),
+    "ev_charging_expensive_hours.title": (
+        "EV charged from the grid during expensive hours",
+        "El VE cargó de la red en horas caras",
+    ),
+    "ev_charging_expensive_hours.summary": (
+        "The euro figure is potential savings if that charging moves to the cheapest price, "
+        "not money already saved. Do not add it to other EV charging figures: they can "
+        "cover the same energy.",
+        "El importe es un ahorro potencial si esa carga pasa al precio más barato, no dinero "
+        "ya ahorrado. No lo sumes a otras cifras de carga del VE: pueden referirse a la "
+        "misma energía.",
+    ),
+    "ev_charging_expensive_hours.step": (
+        "Schedule charging for the cheapest tariff hours.",
+        "Programa la carga en las horas más baratas de la tarifa.",
+    ),
+    "ev_charging_vs_surplus.title": (
+        "EV charging could have used exported solar",
+        "La carga del VE podría haber usado el excedente solar",
+    ),
+    "ev_charging_vs_surplus.summary": (
+        "The euro figure is potential savings compared with buying that energy from the "
+        "grid, not money already saved. Do not add it to other EV charging figures: they "
+        "can cover the same energy.",
+        "El importe es un ahorro potencial frente a comprar esa energía de la red, no dinero "
+        "ya ahorrado. No lo sumes a otras cifras de carga del VE: pueden referirse a la "
+        "misma energía.",
+    ),
+    "ev_charging_vs_surplus.step": (
+        "Charge the EV while there is solar surplus, if the car is at home.",
+        "Carga el VE mientras haya excedente solar, si el coche está en casa.",
+    ),
+    # Open window
+    "window_open_while_heating.title": (
+        "Window open while the heating is on",
+        "Ventana abierta con la calefacción en marcha",
+    ),
+    "window_open_while_heating.summary": (
+        "A window was open while heating was running at scan time. We cannot tell whether "
+        "the window is in the heated room.",
+        "Había una ventana abierta mientras la calefacción funcionaba al hacer el análisis. "
+        "No podemos saber si la ventana está en la habitación calentada.",
+    ),
+    "window_open_while_heating.step": (
+        "Close {name} if it lets heat out of a heated room.",
+        "Cierra {name} si deja escapar el calor de una habitación calentada.",
+    ),
+    # Night setback
+    "climate_night_setback.title": (
+        "Night setback for {name}",
+        "Reducción nocturna para {name}",
+    ),
+    "climate_night_setback.summary": (
+        "Two automations: lower {name} to {target} °C at {night} and put it back to "
+        "{current} °C at {morning}. The times and the {delta} °C step are template defaults. "
+        "{current} °C is the setpoint seen at scan time.",
+        "Dos automatizaciones: bajar {name} a {target} °C a las {night} y devolverlo a "
+        "{current} °C a las {morning}. Las horas y el paso de {delta} °C son valores de "
+        "plantilla. {current} °C es la consigna leída durante el análisis.",
+    ),
+    "climate_night_setback.step_review": (
+        "Adjust the times and temperatures for {name} to suit your home. If you change the "
+        "usual setpoint, update the morning value too.",
+        "Ajusta las horas y temperaturas de {name} a tu casa. Si cambias la consigna "
+        "habitual, actualiza también el valor de la mañana.",
+    ),
+    "climate_night_setback.step_setpoint": (
+        "Check that {current} °C is your usual daytime setpoint, especially if the analysis "
+        "ran at night or while a schedule was active.",
+        "Comprueba que {current} °C sea tu consigna diurna habitual, sobre todo si el análisis "
+        "se hizo de noche o con un horario activo.",
+    ),
+    "climate_night_setback.step_conflicts": (
+        "Check that no existing schedule or automation already controls it.",
+        "Comprueba que ningún horario o automatización existente lo controle ya.",
+    ),
+    "climate_night_setback.step_paste": (
+        "To use it, copy the YAML into your Home Assistant automations.",
+        "Para usarlo, copia el YAML en tus automatizaciones de Home Assistant.",
+    ),
+    "climate_night_setback.lower_alias": (
+        "Night setback: {name}",
+        "Reducción nocturna: {name}",
+    ),
+    "climate_night_setback.lower_description": (
+        "Template default: lower by {delta} °C to {target} °C at {night}, only while in "
+        "heat mode.",
+        "Valor de plantilla: bajar {delta} °C, hasta {target} °C, a las {night}, solo en "
+        "modo calefacción.",
+    ),
+    "climate_night_setback.restore_alias": (
+        "Morning restore: {name}",
+        "Recuperación matinal: {name}",
+    ),
+    "climate_night_setback.restore_description": (
+        "Restore {current} °C, the setpoint seen at scan time, at {morning}, only while in "
+        "heat mode.",
+        "Recuperar {current} °C, la consigna leída en el análisis, a las {morning}, solo en "
+        "modo calefacción.",
+    ),
+    # EV off-peak charging
+    "ev_off_peak_charging.title": (
+        "Charge the EV in the cheapest hours",
+        "Cargar el VE en las horas más baratas",
+    ),
+    "ev_off_peak_charging.summary": (
+        "Two automations: turn {name} on at {start} and off at {stop}, the cheapest window "
+        "in your tariff.",
+        "Dos automatizaciones: encender {name} a las {start} y apagarlo a las {stop}, la "
+        "franja más barata de tu tarifa.",
+    ),
+    "ev_off_peak_charging.step_switch": (
+        "First check that {name} really starts and stops charging.",
+        "Primero comprueba que {name} realmente inicia y detiene la carga.",
+    ),
+    "ev_off_peak_charging.step_partial": (
+        "Stopping at {stop} may leave the car not fully charged.",
+        "Parar a las {stop} puede dejar el coche sin cargar del todo.",
+    ),
+    "ev_off_peak_charging.step_paste": (
+        "To use it, copy the YAML into your Home Assistant automations.",
+        "Para usarlo, copia el YAML en tus automatizaciones de Home Assistant.",
+    ),
+    "ev_off_peak_charging.start_alias": (
+        "Start off-peak EV charging: {name}",
+        "Iniciar carga del VE en horas baratas: {name}",
+    ),
+    "ev_off_peak_charging.start_description": (
+        "Turn on at {start}, the start of the cheapest tariff window.",
+        "Encender a las {start}, al inicio de la franja más barata de la tarifa.",
+    ),
+    "ev_off_peak_charging.stop_alias": (
+        "Stop off-peak EV charging: {name}",
+        "Detener carga del VE en horas baratas: {name}",
+    ),
+    "ev_off_peak_charging.stop_description": (
+        "Turn off at {stop}, the end of the cheapest tariff window. The car may not be "
+        "fully charged.",
+        "Apagar a las {stop}, al final de la franja más barata de la tarifa. El coche puede "
+        "no estar cargado del todo.",
+    ),
+}
+
+
+def text(key: str, language: Language, /, **values: object) -> str:
+    """Return the wording for ``key`` in ``language`` with ``values`` filled in."""
+    return _TEXT[key][_INDEX[language]].format(**values)

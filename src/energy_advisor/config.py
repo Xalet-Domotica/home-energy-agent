@@ -2,6 +2,10 @@
 
 YAML holds entity ids and tariff rules. Secrets (``HA_TOKEN``, LLM API keys)
 are read from the environment by later milestones and never from this file.
+
+Configured entity ids can reach the language model, so ids in a private domain
+(see ``energy_advisor.inventory.privacy``) are rejected. Validation errors hide
+the input so that a rejected id is not echoed back.
 """
 
 from __future__ import annotations
@@ -10,7 +14,20 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from energy_advisor.inventory.privacy import is_private_entity_id
+
+_PRIVATE_ENTITY_ERROR = (
+    "entities from private domains such as person, device_tracker, zone, camera "
+    "or calendar cannot be used"
+)
+
+
+def _reject_private_entity(value: str | None) -> str | None:
+    if value is not None and is_private_entity_id(value):
+        raise ValueError(_PRIVATE_ENTITY_ERROR)
+    return value
 
 
 class EntityMapping(BaseModel):
@@ -20,13 +37,15 @@ class EntityMapping(BaseModel):
     not exist; the engine then reports the series as missing instead of zero.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     grid_import: str = Field(min_length=1)
     grid_export: str | None = Field(default=None, min_length=1)
     solar_production: str | None = Field(default=None, min_length=1)
     battery_soc: str | None = Field(default=None, min_length=1)
     ev_charger: str | None = Field(default=None, min_length=1)
+
+    _no_private_entities = field_validator("*")(_reject_private_entity)
 
 
 class TariffPeriod(BaseModel):
@@ -79,7 +98,7 @@ class TariffConfig(BaseModel):
     Sensor prices may be negative when the market is.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     kind: Literal["flat", "tou", "sensor"]
     import_rate_eur_per_kwh: float | None = Field(default=None, ge=0)
@@ -88,6 +107,10 @@ class TariffConfig(BaseModel):
     export_price_entity: str | None = Field(default=None, min_length=1)
     export_compensation_eur_per_kwh: float = Field(default=0, ge=0)
     cap_export_credit_at_import_cost: bool = True
+
+    _no_private_entities = field_validator("import_price_entity", "export_price_entity")(
+        _reject_private_entity
+    )
 
     @model_validator(mode="after")
     def _matches_kind(self) -> TariffConfig:
@@ -152,7 +175,7 @@ class TariffConfig(BaseModel):
 class AdvisorConfig(BaseModel):
     """Top-level advisor settings loaded from YAML."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     entities: EntityMapping
     tariff: TariffConfig
@@ -201,4 +224,6 @@ def _optional_entity_id(value: str | None, *, role: str) -> str | None:
         return None
     if "." not in cleaned or any(char.isspace() for char in cleaned):
         raise ValueError(f"{role} must be a Home Assistant entity id such as sensor.example")
+    if is_private_entity_id(cleaned):
+        raise ValueError(f"{role}: {_PRIVATE_ENTITY_ERROR}")
     return cleaned

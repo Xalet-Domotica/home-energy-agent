@@ -203,6 +203,56 @@
     .item.high { border-left-color: var(--orange); }
     .item.warning { border-left-color: var(--orange); }
     .meta { color: var(--muted); font-size: 0.9rem; }
+    .proposal-card {
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--blue);
+      padding: 0.75rem;
+      margin: 0.75rem 0 0;
+      min-width: 0;
+    }
+    .proposal-card.automation { border-left-color: var(--teal); }
+    .proposal-head {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .proposal-head h3 { margin: 0; font-size: 1rem; }
+    .proposal-card p { margin: 0.5rem 0 0; }
+    .proposal-card ol { margin: 0.5rem 0 0; padding-left: 1.4rem; }
+    .proposal-impact { font-weight: 700; }
+    .badge {
+      border: 2px solid var(--blue);
+      color: var(--blue-dark);
+      background: #eff6ff;
+      padding: 0.05rem 0.5rem;
+      font-size: 0.85rem;
+      font-weight: 700;
+    }
+    .proposal-card.automation .badge {
+      border-color: var(--teal);
+      color: var(--teal-dark);
+      background: #f0fdfa;
+    }
+    .proposal-card details { margin-top: 0.65rem; }
+    .proposal-card summary { cursor: pointer; font-weight: 600; color: var(--blue-dark); }
+    .proposal-card summary:focus, .proposal-card pre:focus {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+    .proposal-card pre {
+      margin: 0.5rem 0 0;
+      padding: 0.65rem;
+      max-width: 100%;
+      overflow-x: auto;
+      white-space: pre;
+      overflow-wrap: normal;
+      word-break: normal;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      font-size: 0.85rem;
+    }
     textarea { width: 100%; min-height: 5.5rem; resize: vertical; }
     .ask-toolbar {
       display: flex;
@@ -436,6 +486,12 @@
       <div id="recs"></div>
     </section>
 
+    <section class="panel hidden" id="proposals-panel">
+      <h2 id="proposals-heading">Proposals</h2>
+      <p class="muted" id="proposals-help">Read-only previews. Nothing has been changed in Home Assistant.</p>
+      <div id="proposals"></div>
+    </section>
+
     <section class="panel hidden" id="health-panel">
       <h2 id="health-heading">Sensor health and data gaps</h2>
       <div id="health"></div>
@@ -482,6 +538,15 @@
         kpis: "Headline metrics",
         summary: "Summary",
         recs: "Recommendations",
+        proposals: "Proposals",
+        proposalsHelp: "Read-only previews. Nothing has been changed in Home Assistant.",
+        proposalsEmpty: "No additional proposals.",
+        scanUnavailable: "The home scan was unavailable, so no device-based proposals could be prepared.",
+        kindManual: "Manual",
+        kindAutomation: "Automation",
+        impactExtraCost: "Extra cost",
+        impactSavings: "Potential savings",
+        yamlLabel: "Automation YAML",
         findings: "Deterministic findings",
         health: "Sensor health and data gaps",
         ask: "Ask about this report",
@@ -582,6 +647,15 @@
         kpis: "Métricas principales",
         summary: "Resumen",
         recs: "Recomendaciones",
+        proposals: "Propuestas",
+        proposalsHelp: "Vistas previas de solo lectura. No se ha cambiado nada en Home Assistant.",
+        proposalsEmpty: "No hay más propuestas.",
+        scanUnavailable: "El análisis de la vivienda no estaba disponible, así que no se han podido preparar propuestas sobre dispositivos.",
+        kindManual: "Manual",
+        kindAutomation: "Automatización",
+        impactExtraCost: "Coste extra",
+        impactSavings: "Ahorro potencial",
+        yamlLabel: "YAML de la automatización",
         findings: "Hallazgos deterministas",
         health: "Salud de sensores y huecos de datos",
         ask: "Preguntar sobre este informe",
@@ -707,6 +781,10 @@
       recsPanel: document.getElementById("recs-panel"),
       recsHeading: document.getElementById("recs-heading"),
       recs: document.getElementById("recs"),
+      proposalsPanel: document.getElementById("proposals-panel"),
+      proposalsHeading: document.getElementById("proposals-heading"),
+      proposalsHelp: document.getElementById("proposals-help"),
+      proposals: document.getElementById("proposals"),
       findingsPanel: document.getElementById("findings-panel"),
       findingsHeading: document.getElementById("findings-heading"),
       findings: document.getElementById("findings"),
@@ -840,6 +918,8 @@
       setText(els.discoveryNotesHeading, t("discoveryNotes"));
       setText(els.summaryHeading, t("summary"));
       setText(els.recsHeading, t("recs"));
+      setText(els.proposalsHeading, t("proposals"));
+      setText(els.proposalsHelp, t("proposalsHelp"));
       setFindingsHeading((state.snapshot && state.snapshot.findings) || []);
       setText(els.healthHeading, t("health"));
       setText(els.askHeading, t("ask"));
@@ -1084,6 +1164,80 @@
       els.discoveryNotes.classList.remove("hidden");
     }
 
+    function textNode(tag, value, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      setText(node, value);
+      return node;
+    }
+
+    function visibleProposals(payload) {
+      // Finding cards would repeat the recommendations, so they give way to them.
+      const report = payload.report;
+      const hasRecs = Boolean(report && report.recommendations && report.recommendations.length);
+      return (payload.proposals || []).filter(function (item) {
+        return !(hasRecs && item.source === "finding");
+      });
+    }
+
+    function proposalCard(item) {
+      const automated = item.kind === "automation";
+      const card = document.createElement("article");
+      card.className = automated ? "proposal-card automation" : "proposal-card";
+
+      const head = document.createElement("div");
+      head.className = "proposal-head";
+      head.appendChild(textNode("h3", item.title));
+      head.appendChild(textNode("span", t(automated ? "kindAutomation" : "kindManual"), "badge"));
+      card.appendChild(head);
+      card.appendChild(textNode("p", item.summary));
+
+      const steps = item.steps || [];
+      if (steps.length) {
+        const list = document.createElement("ol");
+        steps.forEach(function (step) {
+          list.appendChild(textNode("li", step));
+        });
+        card.appendChild(list);
+      }
+
+      const impactKeys = { extra_cost: "impactExtraCost", potential_savings: "impactSavings" };
+      const impactKey = impactKeys[item.impact_kind];
+      if (impactKey && item.impact_eur != null) {
+        const amount = formatNumber(item.impact_eur, 2) + " EUR";
+        card.appendChild(textNode("p", t(impactKey) + ": " + amount, "proposal-impact"));
+      }
+
+      if (automated && item.yaml) {
+        const details = document.createElement("details");
+        details.appendChild(textNode("summary", t("yamlLabel")));
+        const code = textNode("pre", item.yaml);
+        code.tabIndex = 0;
+        details.appendChild(code);
+        card.appendChild(details);
+      }
+      return card;
+    }
+
+    function renderProposals(payload) {
+      clearNode(els.proposals);
+      if (!payload.proposals) {
+        els.proposalsPanel.classList.add("hidden");
+        return;
+      }
+      if (payload.inventory && payload.inventory.status === "unavailable") {
+        els.proposals.appendChild(textNode("p", t("scanUnavailable")));
+      }
+      const items = visibleProposals(payload);
+      if (!items.length) {
+        els.proposals.appendChild(textNode("p", t("proposalsEmpty")));
+      }
+      items.forEach(function (item) {
+        els.proposals.appendChild(proposalCard(item));
+      });
+      els.proposalsPanel.classList.remove("hidden");
+    }
+
     function renderSnapshot(payload) {
       state.snapshot = payload;
       renderMessages(payload);
@@ -1129,6 +1283,8 @@
         }
         els.recsPanel.classList.remove("hidden");
       }
+
+      renderProposals(payload);
 
       clearNode(els.health);
       const anomalies = healthAnomalies(payload);

@@ -1,7 +1,9 @@
-"""Heuristics that detect battery percent and EV charger energy sensors.
+"""Heuristics that classify Home Assistant entities by energy capability.
 
-Works on Energy Dashboard preferences, registry entries and current states
-that were already read. No network I/O.
+``_detect_*`` picks the battery percent and EV charger energy sensors from
+Energy Dashboard preferences, registry entries and current states that were
+already read. ``classify_states`` groups the privacy-safe states into a
+:class:`HomeInventory`. No network I/O.
 """
 
 from __future__ import annotations
@@ -9,12 +11,25 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from energy_advisor.inventory.energy_prefs import _battery_energy_ids, _text
+from energy_advisor.inventory.models import (
+    UNAVAILABLE_STATES,
+    Capability,
+    HomeInventory,
+    InventoryEntity,
+)
+from energy_advisor.inventory.privacy import (
+    _EV_PATTERNS,
+    _EV_WORDS,
+    SafeState,
+    _plain_words,
+    mentions_charger,
+)
 
-_UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
 _PACK_OR_MODULE = re.compile(r"(?:^|[._-])(?:pack|module)[._-]?\d+", re.IGNORECASE)
 _PHANTOM_PACK_SOC = re.compile(r"pack[._-]?\d+[._-]?soc", re.IGNORECASE)
 _SESSION_ENERGY = re.compile(
@@ -24,40 +39,6 @@ _SESSION_ENERGY = re.compile(
 _LIFETIME_ENERGY = re.compile(
     r"(?:total_energy|lifetime|energy_total|total_increasing)",
     re.IGNORECASE,
-)
-_EV_PATTERNS = (
-    "scharger",
-    "fusioncharge",
-    "fusion_charge",
-    "fusion charge",
-    "wallbox",
-    "easee",
-    "zaptec",
-    "ocpp",
-    "ohme",
-    "trydan",
-    "policharger",
-    "wall_connector",
-    "wall connector",
-    "wallconnector",
-    "evse",
-    "ev_charger",
-    "ev charger",
-    "evcharger",
-    "car_charger",
-    "car charger",
-    "carcharger",
-    "chargepoint",
-    "charge_point",
-    "openevse",
-    "open_evse",
-    "go-e",
-    "goe charger",
-    "keba",
-    "alfen",
-    "hypervolt",
-    "zappi",
-    "myenergi",
 )
 _EV_FALSE_POSITIVES = (
     "phone",
@@ -113,6 +94,171 @@ _CHARGER_MODELS = frozenset(
         "home charger",
     }
 )
+_DOMAIN_CAPABILITIES: dict[str, Capability] = {
+    "automation": "automation",
+    "climate": "climate",
+    "water_heater": "water_heater",
+}
+_SENSOR_CLASSES: dict[str, Capability] = {
+    "battery": "battery",
+    "energy": "energy",
+    "gas": "gas",
+    "power": "power",
+    "temperature": "temperature",
+    "water": "water",
+}
+_OPENING_CLASSES = frozenset({"door", "opening", "window"})
+_TEMPERATURE_UNITS = frozenset({"°c", "°f"})
+_PRICE_UNITS = frozenset({"eur/kwh", "€/kwh"})
+# The only words, besides _EV_PATTERNS and bare numbers, that may appear in the
+# object id, friendly name or registry names of an ``ev_control`` switch. Any other
+# charger switch is ``ev_other``. Accents are removed first.
+# A missing automation is harmless and a wrong one is not: keep this list short, and
+# never add words for other functions (pause, stop, boost, schedule, lock, ...).
+_EV_CONTROL_WORDS = frozenset(
+    {
+        # Charging control (EN, ES)
+        "activado", "activar", "carga", "cargador", "cargando", "cargar", "charge",
+        "charger", "charging", "control", "enable", "enabled", "habilitado",
+        "habilitar", "interruptor", "switch",
+        # Neutral
+        "car", "coche", "de", "del", "el", "electric", "electrico", "ev", "la",
+        "mi", "my", "the", "ve", "vehicle", "vehiculo",
+        # Location
+        "casa", "driveway", "garage", "garaje", "home", "house",
+    }
+)
+_PLUG_WORDS = re.compile(r"\b(?:plugs?|sockets?|outlets?)\b")
+_BATTERY_WORDS = re.compile(r"\b(?:battery|soc|state of charge)\b")
+
+
+def classify_states(states: Sequence[SafeState]) -> HomeInventory:
+    """Group privacy-safe states by energy capability, sorted by entity id.
+
+    Entities without a capability are left out. ``unavailable`` and ``unknown``
+    ones are kept with their state: consumers must check ``available`` before
+    proposing an action, and must count unavailable devices when deciding
+    whether a target is ambiguous. Raises ``TypeError`` for anything but
+    ``SafeState``: raw Home Assistant items must go through ``sanitize_states``
+    first.
+    """
+    entities: list[InventoryEntity] = []
+    for state in states:
+        if not isinstance(state, SafeState):
+            raise TypeError(f"classify_states needs SafeState, not {type(state).__name__}")
+        capability = _capability(state)
+        if capability is None:
+            continue
+        entities.append(
+            InventoryEntity(
+                entity_id=state.entity_id,
+                domain=state.domain,
+                state=state.state,
+                capability=capability,
+                device_class=state.device_class,
+                unit_of_measurement=state.unit_of_measurement,
+                state_class=state.state_class,
+                friendly_name=state.friendly_name,
+                temperature=state.temperature,
+                hvac_action=state.hvac_action,
+            )
+        )
+    return HomeInventory(entities=tuple(sorted(entities, key=lambda item: item.entity_id)))
+
+
+def _capability(state: SafeState) -> Capability | None:
+    if state.domain == "sensor":
+        return _sensor_capability(state)
+    if state.domain == "switch":
+        return _switch_capability(state)
+    if state.domain == "binary_sensor":
+        return "opening" if state.device_class in _OPENING_CLASSES else None
+    if state.domain == "number":
+        is_temperature = state.device_class == "temperature" or (
+            state.device_class is None
+            and _unit_key(state.unit_of_measurement) in _TEMPERATURE_UNITS
+        )
+        return "setpoint" if is_temperature else None
+    return _DOMAIN_CAPABILITIES.get(state.domain)
+
+
+def _switch_capability(state: SafeState) -> Capability | None:
+    labels = _labels(state)
+    named = any(_EV_WORDS.search(label) for label in labels)
+    object_id = state.entity_id.partition(".")[2]
+    names = (object_id, state.friendly_name or "", *state.registry_names)
+    mentioned = any(map(mentions_charger, names))
+    charger = (named or mentioned) and not _is_non_ev_charger(
+        f"{state.entity_id} {state.friendly_name or ''}",
+        state={"attributes": {"friendly_name": state.friendly_name}},
+        entity_id=state.entity_id,
+    )
+    # A lost name cannot show that this is not a second charger.
+    if state.device_class != "outlet" and (charger or state.name_hides_charger):
+        return "ev_control" if named and _only_charging_words(state) else "ev_other"
+    if state.device_class == "outlet" or any(_PLUG_WORDS.search(label) for label in labels):
+        return "plug"
+    return None
+
+
+def _only_charging_words(state: SafeState) -> bool:
+    """Whether every word of a switch's names is known to be about charging.
+
+    Unlike ``_normalize_label`` this keeps letters of every alphabet, so a word
+    in an unsupported language counts as unknown instead of disappearing. A name
+    with an unreadable character, such as an emoji (see ``name_unreadable``), or
+    too long to have been kept, is unknown too.
+    """
+    if state.name_too_long or state.name_unreadable:
+        return False
+    object_id = state.entity_id.partition(".")[2]
+    for name in (object_id, state.friendly_name or "", *state.registry_names):
+        if any(unicodedata.category(char).startswith("S") for char in name):
+            return False
+        remaining = _EV_WORDS.sub(" ", _plain_words(name)).split()
+        if not all(word in _EV_CONTROL_WORDS or word.isdecimal() for word in remaining):
+            return False
+    return True
+
+
+def _sensor_capability(state: SafeState) -> Capability | None:
+    """Decide by device class. Only a sensor without one falls back to its unit."""
+    unit = _unit_key(state.unit_of_measurement)
+    if state.device_class == "monetary":
+        return "price" if unit in _PRICE_UNITS else None
+    if state.device_class is not None:
+        return _SENSOR_CLASSES.get(state.device_class)
+    if unit in {"wh", "kwh", "Mwh"}:
+        return "energy"
+    if unit in {"w", "kw"}:
+        return "power"
+    if unit in _TEMPERATURE_UNITS:
+        return "temperature"
+    if unit in _PRICE_UNITS:
+        return "price"
+    labels = _labels(state)
+    if unit == "m3":
+        gas = any(re.search(r"\bgas\b", label) for label in labels)
+        water = any(re.search(r"\bwater\b", label) for label in labels)
+        if gas != water:
+            return "gas" if gas else "water"
+        return None
+    if unit == "%" and any(_BATTERY_WORDS.search(label) for label in labels):
+        return "battery"
+    return None
+
+
+def _unit_key(unit: str | None) -> str:
+    """Fold case and spelling. Mega keeps a capital M so it never matches milli."""
+    text = unicodedata.normalize("NFKC", unit or "").replace(" ", "")
+    folded = text.casefold()
+    return f"M{folded[1:]}" if text.startswith("M") else folded
+
+
+def _labels(state: SafeState) -> tuple[str, str]:
+    """The object id and friendly name as separate lowercase word strings."""
+    object_id = state.entity_id.partition(".")[2]
+    return _normalize_label(object_id), _normalize_label(state.friendly_name or "")
 
 
 def _detect_battery_soc(
@@ -475,7 +621,7 @@ def _state_available(state: Mapping[str, Any]) -> bool:
     raw = state.get("state")
     if not isinstance(raw, str):
         return isinstance(raw, (int, float)) and not isinstance(raw, bool)
-    return raw.strip().lower() not in _UNAVAILABLE
+    return raw.strip().lower() not in UNAVAILABLE_STATES
 
 
 def _device_class(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
@@ -554,7 +700,7 @@ def _finite_number(value: object) -> float | None:
         return number
     if isinstance(value, str):
         text = value.strip()
-        if not text or text.lower() in _UNAVAILABLE:
+        if not text or text.lower() in UNAVAILABLE_STATES:
             return None
         try:
             number = float(text)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -23,9 +25,10 @@ from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.cli import build_parser, main
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
-from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
+from energy_advisor.demo_data import DemoDataSource, demo_advisor_config, demo_home_inventory
 from energy_advisor.discovery import DiscoveryResult
 from energy_advisor.ha_client import HomeAssistantClient
+from energy_advisor.inventory.models import HomeInventory
 from energy_advisor.web.app import ServeSettings, create_app, safe_ingress_path
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.yaml"
@@ -37,6 +40,13 @@ INDEX_HTML = (
 @pytest.fixture(autouse=True)
 def _offline_pydantic_ai(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pydantic_models, "ALLOW_MODEL_REQUESTS", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_home_assistant_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without credentials the --config inventory scan stops before any network call.
+    for name in ("HA_URL", "HA_TOKEN", "SUPERVISOR_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
 
 
 class CountingSource(DemoDataSource):
@@ -1315,3 +1325,423 @@ def test_ask_stream_cancels_in_flight_followup_on_disconnect(
 
     assert cancelled.wait(2)
     assert not finished.is_set()
+
+
+def _analyze(client: TestClient, **body: object) -> dict:
+    response = client.post("/api/analyze", json={"no_llm": True, **body})
+    assert response.status_code == 200
+    return response.json()
+
+
+def _config_settings(**overrides: object) -> ServeSettings:
+    return ServeSettings(
+        config_path=EXAMPLE,
+        no_llm=True,
+        source_factory=DemoDataSource,
+        **overrides,  # type: ignore[arg-type]
+    )
+
+
+def test_demo_proposals_show_both_kinds_without_decoys() -> None:
+    response = _client().post("/api/analyze", json={"no_llm": True})
+    assert response.status_code == 200
+    for decoy in ("exemplar", "0.123456", "-0.654321"):
+        assert decoy not in response.text.lower()
+    payload = response.json()
+    proposals = payload["proposals"]
+    assert {item["kind"] for item in proposals} == {"manual", "automation"}
+    assert {item["source"] for item in proposals} == {"finding", "inventory"}
+    for item in proposals:
+        assert "note" not in item["evidence"]
+        if item["kind"] == "automation":
+            assert "climate.set_temperature" in item["yaml"]
+        else:
+            assert item["yaml"] is None
+
+    impacts = {
+        finding["code"]: float(finding["estimated_impact_eur"])
+        for finding in payload["findings"]
+        if finding["estimated_impact_eur"] is not None
+    }
+    priced = [item for item in proposals if item["impact_eur"] is not None]
+    assert priced
+    for item in priced:
+        assert item["impact_eur"] == pytest.approx(impacts[item["code"]])
+        assert item["impact_kind"] in ("extra_cost", "potential_savings")
+
+
+def test_inventory_summary_has_status_and_counts_only() -> None:
+    payload = _analyze(_client())
+    expected = demo_home_inventory()
+    assert payload["inventory"] == {
+        "status": "scanned",
+        "counted": len(expected.entities),
+        "by_capability": expected.counts(),
+    }
+    dumped = json.dumps(payload["inventory"])
+    for entity in expected.entities:
+        assert entity.entity_id not in dumped
+    assert payload["notes"] == [
+        "Demo mode uses the built-in 7-day home. Energy Dashboard discovery did not run."
+    ]
+    assert payload["warnings"] == []
+
+
+def test_spanish_analysis_gives_spanish_proposals() -> None:
+    client = _client()
+    english = _analyze(client, language="en")["proposals"]
+    spanish = _analyze(client, language="es")["proposals"]
+    assert [item["id"] for item in english] == [item["id"] for item in spanish]
+    for one, other in zip(english, spanish, strict=True):
+        assert one["title"] != other["title"]
+
+
+@pytest.mark.parametrize(
+    ("scan_result", "status"),
+    [(demo_home_inventory(), "scanned"), (None, "unavailable")],
+)
+def test_config_mode_scans_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, scan_result: object, status: str
+) -> None:
+    threads: list[threading.Thread] = []
+
+    def scan() -> object:
+        threads.append(threading.current_thread())
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return scan_result
+
+    monkeypatch.setattr("energy_advisor.web.app.scan_home_inventory_from_env", scan)
+    payload = _analyze(TestClient(create_app(_config_settings())))
+    assert len(threads) == 1
+    assert payload["inventory"]["status"] == status
+    assert payload["warnings"] == []
+    assert payload["notes"] == []
+
+
+def test_config_mode_without_credentials_reports_unavailable() -> None:
+    payload = _analyze(TestClient(create_app(_config_settings())))
+    assert payload["inventory"] == {"status": "unavailable", "counted": 0, "by_capability": {}}
+
+
+@pytest.mark.parametrize("scanned", [True, False])
+def test_auto_discover_reuses_the_discovery_inventory(
+    monkeypatch: pytest.MonkeyPatch, scanned: bool
+) -> None:
+    calls: list[str] = []
+
+    def discover() -> DiscoveryResult:
+        calls.append("discover")
+        return DiscoveryResult(
+            config=demo_advisor_config(),
+            inventory=demo_home_inventory() if scanned else None,
+        )
+
+    def scan() -> None:
+        raise AssertionError("auto-discover must not scan twice")
+
+    monkeypatch.setattr("energy_advisor.web.app.discover_from_env", discover)
+    monkeypatch.setattr("energy_advisor.web.app.scan_home_inventory_from_env", scan)
+    client = TestClient(
+        create_app(ServeSettings(auto_discover=True, no_llm=True, source_factory=DemoDataSource))
+    )
+    payload = _analyze(client)
+    assert calls == ["discover"]
+    assert payload["inventory"]["status"] == ("scanned" if scanned else "unavailable")
+    sources = {item["source"] for item in payload["proposals"]}
+    assert sources == ({"finding", "inventory"} if scanned else {"finding"})
+
+
+def test_failed_scan_keeps_the_report_and_finding_proposals(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def scan() -> None:
+        raise RuntimeError("raw-state-data")
+
+    monkeypatch.setattr(
+        "energy_advisor.agent.advisor.resolve_model",
+        lambda *args, **kwargs: _offline_report_model(),
+    )
+    client = _client(
+        _demo_settings(no_llm=False, model="ollama:llama3.2", inventory_factory=scan)
+    )
+    with caplog.at_level(logging.WARNING):
+        response = client.post("/api/analyze", json={})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["report"]["summary"]
+    assert payload["inventory"]["status"] == "unavailable"
+    assert payload["proposals"]
+    assert {item["source"] for item in payload["proposals"]} == {"finding"}
+    assert "RuntimeError" in caplog.text
+    assert "raw-state-data" not in caplog.text + response.text
+
+
+def test_proposal_failure_keeps_the_report(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("raw-state-data")
+
+    monkeypatch.setattr("energy_advisor.web.app.build_proposals", boom)
+    with caplog.at_level(logging.WARNING):
+        payload = _analyze(_client())
+    assert payload["proposals"] == []
+    assert payload["inventory"]["status"] == "scanned"
+    assert payload["findings"]
+    assert "RuntimeError" in caplog.text
+    assert "raw-state-data" not in caplog.text
+
+
+def test_analysis_error_does_not_wait_for_or_report_the_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    closed: list[bool] = []
+
+    class ClosingSource(DemoDataSource):
+        def fetch_hourly_points(self, start, end, entities):  # type: ignore[no-untyped-def]
+            raise ValueError("history unavailable")
+
+        def close(self) -> None:
+            closed.append(True)
+            release.set()
+
+    finished = threading.Event()
+    released_by_close: list[bool] = []
+
+    def scan() -> None:
+        # A request that waited for the scan before closing would time out here.
+        released_by_close.append(release.wait(timeout=10))
+        finished.set()
+
+    client = _client(_demo_settings(source_factory=ClosingSource, inventory_factory=scan))
+    response = client.post("/api/analyze", json={})
+    assert response.status_code == 400
+    assert response.json()["error"] == "history unavailable"
+    assert closed == [True]
+    assert finished.wait(timeout=15)
+    assert released_by_close == [True]
+
+
+def test_proposals_have_no_route_and_no_approval_controls() -> None:
+    app = create_app(_demo_settings())
+    assert not [route for route in app.routes if "proposal" in getattr(route, "path", "")]
+    assert TestClient(app).get("/api/proposals").status_code == 404
+    html = INDEX_HTML.read_text(encoding="utf-8").lower()
+    for word in ("approve", "aprobar", "/api/proposals", "innerhtml"):
+        assert word not in html
+
+
+def test_proposals_ui_strings_exist_in_both_languages() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    english = html.split("const I18N = {")[1].split("\n      es: {")[0]
+    spanish = html.split("\n      es: {")[1].split("const state")[0]
+    for key in (
+        "proposals",
+        "proposalsHelp",
+        "proposalsEmpty",
+        "scanUnavailable",
+        "kindManual",
+        "kindAutomation",
+        "impactExtraCost",
+        "impactSavings",
+        "yamlLabel",
+    ):
+        assert f"\n        {key}: " in english
+        assert f"\n        {key}: " in spanish
+    assert html.index('id="recs-panel"') < html.index('id="proposals-panel"')
+    assert "nothing has been changed in Home Assistant" in english.replace("Nothing", "nothing")
+
+
+def test_proposal_cards_render_and_hide_finding_duplicates() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the Ingress UI helpers")
+    helpers = _ui_helper_source(
+        "setText",
+        "clearNode",
+        "formatNumber",
+        "textNode",
+        "visibleProposals",
+        "proposalCard",
+        "renderProposals",
+    )
+    program = (
+        """
+function makeNode(tag) {
+  return {
+    tag: tag, className: "", textContent: "", children: [],
+    appendChild(child) { this.children.push(child); },
+    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+    get firstChild() { return this.children[0]; }
+  };
+}
+const document = { createElement: makeNode };
+const hidden = new Set();
+const els = {
+  proposals: makeNode("div"),
+  proposalsPanel: { classList: {
+    add(name) { hidden.add(name); },
+    remove(name) { hidden.delete(name); }
+  } }
+};
+function t(key) { return key; }
+"""
+        + helpers
+        + """
+function dump(node) {
+  return {
+    tag: node.tag, text: node.textContent, open: node.open === true,
+    children: node.children.map(dump)
+  };
+}
+function render(payload) {
+  renderProposals(payload);
+  return { hidden: hidden.has("hidden"), nodes: els.proposals.children.map(dump) };
+}
+const finding = {
+  kind: "manual", source: "finding", title: "F", summary: "s", steps: ["a"],
+  impact_eur: 1.5, impact_kind: "extra_cost", yaml: null
+};
+const inventory = {
+  kind: "automation", source: "inventory", title: "<img>", summary: "s", steps: [],
+  impact_eur: null, impact_kind: null, yaml: "- alias: x"
+};
+const base = { proposals: [finding, inventory], inventory: { status: "scanned" } };
+console.log(JSON.stringify({
+  noReport: render(Object.assign({ report: null }, base)),
+  noRecs: render(Object.assign({ report: { recommendations: [] } }, base)),
+  recs: render(Object.assign({ report: { recommendations: [{}] } }, base)),
+  unavailable: render({ proposals: [], inventory: { status: "unavailable" } }),
+  missing: render({})
+}));
+"""
+    )
+    completed = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    result = json.loads(completed.stdout)
+
+    def titles(view: dict) -> list[str]:
+        return [card["children"][0]["children"][0]["text"] for card in view["nodes"]]
+
+    assert titles(result["noReport"]) == ["F", "<img>"]
+    assert titles(result["noRecs"]) == ["F", "<img>"]
+    assert titles(result["recs"]) == ["<img>"]
+    manual, automation = result["noReport"]["nodes"]
+    assert manual["children"][0]["children"][1]["text"] == "kindManual"
+    assert manual["children"][-1]["text"] == "impactExtraCost: 1.50 EUR"
+    assert automation["children"][0]["children"][1]["text"] == "kindAutomation"
+    assert [child["tag"] for child in automation["children"]] == ["div", "p", "details"]
+    details = automation["children"][-1]
+    assert details["open"] is False
+    assert details["children"][1] == {
+        "tag": "pre",
+        "text": "- alias: x",
+        "open": False,
+        "children": [],
+    }
+    assert [node["text"] for node in result["unavailable"]["nodes"]] == [
+        "scanUnavailable",
+        "proposalsEmpty",
+    ]
+    assert result["missing"] == {"hidden": True, "nodes": []}
+
+
+def test_private_entity_in_config_is_a_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "advisor.yaml"
+    path.write_text(
+        "entities:\n  grid_import: device_tracker.exemplar_phone\n"
+        "tariff:\n  kind: flat\n  import_rate_eur_per_kwh: 0.1\n",
+        encoding="utf-8",
+    )
+    response = _client(
+        ServeSettings(config_path=path, no_llm=True, source_factory=DemoDataSource)
+    ).post("/api/analyze", json={})
+    assert response.status_code == 400
+    assert main(["analyze", "--config", str(path), "--no-llm"]) != 0
+    for text in (response.json()["error"], capsys.readouterr().err):
+        assert "entities.grid_import" in text
+        assert "private domains" in text
+        assert "exemplar" not in text
+        assert "Traceback" not in text
+
+
+def test_private_entity_override_is_a_clean_error(capsys: pytest.CaptureFixture[str]) -> None:
+    client = _client(_demo_settings(ev_charger_entity="person.alex_exemplar"))
+    response = client.post("/api/analyze", json={})
+    assert response.status_code == 400
+    code = main(["analyze", "--demo", "--no-llm", "--ev-charger-entity", "person.alex_exemplar"])
+    assert code != 0
+    for text in (response.json()["error"], capsys.readouterr().err):
+        assert "ev_charger" in text
+        assert "private domains" in text
+        assert "exemplar" not in text
+
+
+def test_slow_scan_does_not_hold_back_a_finished_report(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("energy_advisor.web.app.SCAN_GRACE_SECONDS", 0.05, raising=False)
+    release = threading.Event()
+    released: list[bool] = []
+
+    def scan() -> HomeInventory:
+        released.append(release.wait(timeout=5))
+        return demo_home_inventory()
+
+    app = create_app(_demo_settings(inventory_factory=scan))
+
+    async def run() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            try:
+                return await client.post("/api/analyze", json={})
+            finally:
+                release.set()
+
+    with caplog.at_level(logging.WARNING):
+        response = asyncio.run(run())
+
+    assert response.status_code == 200
+    assert response.json()["inventory"]["status"] == "unavailable"
+    assert response.json()["findings"]
+    assert released == [True]
+    assert "home inventory scan did not finish" in caplog.text
+
+
+def test_cancelling_the_request_while_waiting_for_the_scan_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    closed = threading.Event()
+    errors: list[object] = []
+
+    class ClosingSource(DemoDataSource):
+        def close(self) -> None:
+            closed.set()
+
+    def scan() -> None:
+        release.wait(timeout=5)
+        raise RuntimeError("late failure")
+
+    app = create_app(_demo_settings(source_factory=ClosingSource, inventory_factory=scan))
+
+    async def run() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, ctx: errors.append(ctx))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            task = asyncio.create_task(client.post("/api/analyze", json={}))
+            await asyncio.sleep(0.5)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert closed.wait(timeout=5)
+            release.set()
+            await asyncio.sleep(0.2)
+
+    asyncio.run(run())
+    gc.collect()
+    assert errors == []

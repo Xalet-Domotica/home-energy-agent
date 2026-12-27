@@ -34,6 +34,20 @@ Apply updates the current session immediately. The next **Run / Refresh Analysis
 
 API keys stay masked. They are never written to the add-on log or returned by the UI.
 
+## Proposals
+
+After **Run / Refresh Analysis**, the **Proposals** panel shows read-only previews. The add-on never writes to Home Assistant, so nothing is created or changed until you do it yourself. Each card is one of two kinds:
+
+- **Manual**: something to check or do by hand. These come from the report findings (overnight baseload, EV charging cost, sensor or data gaps), plus one for a window that is open while the heating runs.
+- **Automation**: the same kind of preview with the YAML in a closed **Automation YAML** section. To use it, review it and copy it into your Home Assistant automations yourself.
+
+There are two automation templates:
+
+- **Night setback**: lowers a thermostat by 1 °C at 23:00 and restores the scanned setpoint at 07:00. It appears for each climate entity that is in `heat` mode and whose current and lowered setpoints are both within 16–28 °C. Fahrenheit setpoints fall outside that range. The scanned setpoint is whatever was set at analysis time, so check that it is your usual daytime value, especially after a run at night or while a schedule was active.
+- **EV off-peak charging**: starts and stops the charger switch around the cheapest hours. It appears only with a time-of-use tariff that has one continuous cheapest window, and exactly one EV charger switch that is available. Every switch that names a known charger in its id, name or registry names and is not an `outlet` counts, including pause, boost, lock or schedule switches, so a second one means no automation. A switch whose name was too long or partly redacted is treated as a possible second charger if its id or any of its names mentions a known charger. Switches named like `Cargador coche` or `Cargador VE` also count, but are never automated on that name alone. Switches whose id or name contains phone, laptop, smart plug or battery charger (also Android, toothbrush, solar charger and inverter charger) are not counted as chargers, even if they name a known one, unless the name was too long or partly redacted. Switches that are hidden, disabled, configuration or diagnostic, or dropped by the privacy filter (for example names with a location word) are not counted either. Chargers with other names or brands are not recognized, so check for a second charger yourself. The single switch is automated only if every other word in its id, name and registry names is a plain charging, car or place word in English or Spanish (or a number), its names hold only letters, numbers, spaces and `-_.:/'` (plus accent marks on letters), and no name is over 120 characters. So an emoji, symbol, bracket or other character in a charger's name blocks the automation. Such a character does not by itself make a switch count as a charger. The demo and auto-discovered homes use flat or sensor tariffs, so it needs a time-of-use YAML in `config_path`.
+
+While the language-model **Recommendations** panel is shown, cards based on report findings are hidden so they are not repeated. Cards based on your devices stay visible. The automations do not check your existing schedules or automations for conflicts.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -60,9 +74,25 @@ Leave `auto_discover` on when the Energy Dashboard already has a grid import met
 
 The Energy Dashboard does not label an EV charger, and a battery source may list only kWh charge or discharge meters. Auto-discovery looks up a primary battery percent sensor on the same device and a single high-confidence EV charger energy meter. If more than one charger is plausible, set `ev_charger_entity`. Set `battery_soc_entity` when you want a specific percent sensor. Those options always override auto-detected values.
 
+Entity ids from private domains, such as `person`, `device_tracker`, `zone`, `camera` or `calendar`, are rejected in the YAML, in `ev_charger_entity` and `battery_soc_entity`, and in the Energy Dashboard mapping. The check looks at the domain only: a configured `sensor` is accepted whatever it reports, and its id can reach the language model.
+
+### Home inventory
+
+To prepare device-based proposals, each analysis also scans the home:
+
+- With `auto_discover`, the scan reuses the entity registry and the `GET /api/states` response that discovery reads.
+- With `config_path`, it reads `config/entity_registry/list` over the WebSocket and `GET /api/states`.
+- With `demo`, it uses built-in sample devices and reads nothing from Home Assistant.
+
+A privacy filter runs first. It keeps only `sensor`, `binary_sensor`, `climate`, `switch`, `water_heater`, `number` and `automation` entities and a few of their attributes, so people, trackers, zones, cameras and calendars are dropped. It also drops occupancy, presence and motion sensors, location, address and Wi-Fi name sensors, phone and location integrations, and hidden, disabled, diagnostic and configuration entities, and it redacts text in names that looks like a secret, email address, URL, network address, coordinates, phone number or password. Entity ids are not redacted or dropped for long numbers, because real meter ids contain serial numbers.
+
+The filter cannot recognise everything. A person's name inside an entity id or a friendly name, or an unusually named personal sensor, can get through.
+
+The inventory and the proposals are never sent to a language model. The proposals, including entity ids, names and YAML, are shown in your browser. If the entity registry or the states cannot be read, the registry is empty while there are states, or the scan takes more than 10 seconds longer than the analysis, nothing is inventoried and the panel says the home scan was unavailable. The report and the proposals based on findings still work.
+
 ## Read-only guarantee
 
-The HTTP client only sends `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors. Mutating commands are refused. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
+The add-on never writes to Home Assistant. The report reads `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors and build the home inventory. With `config_path`, the inventory scan sends only `config/entity_registry/list` and reads `GET /api/states`. Mutating commands are refused. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
 
 ## Help
 

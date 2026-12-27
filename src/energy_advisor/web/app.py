@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import httpx
 import httpx2
@@ -40,8 +40,15 @@ from energy_advisor.agent.harness import AskStage
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
-from energy_advisor.demo_data import DemoDataSource, demo_advisor_config
+from energy_advisor.demo_data import DemoDataSource, demo_advisor_config, demo_home_inventory
+from energy_advisor.engine.detectors import Finding
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
+from energy_advisor.engine.proposals import (
+    AutomationProposal,
+    Proposal,
+    build_proposals,
+    render_yaml,
+)
 from energy_advisor.formatters import decimal_json
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
@@ -49,8 +56,9 @@ from energy_advisor.ha_env import redact_secrets as redact_env_secrets
 from energy_advisor.inventory.discovery import (
     discover_from_env,
     notes_after_entity_overrides,
+    scan_home_inventory_from_env,
 )
-from energy_advisor.inventory.models import DiscoveryError
+from energy_advisor.inventory.models import DiscoveryError, HomeInventory
 from energy_advisor.web.llm_setup import (
     LlmSetupError,
     RuntimeLlm,
@@ -66,6 +74,12 @@ from energy_advisor.web.llm_setup import (
 
 SourceMode = Literal["demo", "live", "auto-discover"]
 Language = Literal["en", "es"]
+# ``scanned``: the home was read, even if nothing relevant was found.
+# ``unavailable``: it was not, so there are no inventory-based proposals.
+InventoryStatus = Literal["scanned", "unavailable"]
+
+# How long a finished analysis still waits for the home scan.
+SCAN_GRACE_SECONDS = 10.0
 
 _SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
@@ -102,6 +116,7 @@ _RUNTIME_ERRORS = (
 )
 
 SourceFactory = Callable[[], EnergyDataSource]
+InventoryFactory = Callable[[], HomeInventory | None]
 
 
 class AnalyzeRequest(BaseModel):
@@ -169,6 +184,17 @@ class ServeSettings:
     ev_charger_entity: str | None = None
     battery_soc_entity: str | None = None
     source_factory: SourceFactory | None = None
+    inventory_factory: InventoryFactory | None = None
+
+
+class RuntimeConfig(NamedTuple):
+    """Config for one analysis run and the diagnostics that go with it."""
+
+    config: AdvisorConfig
+    warnings: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    # Set by auto-discovery only, which scans the home while it discovers.
+    inventory: HomeInventory | None = None
 
 
 @dataclass
@@ -184,6 +210,9 @@ class AnalysisSnapshot:
     report: EnergyReport | None
     warnings: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    # For the payload only. Neither may reach AdvisorDeps, the harness or Ask.
+    inventory: HomeInventory | None = None
+    proposals: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -395,8 +424,13 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 "anthropic:claude-sonnet-4-5)"
             )
 
-        config, warnings, notes = await asyncio.to_thread(load_runtime_config, resolved)
+        config, warnings, notes, discovered = await asyncio.to_thread(
+            load_runtime_config, resolved
+        )
         source = await asyncio.to_thread(open_source, resolved)
+        # Runs beside the analysis. A scan still running when the analysis is done
+        # gets SCAN_GRACE_SECONDS more before the report is returned without it.
+        scan = asyncio.create_task(_scan_inventory(inventory_scanner(resolved, discovered)))
         try:
             deps = AdvisorDeps(
                 config=config,
@@ -421,7 +455,11 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                     ollama_base_url=runtime.ollama_base_url,
                     api_key=runtime.api_key_for(model),
                 )
+            inventory = await _finish_scan(scan)
         finally:
+            # No effect once the scan is done. After an error its result is dropped;
+            # the worker thread finishes by itself and closes its own connections.
+            scan.cancel()
             await asyncio.to_thread(close_source, source)
 
         snapshot = AnalysisSnapshot(
@@ -434,6 +472,8 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             report=report,
             warnings=warnings,
             notes=notes,
+            inventory=inventory,
+            proposals=_proposal_payloads(inventory, deps, language),
         )
         with state.lock:
             state.snapshot = snapshot
@@ -554,9 +594,7 @@ def source_mode(settings: ServeSettings) -> SourceMode:
     return "live"
 
 
-def load_runtime_config(
-    settings: ServeSettings,
-) -> tuple[AdvisorConfig, tuple[str, ...], tuple[str, ...]]:
+def load_runtime_config(settings: ServeSettings) -> RuntimeConfig:
     """Load YAML, Energy Dashboard prefs, or the built-in demo config."""
     if settings.auto_discover:
         result = discover_from_env()
@@ -569,12 +607,13 @@ def load_runtime_config(
             ev_charger_entity=settings.ev_charger_entity,
             battery_soc_entity=settings.battery_soc_entity,
         )
-        return config, result.warnings, notes
+        return RuntimeConfig(config, result.warnings, notes, result.inventory)
     if settings.config_path is None:
         notes = (
             "Demo mode uses the built-in 7-day home. Energy Dashboard discovery did not run.",
         )
-        return _apply_settings_overrides(demo_advisor_config(), settings), (), notes
+        config = _apply_settings_overrides(demo_advisor_config(), settings)
+        return RuntimeConfig(config, notes=notes)
     path = settings.config_path
     if not path.is_file():
         raise ValueError(f"config file not found: {path}")
@@ -582,7 +621,7 @@ def load_runtime_config(
         config = load_config(path)
     except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
         raise ValueError(f"invalid config {path}: {public_error(exc)}") from exc
-    return _apply_settings_overrides(config, settings), (), ()
+    return RuntimeConfig(_apply_settings_overrides(config, settings))
 
 
 def _apply_settings_overrides(config: AdvisorConfig, settings: ServeSettings) -> AdvisorConfig:
@@ -605,6 +644,88 @@ def close_source(source: EnergyDataSource) -> None:
     closer = getattr(source, "close", None)
     if callable(closer):
         closer()
+
+
+def inventory_scanner(
+    settings: ServeSettings, discovered: HomeInventory | None
+) -> InventoryFactory:
+    """Return the blocking call that yields this run's home inventory."""
+    if settings.inventory_factory is not None:
+        return settings.inventory_factory
+    if settings.demo:
+        return demo_home_inventory
+    if settings.auto_discover:
+        return lambda: discovered
+    return scan_home_inventory_from_env
+
+
+async def _scan_inventory(scan: InventoryFactory) -> HomeInventory | None:
+    """Run ``scan`` off the event loop. A failure never fails the analysis."""
+    try:
+        return await asyncio.to_thread(scan)
+    except Exception as exc:
+        # The message could quote raw state data, so only the type is logged.
+        _LOGGER.warning("home inventory scan failed: %s", type(exc).__name__)
+        return None
+
+
+async def _finish_scan(scan: asyncio.Task[HomeInventory | None]) -> HomeInventory | None:
+    """Return the scan result, or ``None`` if it needs more than the grace period."""
+    done, _ = await asyncio.wait({scan}, timeout=SCAN_GRACE_SECONDS)
+    if done:
+        return scan.result()
+    _LOGGER.warning(
+        "home inventory scan did not finish within %g s; continuing without it",
+        SCAN_GRACE_SECONDS,
+    )
+    return None
+
+
+def _proposal_payloads(
+    inventory: HomeInventory | None, deps: AdvisorDeps, language: Language
+) -> tuple[dict[str, Any], ...]:
+    """Build and serialise the proposals, or none if that fails."""
+    try:
+        findings = [
+            Finding(
+                code=view.code,
+                severity=view.severity,
+                title=view.title,
+                evidence=view.evidence,
+                estimated_impact_eur=(
+                    None
+                    if view.estimated_impact_eur is None
+                    else float(view.estimated_impact_eur)
+                ),
+            )
+            for view in deps.findings()
+        ]
+        proposals = build_proposals(inventory, findings, deps.config.tariff, language=language)
+        return tuple(_proposal_payload(proposal) for proposal in proposals)
+    except Exception as exc:
+        _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)
+        return ()
+
+
+def _proposal_payload(proposal: Proposal) -> dict[str, Any]:
+    """One proposal as JSON. ``yaml`` is ``None`` for manual proposals."""
+    data = _jsonable(proposal.model_dump(mode="python"))
+    # The detector's note is raw English, not meant for display.
+    data["evidence"].pop("note", None)
+    data["yaml"] = (
+        render_yaml(proposal.automations) if isinstance(proposal, AutomationProposal) else None
+    )
+    return data
+
+
+def _inventory_payload(inventory: HomeInventory | None) -> dict[str, Any]:
+    """Scan status and entity counts. Never entity ids or names."""
+    status: InventoryStatus = "unavailable" if inventory is None else "scanned"
+    return {
+        "status": status,
+        "counted": 0 if inventory is None else len(inventory.entities),
+        "by_capability": {} if inventory is None else inventory.counts(),
+    }
 
 
 def snapshot_payload(snapshot: AnalysisSnapshot) -> dict[str, Any]:
@@ -661,6 +782,8 @@ def snapshot_payload(snapshot: AnalysisSnapshot) -> dict[str, Any]:
             if snapshot.report is None
             else _jsonable(snapshot.report.model_dump(mode="python"))
         ),
+        "proposals": list(snapshot.proposals),
+        "inventory": _inventory_payload(snapshot.inventory),
         "warnings": [public_error(RuntimeError(item)) for item in snapshot.warnings],
         "notes": [public_error(RuntimeError(item)) for item in snapshot.notes],
     }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Add a **Proposals** panel with read-only previews: manual steps from the report findings and an open-window check, and two automation templates (night setback and EV off-peak charging) with YAML to copy by hand. Nothing is written to Home Assistant.
+- Scan the home for energy-related devices through a privacy filter. In `config_path` mode this adds reads of the entity registry and `GET /api/states`. `/api/analyze` now returns the scan status (`scanned` or `unavailable`), counts, and the proposals with entity ids, names and YAML to your browser.
+- Never send the home inventory or the proposals to the language model.
+- Behaviour change: entity ids from private domains such as `person`, `device_tracker`, `zone`, `camera` or `calendar` are now rejected in the YAML config, the entity override options and the Energy Dashboard mapping. Point those settings at a sensor instead.
+
 ## 0.3.12
 
 - Reorganize the discovery and answer-checking code into separate internal packages. Nothing changes in how the add-on behaves.

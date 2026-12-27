@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 
+import httpx
 import pytest
 
 from energy_advisor.config import apply_entity_overrides
+from energy_advisor.demo_data import demo_entity_registry, demo_inventory_states
 from energy_advisor.discovery import (
     DiscoveryError,
     _command,
@@ -15,8 +18,10 @@ from energy_advisor.discovery import (
     discover_energy_dashboard,
     map_energy_prefs,
     notes_after_entity_overrides,
+    scan_home_inventory_from_env,
     websocket_url,
 )
+from energy_advisor.inventory.models import HomeInventory
 
 
 class FakeSocket:
@@ -1678,3 +1683,300 @@ def test_payload_too_big_skips_duplicate_device_registry_error() -> None:
     assert all("device registry" not in note for note in result.notes)
     assert {"id": 3, "type": "config/device_registry/list"} not in socket.sent
     assert "secret-token" not in " ".join(result.notes)
+
+
+_SCAN_TOKEN = "scan-secret-token"
+_SCAN_STATES = [_state("sensor.house_power", "640", device_class="power", unit="W")]
+_SCAN_REGISTRY = [{"entity_id": "sensor.house_power", "platform": "demo"}]
+
+
+def _states_transport(
+    requests: list[httpx.Request], *, status: int = 200, payload: object = None
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json=_SCAN_STATES if payload is None else payload)
+
+    return httpx.MockTransport(handler)
+
+
+def _scan_socket(registry: object = None, *, success: bool = True) -> FakeSocket:
+    reply: dict[str, object] = {"id": 1, "type": "result", "success": success}
+    if success:
+        reply["result"] = _SCAN_REGISTRY if registry is None else registry
+    else:
+        reply["error"] = {"message": f"blocked for {_SCAN_TOKEN}"}
+    return FakeSocket([{"type": "auth_required"}, {"type": "auth_ok"}, reply])
+
+
+@pytest.fixture
+def scan_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HA_URL", "http://ha.local:8123")
+    monkeypatch.setenv("HA_TOKEN", _SCAN_TOKEN)
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
+
+
+def test_discovery_fills_inventory_from_one_read_only_states_get() -> None:
+    requests: list[httpx.Request] = []
+    socket = _auth_ok_prefs(FULL_PREFS, entities=_SCAN_REGISTRY, devices=[])
+    result = discover_energy_dashboard(
+        "http://ha.local:8123",
+        "secret-token",
+        socket_factory=_factory(socket),
+        http_transport=_states_transport(requests),
+    )
+
+    assert result.inventory is not None
+    assert [entity.entity_id for entity in result.inventory.entities] == ["sensor.house_power"]
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/api/states")
+    ]
+    assert [message["type"] for message in socket.sent] == [
+        "auth",
+        "energy/get_prefs",
+        "config/entity_registry/list",
+        "config/device_registry/list",
+    ]
+
+
+def test_discovery_with_nothing_relevant_has_an_empty_inventory() -> None:
+    result, _socket = _discover(FULL_PREFS, entities=[], devices=[], states=[])
+
+    assert result.inventory is not None
+    assert result.inventory.entities == ()
+
+
+def test_discovery_without_a_config_still_has_an_inventory() -> None:
+    result, _socket = _discover(
+        {"energy_sources": []}, entities=_SCAN_REGISTRY, devices=[], states=_SCAN_STATES
+    )
+
+    assert result.config is None
+    assert result.inventory is not None
+    assert result.inventory.counts() == {"power": 1}
+
+
+@pytest.mark.parametrize(
+    "fetcher",
+    [
+        lambda: (_ for _ in ()).throw(RuntimeError("states down")),
+        lambda: None,
+        lambda: "not a list",
+    ],
+)
+def test_discovery_states_failure_leaves_inventory_unset(fetcher: object) -> None:
+    result, _socket = _discover(
+        FULL_PREFS, entities=_SCAN_REGISTRY, devices=[], states_fetcher=fetcher
+    )
+
+    assert result.config is not None
+    assert result.inventory is None
+
+
+def test_discovery_registry_failure_leaves_inventory_unset() -> None:
+    result, _socket = _discover(
+        FULL_PREFS, entity_error=True, devices=[], states=_SCAN_STATES
+    )
+
+    assert result.config is not None
+    assert result.inventory is None
+    assert any("entity registry" in note for note in result.notes)
+
+
+def test_discovery_survives_a_scan_bug_without_logging_state_data(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(*_args: object) -> None:
+        raise RuntimeError("raw-state-content")
+
+    monkeypatch.setattr("energy_advisor.inventory.discovery.sanitize_states", boom)
+    result, _socket = _discover(
+        FULL_PREFS, entities=_SCAN_REGISTRY, devices=[], states=_SCAN_STATES
+    )
+
+    assert result.config is not None
+    assert result.inventory is None
+    assert "Home inventory scan failed: RuntimeError" in caplog.text
+    assert "raw-state-content" not in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_scan_reads_only_the_entity_registry_and_states() -> None:
+    requests: list[httpx.Request] = []
+    socket = _scan_socket()
+    inventory = scan_home_inventory_from_env(
+        socket_factory=_factory(socket), http_transport=_states_transport(requests)
+    )
+
+    assert inventory is not None
+    assert inventory.counts() == {"power": 1}
+    assert socket.sent == [
+        {"type": "auth", "access_token": _SCAN_TOKEN},
+        {"id": 1, "type": "config/entity_registry/list"},
+    ]
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/api/states")
+    ]
+    assert socket.closed is True
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize(
+    "socket",
+    [
+        lambda: FakeSocket([{"type": "auth_required"}, {"type": "auth_invalid"}]),
+        lambda: FakeSocket([{"type": "nonsense"}]),
+        lambda: _scan_socket(success=False),
+        lambda: _scan_socket("not a list"),
+    ],
+    ids=["auth", "protocol", "registry-error", "registry-payload"],
+)
+def test_scan_registry_side_failures_return_none(
+    socket: Callable[[], FakeSocket], caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = socket()
+    requests: list[httpx.Request] = []
+    with caplog.at_level(logging.DEBUG):
+        inventory = scan_home_inventory_from_env(
+            socket_factory=_factory(fake), http_transport=_states_transport(requests)
+        )
+
+    assert inventory is None
+    assert requests == []
+    assert fake.closed is True
+    assert "Home inventory scan" in caplog.text
+    assert _SCAN_TOKEN not in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_scan_connection_failure_redacts_the_token(caplog: pytest.LogCaptureFixture) -> None:
+    def refuse(url: str) -> FakeSocket:
+        raise OSError(f"refused {url}?token={_SCAN_TOKEN}")
+
+    with caplog.at_level(logging.DEBUG):
+        assert scan_home_inventory_from_env(socket_factory=refuse) is None
+
+    assert "[REDACTED]" in caplog.text
+    assert _SCAN_TOKEN not in caplog.text
+
+
+def test_scan_invalid_url_returns_none(
+    scan_env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("HA_URL", "ha.local")
+
+    assert scan_home_inventory_from_env() is None
+    assert "base_url" in caplog.text
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"states_fetcher": lambda: (_ for _ in ()).throw(RuntimeError(_SCAN_TOKEN))},
+        {"states_fetcher": lambda: None},
+        {"states_fetcher": lambda: "not a list"},
+        {"http_transport": _states_transport([], status=500)},
+    ],
+    ids=["raises", "none", "payload", "http-500"],
+)
+def test_scan_states_failures_return_none(
+    options: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        inventory = scan_home_inventory_from_env(
+            socket_factory=_factory(_scan_socket()), **options
+        )
+
+    assert inventory is None
+    assert "current states could not be read" in caplog.text
+    assert _SCAN_TOKEN not in caplog.text
+
+
+def test_scan_without_credentials_returns_none_and_does_not_connect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("HA_URL", "HA_TOKEN", "SUPERVISOR_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(url: str) -> FakeSocket:
+        raise AssertionError(f"unexpected connection to {url}")
+
+    assert scan_home_inventory_from_env(socket_factory=refuse) is None
+    assert "Home inventory scan skipped" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("role", "grid", "extra"),
+    [
+        ("grid_import", {"stat_energy_from": "person.alex", "number_energy_price": 0.2}, []),
+        (
+            "import_price_entity",
+            {"stat_energy_from": "sensor.grid", "entity_energy_price": "person.alex"},
+            [],
+        ),
+        (
+            "solar_production",
+            {"stat_energy_from": "sensor.grid", "number_energy_price": 0.2},
+            [{"type": "solar", "stat_energy_from": "person.alex"}],
+        ),
+    ],
+)
+def test_private_entity_in_energy_prefs_is_a_warning_not_a_crash(
+    role: str, grid: dict, extra: list
+) -> None:
+    result = map_energy_prefs({"energy_sources": [{"type": "grid", **grid}, *extra]})
+
+    assert result.config is None
+    assert any("private domain" in warning and role in warning for warning in result.warnings)
+
+
+def _assert_demo_filtered(inventory: HomeInventory | None) -> None:
+    assert inventory is not None
+    ids = {entity.entity_id for entity in inventory.entities}
+    assert [entity_id for entity_id in ids if "exemplar" in entity_id] == []
+    assert {"climate.living_room", "switch.wallbox_charging", "switch.desk_plug"} <= ids
+
+
+def test_discovery_passes_the_entity_registry_to_the_privacy_filter() -> None:
+    result, _socket = _discover(
+        FULL_PREFS,
+        entities=demo_entity_registry(),
+        devices=[],
+        states=demo_inventory_states(),
+    )
+
+    _assert_demo_filtered(result.inventory)
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_scan_passes_the_entity_registry_to_the_privacy_filter() -> None:
+    inventory = scan_home_inventory_from_env(
+        socket_factory=_factory(_scan_socket(demo_entity_registry())),
+        states_fetcher=demo_inventory_states,
+    )
+
+    _assert_demo_filtered(inventory)
+
+
+_JUNK_REGISTRIES = [[], ["junk"], [{"nope": 1}], [{"entity_id": 7}]]
+
+
+@pytest.mark.parametrize("registry", _JUNK_REGISTRIES)
+def test_discovery_with_an_unusable_registry_has_no_inventory(registry: list[object]) -> None:
+    result, _socket = _discover(
+        FULL_PREFS, entities=registry, devices=[], states=_SCAN_STATES
+    )
+
+    assert result.inventory is None
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize("registry", _JUNK_REGISTRIES)
+def test_scan_with_an_unusable_registry_returns_none(registry: list[object]) -> None:
+    inventory = scan_home_inventory_from_env(
+        socket_factory=_factory(_scan_socket(registry)),
+        states_fetcher=lambda: _SCAN_STATES,
+    )
+
+    assert inventory is None

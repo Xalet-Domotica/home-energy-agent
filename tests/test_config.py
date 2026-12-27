@@ -244,3 +244,80 @@ def test_entity_overrides_layer_on_discovered_meters() -> None:
     assert updated.entities.battery_soc == "sensor.battery_soc"
     with pytest.raises(ValueError, match="entity id"):
         apply_entity_overrides(config, ev_charger_entity="not an entity")
+
+
+_PRIVATE_IDS = [
+    "person.alex",
+    "device_tracker.phone",
+    "zone.home",
+    "camera.front_door",
+    "calendar.family",
+    "input_text.note",
+    " Device_Tracker.Phone ",
+]
+_FLAT = {"kind": "flat", "import_rate_eur_per_kwh": 0.1}
+
+
+@pytest.mark.parametrize("entity_id", _PRIVATE_IDS)
+@pytest.mark.parametrize(
+    "role", ["grid_import", "grid_export", "solar_production", "battery_soc", "ev_charger"]
+)
+def test_private_domain_is_rejected_for_every_entity_role(role: str, entity_id: str) -> None:
+    entities = {"grid_import": "sensor.grid", role: entity_id}
+    with pytest.raises(ValidationError) as caught:
+        AdvisorConfig.model_validate({"entities": entities, "tariff": _FLAT})
+
+    message = str(caught.value)
+    assert f"entities.{role}" in message
+    assert "private domains" in message
+    assert entity_id.strip() not in message
+    with pytest.raises(ValidationError, match="private domains"):
+        EntityMapping.model_validate(entities)
+
+
+@pytest.mark.parametrize("role", ["import_price_entity", "export_price_entity"])
+def test_private_domain_is_rejected_for_price_entities(role: str) -> None:
+    fields = {"import_price_entity": "sensor.price", role: "person.alex"}
+    with pytest.raises(ValidationError) as caught:
+        TariffConfig(kind="sensor", **fields)
+
+    message = str(caught.value)
+    assert role in message
+    assert "private domains" in message
+    assert "person.alex" not in message
+
+
+@pytest.mark.parametrize(
+    "entity_id",
+    ["sensor.grid_import_kwh", "input_number.price", "number.price", "tibber:energy_consumption"],
+)
+def test_ordinary_and_external_statistic_ids_still_load(tmp_path: Path, entity_id: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"""
+entities:
+  grid_import: {entity_id}
+tariff:
+  kind: sensor
+  import_price_entity: {entity_id}
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.entities.grid_import == entity_id
+    assert config.tariff.import_price_entity == entity_id
+
+
+@pytest.mark.parametrize("role", ["ev_charger", "battery_soc"])
+@pytest.mark.parametrize("entity_id", _PRIVATE_IDS)
+def test_entity_overrides_reject_private_domains(role: str, entity_id: str) -> None:
+    config = AdvisorConfig(
+        entities=EntityMapping(grid_import="sensor.grid_import_kwh"),
+        tariff=TariffConfig(kind="flat", import_rate_eur_per_kwh=0.18),
+    )
+
+    with pytest.raises(ValueError, match=f"{role}: .*private domains") as caught:
+        apply_entity_overrides(config, **{f"{role}_entity": entity_id})
+    assert entity_id.strip() not in str(caught.value)

@@ -1,41 +1,55 @@
-"""Read-only Home Assistant Energy Dashboard discovery.
+"""Read-only Home Assistant Energy Dashboard discovery and inventory scan.
 
 Orchestrates discovery and enriches the result with battery percent and EV
 charger sensors. The Home Assistant reads and secret redaction live in
 ``energy_advisor.inventory.transport``, the preference mapping in
 ``energy_advisor.inventory.energy_prefs``, and the sensor detection heuristics
 in ``energy_advisor.inventory.classifier``.
+
+The home inventory is built from privacy-safe states only. It needs both the
+entity registry and the current states: without the registry the privacy filter
+cannot recognise phone, hidden, disabled or diagnostic entities, so a failed
+read, or a registry without a single usable entry while there are states, leaves
+the inventory unset.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 import httpx
 
-from energy_advisor.ha_env import resolve_home_assistant_auth
+from energy_advisor.ha_env import redact_secrets, resolve_home_assistant_auth
 from energy_advisor.inventory.classifier import (
     _detect_battery_soc,
     _detect_ev_charger,
     _index_devices,
     _index_entities,
     _index_states,
+    classify_states,
 )
 from energy_advisor.inventory.energy_prefs import (
     _text,
     config_to_yaml,
     map_energy_prefs,
 )
-from energy_advisor.inventory.models import DiscoveryResult
+from energy_advisor.inventory.models import DiscoveryError, DiscoveryResult, HomeInventory
+from energy_advisor.inventory.privacy import sanitize_states
 from energy_advisor.inventory.transport import (
     SocketFactory,
     StatesFetcher,
+    _fetch_entity_registry,
     _load_states,
     _optional_skip_note,
+    _record_optional_failure,
+    _short_redacted_reason,
     fetch_discovery_snapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def discover_from_env(
@@ -100,7 +114,78 @@ def discover_energy_dashboard(
         extra_notes.append(
             _optional_skip_note("Home Assistant current states", states_read.reason)
         )
-    return _with_extra_notes(enriched, extra_notes)
+    return replace(
+        _with_extra_notes(enriched, extra_notes),
+        inventory=_build_inventory(states_read.items, snapshot.entities),
+    )
+
+
+def scan_home_inventory_from_env(
+    *,
+    socket_factory: SocketFactory | None = None,
+    timeout: float = 15.0,
+    states_fetcher: StatesFetcher | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> HomeInventory | None:
+    """Scan the home without reading Energy Dashboard preferences.
+
+    For ``--config`` runs. Reads the entity registry and ``GET /api/states``
+    only. Returns ``None``, and logs why, when credentials are missing, either
+    read fails, or the registry is empty or unreadable while there are states.
+    """
+    try:
+        url, token = resolve_home_assistant_auth()
+    except ValueError as exc:
+        logger.warning("Home inventory scan skipped: %s", redact_secrets(str(exc)))
+        return None
+    try:
+        registry = _fetch_entity_registry(
+            url, token, socket_factory=socket_factory, timeout=timeout
+        )
+    except (DiscoveryError, ValueError) as exc:
+        _record_scan_failure("entity registry", _short_redacted_reason(exc, token))
+        return None
+    if registry.items is None:
+        _record_scan_failure("entity registry", registry.reason or "no data")
+        return None
+    states = _load_states(
+        url,
+        token,
+        timeout=timeout,
+        states_fetcher=states_fetcher,
+        http_transport=http_transport,
+    )
+    if states.items is None:
+        # A read error is already logged by _load_states.
+        if states.reason is None:
+            _record_scan_failure("current states", "no data")
+        return None
+    return _build_inventory(states.items, registry.items)
+
+
+def _build_inventory(
+    states: Sequence[Mapping[str, Any]] | None,
+    entity_registry: Sequence[Mapping[str, Any]] | None,
+) -> HomeInventory | None:
+    """Sanitize and classify, or ``None`` unless both reads are usable."""
+    if states is None or entity_registry is None:
+        return None
+    try:
+        if states and not any(
+            isinstance(entry, Mapping) and isinstance(entry.get("entity_id"), str)
+            for entry in entity_registry
+        ):
+            logger.warning("Home inventory scan skipped: the entity registry has no entries")
+            return None
+        return classify_states(sanitize_states(states, entity_registry))
+    except Exception as exc:
+        # The message could quote raw state data, so only the type is logged.
+        logger.warning("Home inventory scan failed: %s", type(exc).__name__)
+        return None
+
+
+def _record_scan_failure(source: str, reason: str) -> None:
+    _record_optional_failure(f"Home inventory scan: Home Assistant {source}", reason)
 
 
 def enrich_discovery(

@@ -6,8 +6,9 @@ does not expose. This module opens the Home Assistant WebSocket
 authenticates with the existing bearer token, and sends only read-only
 commands: ``energy/get_prefs``, ``config/entity_registry/list``, and
 ``config/device_registry/list``. It may also ``GET /api/states`` to enrich
-battery percent and EV charger discovery. It never calls ``energy/save_prefs``
-or any other mutating command.
+battery percent and EV charger discovery and to build the home inventory. The
+inventory-only scan sends just the entity registry command. It never calls
+``energy/save_prefs`` or any other mutating command.
 
 Secrets stay in the environment and are stripped from every error string.
 Registry or ``/api/states`` failures never abort basic Energy Dashboard
@@ -20,7 +21,8 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlparse, urlunparse
@@ -129,16 +131,12 @@ def fetch_discovery_snapshot(
     include_registries: bool = True,
 ) -> _RegistrySnapshot:
     """Read prefs and, when possible, the entity and device registries."""
-    url = websocket_url(base_url)
-    factory = socket_factory or (lambda uri: _connect(uri, timeout))
-    socket: JsonSocket | None = None
-    deadline = time.monotonic() + timeout
     entities: tuple[Mapping[str, Any], ...] | None = None
     devices: tuple[Mapping[str, Any], ...] | None = None
     notes: list[str] = []
-    try:
-        socket = factory(url)
-        _authenticate(socket, token, deadline)
+    with _session(
+        base_url, token, socket_factory=socket_factory, timeout=timeout
+    ) as (socket, deadline):
         result = _command(socket, 1, _GET_PREFS, token, deadline)
         if include_registries:
             entity_read = _optional_registry(socket, 2, _ENTITY_REGISTRY, token, deadline)
@@ -164,6 +162,50 @@ def fetch_discovery_snapshot(
                             device_read.reason,
                         )
                     )
+    if not isinstance(result, dict):
+        raise DiscoveryError("energy/get_prefs result must be an object")
+    return _RegistrySnapshot(
+        prefs=result,
+        entities=entities,
+        devices=devices,
+        notes=tuple(notes),
+    )
+
+
+def _fetch_entity_registry(
+    base_url: str,
+    token: str,
+    *,
+    socket_factory: SocketFactory | None,
+    timeout: float,
+) -> _OptionalRead:
+    """Read only the entity registry. Connection and login failures raise."""
+    with _session(
+        base_url, token, socket_factory=socket_factory, timeout=timeout
+    ) as (socket, deadline):
+        return _optional_registry(socket, 1, _ENTITY_REGISTRY, token, deadline)
+
+
+@contextmanager
+def _session(
+    base_url: str,
+    token: str,
+    *,
+    socket_factory: SocketFactory | None,
+    timeout: float,
+) -> Iterator[tuple[JsonSocket, float]]:
+    """Yield an authenticated socket and its deadline, and always close it.
+
+    Errors leave as :class:`DiscoveryError` with the token redacted.
+    """
+    url = websocket_url(base_url)
+    factory = socket_factory or (lambda uri: _connect(uri, timeout))
+    socket: JsonSocket | None = None
+    deadline = time.monotonic() + timeout
+    try:
+        socket = factory(url)
+        _authenticate(socket, token, deadline)
+        yield socket, deadline
     except DiscoveryError as exc:
         raise DiscoveryError(_redact(str(exc), token)) from None
     except Exception as exc:
@@ -174,14 +216,6 @@ def fetch_discovery_snapshot(
                 socket.close()
             except Exception:
                 pass
-    if not isinstance(result, dict):
-        raise DiscoveryError("energy/get_prefs result must be an object")
-    return _RegistrySnapshot(
-        prefs=result,
-        entities=entities,
-        devices=devices,
-        notes=tuple(notes),
-    )
 
 
 def _connect(url: str, timeout: float) -> JsonSocket:

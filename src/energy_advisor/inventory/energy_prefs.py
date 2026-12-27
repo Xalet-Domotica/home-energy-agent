@@ -19,6 +19,7 @@ import yaml
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.inventory.models import DiscoveryError, DiscoveryResult
+from energy_advisor.inventory.privacy import is_private_entity_id
 
 _BATTERY_ENERGY_KEYS = (
     "stat_energy_from",
@@ -96,6 +97,33 @@ def map_energy_prefs(prefs: Mapping[str, Any]) -> DiscoveryResult:
         warnings.append(
             "Energy Dashboard has no grid import meter (flow_from / stat_energy_from). "
             "A config cannot be built without entities.grid_import."
+        )
+        return DiscoveryResult(
+            config=None,
+            warnings=tuple(warnings),
+            notes=tuple(notes),
+            raw_prefs=dict(prefs),
+        )
+
+    # The config models reject these ids, so stop here with a readable warning.
+    private_roles = [
+        role
+        for role, entity_id in (
+            ("grid_import", grid_import),
+            ("grid_export", grid_export),
+            ("solar_production", solar),
+            ("battery_soc", battery_soc),
+            ("import_price_entity", import_price_entity),
+            ("export_price_entity", export_price_entity),
+        )
+        if entity_id and is_private_entity_id(entity_id)
+    ]
+    if private_roles:
+        warnings.append(
+            "Energy Dashboard uses an entity from a private domain (such as person, "
+            "device_tracker, zone, camera or calendar) for "
+            + ", ".join(private_roles)
+            + ". A config cannot be built with it."
         )
         return DiscoveryResult(
             config=None,

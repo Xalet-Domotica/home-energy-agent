@@ -123,7 +123,7 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The HTTP client only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`.
+`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare read-only proposals.
 
 Copy `config.example.yaml` to `config.yaml` (gitignored) when you want a manual entity map. Secrets never belong in YAML.
 
