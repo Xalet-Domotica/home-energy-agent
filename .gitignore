@@ -34,6 +34,7 @@ eval-logs/
 .env.*
 config.yaml
 !/home_energy_agent/config.yaml
+.claude/*.local.*
 
 # Editors
 .idea/

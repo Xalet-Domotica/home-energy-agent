@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pytest*)",
+      "Bash(ruff*)",
+      "Bash(inspect eval*)",
+      "Bash(PYDANTIC_AI_NO_BANNER=1*inspect eval*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git branch*)"
+    ],
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git reset --hard*)",
+      "Bash(rm -rf*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c 'import json, os, shutil, subprocess, sys; d = json.load(sys.stdin); p = (d.get(\"tool_input\") or {}).get(\"file_path\") or \"\"; sys.exit(0) if not isinstance(p, str) or not p.endswith(\".py\") else None; ruff = shutil.which(\"ruff\") or (\".venv/bin/ruff\" if os.path.isfile(\".venv/bin/ruff\") else \"\"); sys.exit(0) if not ruff else sys.exit(subprocess.call([ruff, \"check\", p]))'"
+          }
+        ]
+      }
+    ]
+  }
+}
