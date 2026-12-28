@@ -273,7 +273,7 @@ File: `web/app.py`
 
 `GET /api/proposals/history` returns `{"status", "managed": [...], "events": [...]}`.
 
-- `managed`: every proposal in `applied`, `disabled`, `interrupted` or `cleanup_needed`, with version and actions, computed over the whole log.
+- `managed`: every proposal in `applied`, `disabled`, `interrupted` or `cleanup_needed`, with state, version, actions and `hash` (the first 12 characters of the approval digest), computed over the whole log.
 - `events`: the newest 100, with time, type, proposal id and short hash.
 
 Tests: `test_history_lists_managed_after_restart`, `test_managed_is_not_cut_by_the_event_limit`, `test_history_has_no_names_or_yaml`, `test_history_reports_unusable_log`
@@ -299,7 +299,7 @@ Tests: `test_card_buttons_follow_actions`, `test_managed_list_renders_without_a_
 
 **Done when** the UI tests cover each state.
 
-### 12. [ ] Docs, release and gates
+### 12. [x] Docs, release and gates
 
 - `docs/plan.md`: add the two failure events to the event store row; point "To test live before PR 3" at the manual section below.
 - `DOCS.md`: replace the read-only guarantee with the exact write list; document options, states, event types, rollback limits, that any Home Assistant user who can open the panel may approve, and that new protected globs do not touch applied automations.

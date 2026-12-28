@@ -459,6 +459,7 @@ def test_history_lists_managed_after_restart(tmp_path: Path, home: FakeHome) -> 
         "state": "applied",
         "version": 3,
         "actions": ["disable", "remove"],
+        "hash": card["approval"]["digest"][:12],
     }
     newest = history["events"][0]
     assert set(newest) == {"time", "type", "proposal_id", "hash"}
@@ -515,7 +516,11 @@ def test_managed_is_not_cut_by_the_event_limit(tmp_path: Path, home: FakeHome) -
 
     history = _client(create_app(_settings(tmp_path))).get(_HISTORY).json()
 
-    assert [item["proposal_id"] for item in history["managed"]] == ["old"]
+    [entry] = history["managed"]
+    assert entry["proposal_id"] == "old"
+    # Its own events are past the limit, and the digest is still there.
+    logged = EventStore(tmp_path / "events.db").events("old")[-1].payload_hash
+    assert entry["hash"] == logged[:12]
     assert [item["proposal_id"] for item in history["events"]] == [
         f"p{i}" for i in range(149, 49, -1)
     ]

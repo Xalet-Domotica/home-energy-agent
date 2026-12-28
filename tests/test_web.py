@@ -1842,6 +1842,7 @@ return { confirms: confirms, posts: posts, during: during, after: dump(card()) }
     (message,) = result["confirms"]
     assert "automations.yaml" in message and "comments" in message
     assert "20 °C" in message and "21 °C" in message
+    assert "restore temperature (21 °C) is your normal daytime value" in message
     assert result["posts"] == [
         {
             "url": "./api/proposals/night%3Aclimate.x%2F1/approve",
@@ -1865,9 +1866,10 @@ def _nodes(tree: dict, *names: str) -> list[dict]:
         (409, "automation_exists", "already exist", False, 1),
         (502, "apply_failed", "cleaned up", True, None),
         (502, "loaded_disabled", "loaded turned off", True, None),
-        (502, "rollback_failed", "Automations may be running", True, None),
+        (502, "rollback_failed", "Use Remove before pasting", True, None),
         (502, "ha_unavailable", "Nothing was created", True, None),
-        (503, "outcome_not_logged", "Automations may be running", True, 2),
+        (503, "outcome_not_logged", "Automations may be running", False, 2),
+        (502, "rollback_unavailable", "Nothing was created", False, None),
         (503, "log_broken", "integrity check", False, None),
     ],
 )
@@ -1876,6 +1878,8 @@ def test_approve_failures_are_explained(
 ) -> None:
     item = _ui_item(_approval_for("pending", ["approve", "reject"]))
     answer = {"status": status, "body": {"code": code, "version": 2}}
+    if highlight:
+        answer["body"]["copy_yaml"] = True
     result = _run_ui(
         _card_scenario(
             item,
@@ -1984,15 +1988,44 @@ def test_a_differing_applied_digest_is_noted(applied: str, noted: bool) -> None:
     item = _ui_item(_approval_for("applied", ["disable", "remove"], version=3))
     entry = {
         "proposal_id": item["id"], "state": "applied", "version": 3,
-        "actions": ["disable", "remove"],
+        "actions": ["disable", "remove"], "hash": applied,
     }
-    event = {"time": "t", "type": "automation_applied", "proposal_id": item["id"], "hash": applied}
-    history = {"status": "ok", "managed": [entry], "events": [event]}
+    history = {"status": "ok", "managed": [entry], "events": []}
     result = _run_ui(
         f"server.history = {json.dumps(history)};\nawait loadHistory();\n"
         + _card_scenario(item, "return dump(card());")
     )
     assert ("differs from this proposal" in _texts(result)) is noted
+    # The restore value, not the lowered one, is the one to check.
+    assert ("restore temperature (21 °C)" in _texts(result)) is noted
+
+
+@pytest.mark.parametrize("state", ["pending", "applied", "disabled"])
+def test_related_warning_allows_for_own_automations(state: str) -> None:
+    related = {
+        "status": "warn", "code": "related_automations", "entity_id": "climate.x",
+        "related": ["automation.lower"], "related_total": 1,
+    }
+    item = _ui_item(_approval_for(state, []), constraints={"results": [related]})
+    text = _texts(_run_ui(_card_scenario(item, "return dump(card());")))
+    assert ("may include this proposal's own" in text) is (state != "pending")
+    assert ("Other automations" in text) is (state == "pending")
+
+
+def test_failed_history_load_shows_in_the_managed_panel() -> None:
+    result = _run_ui(
+        """
+fetch = async function () { throw new Error("offline"); };
+await loadHistory();
+return {
+  hidden: els.managedPanel.classList.contains("hidden"),
+  managed: dump(els.managed)
+};
+"""
+    )
+    assert result["hidden"] is False
+    assert "history could not be loaded" in _texts(result["managed"])
+    assert "Nothing is managed" not in _texts(result["managed"])
 
 
 def test_copy_yaml_selects_the_text_when_copying_is_blocked() -> None:

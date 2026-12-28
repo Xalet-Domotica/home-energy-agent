@@ -664,7 +664,9 @@
         confirmApprove: "Create these automations in Home Assistant? Home Assistant rewrites automations.yaml when it saves them, which may drop comments. Do not also paste the YAML.",
         stateLabel: "State",
         relatedWarning: "Other automations already refer to {entity} ({total}): {names}",
-        appliedDiffers: "What was applied differs from this proposal, in values or in wording such as the language. Remove it and approve again to replace it.",
+        relatedWarningOwn: "Automations that refer to {entity} ({total}), which may include this proposal's own: {names}",
+        appliedDiffers: "What was applied differs from this proposal, in values or in wording such as the language. Check the values before replacing it.",
+        setbackWarning: "A scan during the night setback reads the lowered setpoint, so a difference may only be the active setback. Before approving or replacing, check that the restore temperature ({temperature} °C) is your normal daytime value.",
         managedHeading: "Managed by Xalet Energy",
         managedEmpty: "Nothing is managed right now.",
         historyHeading: "Audit history",
@@ -681,7 +683,7 @@
         warnRestore: "A lowered setpoint or a running charger is not restored. Check the device yourself.",
         msgApplyFailed: "Applying failed and the automations were cleaned up. Run the analysis again to retry, or copy the YAML.",
         msgLoadedDisabled: "A new automation loaded turned off, so the apply was undone. Copy the YAML to add it yourself.",
-        msgRollbackFailed: "Applying failed and the cleanup is not confirmed. Automations may be running. Use Remove.",
+        msgRollbackFailed: "Applying failed and the cleanup is not confirmed. Automations may be running. Use Remove before pasting the YAML.",
         msgApplyNotLogged: "The result could not be logged. Automations may be running. Use Remove.",
         msgNotLogged: "Home Assistant was changed, but the log could not record it. You can repeat the action.",
         msgExists: "These automations already exist in Home Assistant. Remove them before approving.",
@@ -836,7 +838,9 @@
         confirmApprove: "¿Crear estas automatizaciones en Home Assistant? Al guardarlas, Home Assistant reescribe automations.yaml y puede borrar los comentarios. No pegues además el YAML.",
         stateLabel: "Estado",
         relatedWarning: "Otras automatizaciones ya usan {entity} ({total}): {names}",
-        appliedDiffers: "Lo aplicado difiere de esta propuesta, en los valores o en el texto (por ejemplo el idioma). Elimínalo y vuelve a aprobar para sustituirlo.",
+        relatedWarningOwn: "Automatizaciones que usan {entity} ({total}), que pueden incluir las de esta propuesta: {names}",
+        appliedDiffers: "Lo aplicado difiere de esta propuesta, en los valores o en el texto (por ejemplo el idioma). Revisa los valores antes de sustituirlo.",
+        setbackWarning: "Un análisis durante la reducción nocturna lee la consigna rebajada, así que la diferencia puede deberse solo a la reducción activa. Antes de aprobar o sustituir, comprueba que la temperatura de recuperación ({temperature} °C) sea tu valor diurno habitual.",
         managedHeading: "Gestionado por Xalet Energy",
         managedEmpty: "Ahora mismo no se gestiona nada.",
         historyHeading: "Historial de auditoría",
@@ -853,7 +857,7 @@
         warnRestore: "Una consigna rebajada o un cargador en marcha no se restauran. Comprueba el dispositivo.",
         msgApplyFailed: "No se pudo aplicar y las automatizaciones se han limpiado. Ejecuta de nuevo el análisis para reintentar, o copia el YAML.",
         msgLoadedDisabled: "Una automatización nueva se cargó apagada, así que se ha deshecho. Copia el YAML para añadirla tú.",
-        msgRollbackFailed: "No se pudo aplicar y la limpieza no está confirmada. Puede haber automatizaciones en marcha. Usa Eliminar.",
+        msgRollbackFailed: "No se pudo aplicar y la limpieza no está confirmada. Puede haber automatizaciones en marcha. Usa Eliminar antes de pegar el YAML.",
         msgApplyNotLogged: "No se pudo registrar el resultado. Puede haber automatizaciones en marcha. Usa Eliminar.",
         msgNotLogged: "Home Assistant se ha cambiado, pero el registro no pudo anotarlo. Puedes repetir la acción.",
         msgExists: "Estas automatizaciones ya existen en Home Assistant. Elimínalas antes de aprobar.",
@@ -1359,18 +1363,32 @@
       return state.acted[item.id] ? null : approval;
     }
 
-    // The history carries the first 12 characters of each approval digest.
+    // A managed entry carries the first 12 characters of its approval digest.
     function appliedDiffers(item) {
-      if (!item.approval || !managedEntry(item.id)) return false;
-      const found = (state.history.events || []).find(function (event) {
-        return event.proposal_id === item.id && Boolean(event.hash)
-          && event.type !== "proposal_created" && event.type !== "proposal_rejected";
+      const entry = managedEntry(item.id);
+      if (!item.approval || !entry || !entry.hash) return false;
+      return entry.hash !== item.approval.digest.slice(0, 12);
+    }
+
+    // Empty unless the proposal sets a temperature. The last automation restores it.
+    function setbackWarning(item) {
+      const temperatures = [];
+      (item.automations || []).forEach(function (spec) {
+        (spec.actions || []).forEach(function (step) {
+          if (step.temperature != null) temperatures.push(step.temperature);
+        });
       });
-      return Boolean(found) && found.hash !== item.approval.digest.slice(0, 12);
+      if (!temperatures.length) return "";
+      return formatTemplate(t("setbackWarning"), {
+        temperature: temperatures[temperatures.length - 1]
+      });
     }
 
     function reasonLines(item) {
       const lines = [];
+      // Once applied, the related automations may be this proposal's own.
+      const known = managedEntry(item.id) || item.approval || {};
+      const own = ["applied", "disabled", "interrupted", "cleanup_needed"].includes(known.state);
       ((item.policy && item.policy.reasons) || []).forEach(function (reason) {
         lines.push({
           text: formatTemplate(label("reason_", reason.code), { subject: reason.subject }),
@@ -1382,7 +1400,7 @@
         if (result.code === "related_automations") {
           const names = result.related || [];
           lines.push({
-            text: formatTemplate(t("relatedWarning"), {
+            text: formatTemplate(t(own ? "relatedWarningOwn" : "relatedWarning"), {
               entity: result.entity_id,
               total: result.related_total,
               names: names.length ? names.join(", ") : t("na")
@@ -1409,6 +1427,8 @@
         });
         lines.push(spec.alias + " — " + times.join(", ") + ": " + steps.join("; "));
       });
+      const warning = setbackWarning(item);
+      if (warning) lines.push(warning);
       return lines.join("\n");
     }
 
@@ -1535,6 +1555,8 @@
       }
       if (appliedDiffers(item)) {
         card.appendChild(textNode("p", t("appliedDiffers"), "warning-note"));
+        const warning = setbackWarning(item);
+        if (warning) card.appendChild(textNode("p", warning, "warning-note"));
       }
       const row = actionRow(item.id, approval, item);
       const status = textNode("p", "", "meta");
@@ -1589,7 +1611,9 @@
       const hidden = !state.lastActed
         && (!history || (history.status === "disabled" && !entries.length));
       els.managedPanel.classList.toggle("hidden", hidden);
-      if (history && !history.failed && !entries.length) {
+      if (history && history.failed) {
+        els.managed.appendChild(textNode("p", t("historyFailed"), "warning-note"));
+      } else if (history && !entries.length) {
         els.managed.appendChild(textNode("p", t("managedEmpty")));
       }
       entries.forEach(function (entry) {
@@ -1656,13 +1680,15 @@
 
     // The notice for one answer of an action route. ``status`` 0 means no answer came.
     function actionNotice(action, status, payload, sentVersion) {
+      const highlight = Boolean(payload && payload.copy_yaml);
       const code = (payload && payload.code) || "";
       const rollback = action === "disable" || action === "remove";
       if (status === 0) return { key: "msgNoAnswer", acted: true };
       if (code === "outcome_not_logged") {
         if (rollback) return { key: "msgNotLogged", restore: true, acted: true };
         return {
-          key: "msgApplyNotLogged", removeVersion: payload.version, highlight: true, acted: true
+          key: "msgApplyNotLogged", removeVersion: payload.version, highlight: highlight,
+          acted: true
         };
       }
       if (status === 200) {
@@ -1679,7 +1705,7 @@
         loaded_disabled: "msgLoadedDisabled",
         rollback_failed: "msgRollbackFailed"
       };
-      if (failures[code]) return { key: failures[code], highlight: true, acted: true };
+      if (failures[code]) return { key: failures[code], highlight: highlight, acted: true };
       if (code === "automation_exists" || code === "automation_not_found") {
         const key = code === "automation_exists" ? "msgExists" : "msgNotFound";
         return { key: key, removeVersion: sentVersion };
@@ -1687,7 +1713,7 @@
       if (code === "log_broken") return { key: "msgLogBroken" };
       if (code === "log_unavailable") return { key: "log_unavailable" };
       if (status === 502) {
-        return { key: rollback ? "msgRollbackHaFailed" : "msgHaUnavailable", highlight: true };
+        return { key: rollback ? "msgRollbackHaFailed" : "msgHaUnavailable", highlight: highlight };
       }
       if (status === 409) return { key: "msgStale", code: code, acted: true };
       return { text: (payload && payload.error) || "HTTP " + status };

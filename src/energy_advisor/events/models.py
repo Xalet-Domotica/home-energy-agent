@@ -21,6 +21,7 @@ class ProposalEvent(BaseModel):
 
     What ``payload_hash`` holds depends on ``type``: the proposal's content hash for
     ``proposal_created`` and ``proposal_rejected``, the approval digest for every other type.
+    It is empty when an automation without a logged approval is removed.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

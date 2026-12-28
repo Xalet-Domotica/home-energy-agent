@@ -61,7 +61,7 @@ The policy check (`policy.outcome`) says what the policy permits:
 | `approval_required` | An automation proposal while `allow_automation_apply` is on. You may approve it if the safety verdict is also `allowed`. |
 | `blocked` | It uses an action other than `climate.set_temperature`, `switch.turn_on` or `switch.turn_off`, it targets a protected entity, or the checks could not be run. |
 
-Protected entities are those whose id looks like a fridge, freezer, router, modem or frost-protection device, in English or Spanish (a fixed list of words, so check your own ids). The match is on the entity id only, so `switch.relay_2` named "Fridge" is not protected.
+Protected entities are those whose id looks like a fridge, freezer, router, modem or frost-protection device, in English or Spanish (a fixed list of words, so check your own ids). The match is on the entity id only, so `switch.relay_2` named "Fridge" is not protected. Add your own globs with the `protected_entities` option (see [Options](#options)); they add to this list and cannot remove from it.
 
 The safety checks (`constraints`) apply to automation proposals:
 
@@ -144,7 +144,7 @@ The `/api/proposals` routes, which approve, reject, disable, remove and list the
 
 The add-on records proposals and decisions in `/data/events.db`, a SQLite file in its private storage that survives restarts and updates. Demo mode records nothing. A proposal is recorded once for each version of what it would do, including manual and blocked proposals.
 
-Each row holds a sequence number, the proposal id, a version number, the event type, a hash, the time in UTC, and two chain hashes. The hash is of the proposal's content for `proposal_created` and `proposal_rejected`, and the approval digest for the other types. Proposal ids contain entity ids, which can include room names. No friendly names or YAML are stored, and the log is not sent to a language model.
+Each row holds a sequence number, the proposal id, a version number, the event type, a hash, the time in UTC, and two chain hashes. The hash is of the proposal's content for `proposal_created` and `proposal_rejected`, and the approval digest for the other types. It is empty when an automation without a logged approval is removed. Proposal ids contain entity ids, which can include room names. No friendly names or YAML are stored, and the log is not sent to a language model.
 
 | Event type | Meaning |
 | --- | --- |

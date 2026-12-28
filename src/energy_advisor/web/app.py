@@ -1262,6 +1262,12 @@ def _managed(
                     "proposal_id": proposal_id,
                     "state": state,
                     "version": own[-1].version,
+                    # The approval digest, whatever was analysed since.
+                    "hash": next(
+                        item.payload_hash
+                        for item in reversed(own)
+                        if item.type != "proposal_created"
+                    )[:_SHORT_HASH_CHARS],
                     "actions": list(allowed_actions(state)),
                 }
             )

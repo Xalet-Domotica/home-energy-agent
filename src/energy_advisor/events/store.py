@@ -118,7 +118,8 @@ class EventStore:
         """Add one event if the proposal is still at ``expected_version`` (0: no events).
 
         ``payload_hash`` is the proposal's content hash for ``proposal_created`` and
-        ``proposal_rejected``, and the approval digest for every other type.
+        ``proposal_rejected``, and the approval digest for every other type. It is empty
+        when an automation without a logged approval is removed.
         """
         with self._write() as connection:
             actual = _current_version(connection, proposal_id)
