@@ -20,6 +20,8 @@ from energy_advisor.ha_env import redact_secrets
 DEFAULT_OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8099
+# The Supervisor's address on the add-on network. Ingress requests come from it.
+SUPERVISOR_INGRESS_IP = "172.30.32.2"
 # ``/data`` is the add-on's private storage and survives restarts and updates.
 DEFAULT_EVENTS_DB = Path("/data/events.db")
 _ENV_FROM_OPTIONS = {
@@ -72,6 +74,7 @@ def validate_options(options: Mapping[str, Any]) -> None:
             raise AddonOptionsError("timeout must be a number of seconds greater than 0")
 
     _as_bool(options.get("allow_automation_apply"), default=False)
+    _as_text_list(options, "protected_entities")
     demo = _as_bool(options.get("demo"), default=False)
     auto_discover = _as_bool(options.get("auto_discover"), default=True)
     config_path = _optional_text(options.get("config_path"))
@@ -107,6 +110,7 @@ def serve_argv(options: Mapping[str, Any]) -> list[str]:
     """Translate add-on options into ``energy-advisor serve`` arguments."""
     validate_options(options)
     argv = ["serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)]
+    argv.append(f"--write-client={SUPERVISOR_INGRESS_IP}")
 
     demo = _as_bool(options.get("demo"), default=False)
     auto_discover = _as_bool(options.get("auto_discover"), default=True)
@@ -144,6 +148,10 @@ def serve_argv(options: Mapping[str, Any]) -> list[str]:
         argv.extend(["--battery-soc-entity", battery])
     if _as_bool(options.get("allow_automation_apply"), default=False):
         argv.append("--allow-automation-apply")
+    # One token each, so a value that starts with "-" cannot become a flag.
+    argv.extend(
+        f"--protected-entity={glob}" for glob in _as_text_list(options, "protected_entities")
+    )
     # Demo proposals never enter the event log.
     if not demo:
         argv.extend(["--events-db", str(DEFAULT_EVENTS_DB)])
@@ -200,6 +208,14 @@ def _as_bool(value: object, *, default: bool) -> bool:
         if lowered in {"false", "0", "no", "off"}:
             return False
     raise AddonOptionsError(f"expected a boolean option, got {value!r}")
+
+
+def _as_text_list(options: Mapping[str, Any], name: str) -> tuple[str, ...]:
+    """Return a list option, unchanged. A missing key is an empty list."""
+    value = options.get(name, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise AddonOptionsError(f"{name} must be a list of strings")
+    return tuple(value)
 
 
 def _optional_text(value: object) -> str | None:

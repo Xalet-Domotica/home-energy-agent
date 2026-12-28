@@ -5,7 +5,7 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
@@ -13,6 +13,7 @@ import energy_advisor.events
 from energy_advisor.events import (
     EventStore,
     EventStoreError,
+    EventType,
     VersionConflictError,
 )
 
@@ -464,3 +465,157 @@ def test_events_imports_nothing_else_from_energy_advisor() -> None:
             for name in names:
                 if name.split(".")[0] == "energy_advisor":
                     assert name.startswith("energy_advisor.events"), f"{source.name}: {name}"
+
+
+# A log as 0.5.0 wrote it: literal schema and rows, so a change to either format shows up.
+_V050_LOG = (
+    """
+    CREATE TABLE events (
+        seq INTEGER PRIMARY KEY,
+        proposal_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        UNIQUE (proposal_id, version)
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX events_created_once ON events (proposal_id, payload_hash)
+    WHERE type = 'proposal_created'
+    """,
+    """
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END
+    """,
+    """
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END
+    """,
+    """
+    CREATE TRIGGER events_no_replace BEFORE INSERT ON events
+    WHEN EXISTS (
+        SELECT 1 FROM events
+        WHERE seq = NEW.seq
+        OR (proposal_id = NEW.proposal_id AND version = NEW.version)
+        OR (NEW.type = 'proposal_created' AND type = 'proposal_created'
+            AND proposal_id = NEW.proposal_id AND payload_hash = NEW.payload_hash)
+    )
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END
+    """,
+    "PRAGMA user_version = 1",
+    "PRAGMA journal_mode = WAL",
+)
+_V050_ROW = (
+    1,
+    "a",
+    1,
+    "proposal_created",
+    "h1",
+    "2026-01-01T00:00:00+00:00",
+    "0" * 64,
+    "4db09f232f6830dea7f35b508577afabbe6d7083d17a6266c65cf12a13a19ed5",
+)
+
+
+def _schema(path: Path) -> list[Any]:
+    return _sql(path, "SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+
+
+def test_new_types_need_no_schema_change(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    path = tmp_path / "events.db"
+    before = _schema(path)
+
+    for version, event_type in enumerate(get_args(EventType)):
+        store.append(proposal_id="a", type=event_type, payload_hash="h", expected_version=version)
+
+    assert [event.type for event in store.events()] == list(get_args(EventType))
+    assert _schema(path) == before
+    assert _sql(path, "PRAGMA user_version") == [(1,)]
+    assert store.verify_chain() is None
+
+
+def test_existing_v1_log_accepts_new_events(tmp_path: Path) -> None:
+    path = tmp_path / "events.db"
+    _sql(path, *_V050_LOG)
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)", _V050_ROW)
+    before = _schema(path)
+
+    store = EventStore(path)
+    assert store.verify_chain() is None
+    approved = store.append(
+        proposal_id="a", type="proposal_approved", payload_hash="digest", expected_version=1
+    )
+
+    assert approved.prev_hash == _V050_ROW[-1]
+    assert [event.type for event in store.events("a")] == ["proposal_created", "proposal_approved"]
+    assert store.verify_chain() is None
+    assert _schema(path) == before
+
+
+def test_events_are_filtered_and_ordered(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert store.events() == ()
+    appended = [
+        _append(store, "b", "h1"),
+        _append(store, "a", "h2"),
+        store.append(
+            proposal_id="b", type="proposal_rejected", payload_hash="h1", expected_version=1
+        ),
+    ]
+
+    assert store.events() == tuple(appended)
+    assert store.events("b") == (appended[0], appended[2])
+    assert store.events("a") == (appended[1],)
+    assert store.events("missing") == ()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "type = 'later'",
+        "version = 'x'",
+        "payload_hash = x'6831'",
+        "payload_hash = CAST(x'ff' AS TEXT)",
+    ],
+    ids=["unknown_type", "text_version", "blob", "invalid_utf8"],
+)
+def test_unknown_stored_type_is_a_store_error(tmp_path: Path, change: str) -> None:
+    store, path = _three_events(tmp_path)
+    _tamper(path, f"UPDATE events SET {change} WHERE seq = 3")
+
+    with pytest.raises(EventStoreError):
+        store.events()
+    with pytest.raises(EventStoreError):
+        store.events("b")
+    assert len(store.events("a")) == 2
+
+
+def test_concurrent_approvals_have_one_winner(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+
+    for round_number in range(ROUNDS):
+        proposal_id = f"p{round_number}"
+        store.record_created([(proposal_id, "content")])
+        outcomes = _race(
+            lambda index, target=proposal_id: store.append(
+                proposal_id=target,
+                type="proposal_approved",
+                payload_hash=f"digest-{index}",
+                expected_version=1,
+            )
+        )
+
+        losers = [outcome for outcome in outcomes if isinstance(outcome, Exception)]
+        assert len(losers) == THREADS - 1, outcomes
+        assert all(isinstance(error, VersionConflictError) for error in losers), losers
+        assert [event.type for event in store.events(proposal_id)] == [
+            "proposal_created",
+            "proposal_approved",
+        ]
+
+    assert store.verify_chain() is None

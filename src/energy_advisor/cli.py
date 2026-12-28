@@ -1,10 +1,11 @@
-"""Command-line interface for the read-only energy advisor.
+"""Command-line interface for the energy advisor.
 
 ``energy-advisor analyze`` loads a YAML config, discovers one from the Home
 Assistant Energy Dashboard, or uses the built-in demo home, then runs the
 deterministic engine and optionally asks the language-model advisor to
 explain the result. ``energy-advisor discover`` prints that mapped YAML.
-``energy-advisor serve`` starts the local read-only web UI.
+``energy-advisor serve`` starts the local web UI, which can apply approved
+automations.
 Secrets stay in the environment. Expected user errors print a short message
 on stderr and never dump a traceback or a token.
 """
@@ -121,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Return the ``energy-advisor`` argument parser."""
     parser = argparse.ArgumentParser(
         prog="energy-advisor",
-        description="Read-only Home Assistant energy advisor.",
+        description="Home Assistant energy advisor.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     analyze = subparsers.add_parser(
@@ -161,7 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve = subparsers.add_parser(
         "serve",
-        help="Start the local read-only web UI.",
+        help="Start the local web UI.",
     )
     serve.add_argument(
         "--host",
@@ -184,7 +185,27 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--allow-automation-apply",
         action="store_true",
-        help="Let the policy mark proposals as needing approval. Nothing is applied yet.",
+        help="Allow approving proposed automations, which creates them in Home Assistant.",
+    )
+    serve.add_argument(
+        "--protected-entity",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help=(
+            "Entity id glob that no proposal may target, such as switch.*pump*. "
+            "Added to the built-in list. Repeat for more than one."
+        ),
+    )
+    serve.add_argument(
+        "--write-client",
+        action="append",
+        default=[],
+        metavar="IP",
+        help=(
+            "Address that may call the proposal routes, in addition to 127.0.0.1 and ::1. "
+            "Repeat for more than one."
+        ),
     )
     serve.add_argument(
         "--events-db",
@@ -197,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_serve(args: argparse.Namespace) -> None:
     """Validate serve options and start the local web server."""
-    from energy_advisor.web.app import ServeSettings, run_server
+    from energy_advisor.web.app import DEFAULT_WRITE_CLIENTS, ServeSettings, run_server
 
     auto_discover = _validate_source_selection(args)
     if args.config is not None and not args.config.is_file():
@@ -229,6 +250,8 @@ def run_serve(args: argparse.Namespace) -> None:
         battery_soc_entity=args.battery_soc_entity,
         allow_automation_apply=bool(args.allow_automation_apply),
         events_db=args.events_db,
+        protected_entities=tuple(args.protected_entity),
+        write_clients=DEFAULT_WRITE_CLIENTS | frozenset(args.write_client),
     )
     run_server(settings, host=args.host, port=args.port)
 

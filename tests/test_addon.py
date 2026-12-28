@@ -48,7 +48,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["language"] == "list(en|es)"
     assert payload["schema"]["ev_charger_entity"] == "str?"
     assert payload["schema"]["battery_soc_entity"] == "str?"
-    assert payload["version"] == "0.5.0"
+    assert payload["version"] == "0.6.0"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()
@@ -284,8 +284,8 @@ def test_option_is_translated_in_both_languages(language: str) -> None:
     assert set(entries) == set(schema)
     option = entries["allow_automation_apply"]
     assert option["name"].strip()
-    nothing_applied = {"en": "applies nothing", "es": "no aplica nada"}[language]
-    assert nothing_applied in option["description"]
+    approves = {"en": "Approve button", "es": "botón Aprobar"}[language]
+    assert approves in option["description"]
 
 
 def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:
@@ -294,3 +294,50 @@ def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:
     assert 'ENTRYPOINT ["energy-advisor"]' in dockerfile
     assert 'CMD ["analyze", "--demo", "--no-llm"]' in dockerfile
     assert main(["analyze", "--demo", "--no-llm", "--format", "json"]) == 0
+
+
+def test_missing_option_means_no_extra_globs(tmp_path: Path) -> None:
+    payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["options"]["protected_entities"] == []
+    assert payload["schema"]["protected_entities"] == ["str"]
+
+    # An options.json written before the option existed.
+    for options in (
+        load_options(_write_options(tmp_path)),
+        load_options(_write_options(tmp_path, protected_entities=[])),
+    ):
+        argv = serve_argv(options)
+        assert not any(item.startswith("--protected-entity") for item in argv)
+        assert build_parser().parse_args(argv).protected_entity == []
+
+
+def test_protected_entities_reach_serve_argv(tmp_path: Path) -> None:
+    globs = ["switch.*pump*", "--demo", ""]
+    options = load_options(_write_options(tmp_path, protected_entities=globs))
+
+    argv = serve_argv(options)
+
+    assert [item for item in argv if item.startswith("--protected-entity")] == [
+        f"--protected-entity={glob}" for glob in globs
+    ]
+    args = build_parser().parse_args(argv)
+    assert args.protected_entity == globs
+    assert args.demo is False
+
+
+@pytest.mark.parametrize("value", [None, "switch.pump", {}, 1, [1], [None]])
+def test_non_list_protected_entities_is_rejected(tmp_path: Path, value: object) -> None:
+    path = _write_options(tmp_path, protected_entities=value)
+    with pytest.raises(AddonOptionsError, match="list of strings"):
+        load_options(path)
+    with pytest.raises(AddonOptionsError, match="list of strings"):
+        serve_argv({"protected_entities": value})
+
+
+def test_addon_trusts_only_the_supervisor() -> None:
+    for options in ({}, {"demo": True}, {"allow_automation_apply": True}):
+        argv = serve_argv(options)
+        assert [item for item in argv if item.startswith("--write-client")] == [
+            "--write-client=172.30.32.2"
+        ]
+        assert build_parser().parse_args(argv).write_client == ["172.30.32.2"]

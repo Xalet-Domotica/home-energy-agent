@@ -4,11 +4,25 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-EventType = Literal["proposal_created"]  # PR 3 adds the others with their callers
+EventType = Literal[
+    "proposal_created",
+    "proposal_approved",
+    "proposal_rejected",
+    "automation_applied",
+    "automation_apply_failed",
+    "automation_rollback_failed",
+    "automation_disabled",
+    "automation_removed",
+]
 
 
 class ProposalEvent(BaseModel):
-    """One stored event. ``hash`` covers every other field, including ``prev_hash``."""
+    """One stored event. ``hash`` covers every other field, including ``prev_hash``.
+
+    What ``payload_hash`` holds depends on ``type``: the proposal's content hash for
+    ``proposal_created`` and ``proposal_rejected``, the approval digest for every other type.
+    It is empty when an automation without a logged approval is removed.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

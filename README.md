@@ -1,8 +1,8 @@
 # Xalet Energy
 
-Read-only energy analyst for Home Assistant. It reads your Energy Dashboard meters, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
+Energy analyst for Home Assistant. It reads your Energy Dashboard meters, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
 
-The numbers always come from the engine. A language model never calculates them. Home Assistant calls stay on the read-only API.
+The numbers always come from the engine. A language model never calculates them. The report only reads from Home Assistant. Automations are created, disabled or removed only when you press the button for it; see [What the add-on writes](home_energy_agent/DOCS.md#what-the-add-on-writes).
 
 This project is released under the [MIT License](LICENSE).
 
@@ -92,6 +92,8 @@ docker run --rm home-energy-agent
 docker run --rm -p 8099:8099 home-energy-agent serve --demo --no-llm --host 0.0.0.0 --port 8099
 ```
 
+In a container, your browser's requests do not come from loopback, so the `/api/proposals` routes (the managed list, history and action buttons) answer 403 until you pass `--write-client` with the address the container sees, often the Docker bridge gateway such as `172.17.0.1`. The web UI has no login, and anyone who reaches the port from an allowed address can approve: publish it as `-p 127.0.0.1:8099:8099`. `/api/analyze` and `/api/llm/*` are not restricted by address. Actions also need `--events-db` on a path the container user can write.
+
 Live analysis needs Home Assistant credentials:
 
 ```bash
@@ -123,7 +125,7 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare read-only proposals, and, when there are automation proposals, sends the read-only WebSocket command `search/related` for each entity they would act on.
+`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare proposals, and, when there are automation proposals, sends the read-only WebSocket command `search/related` for each entity they would act on.
 
 Copy `config.example.yaml` to `config.yaml` (gitignored) when you want a manual entity map. Secrets never belong in YAML.
 
@@ -168,12 +170,14 @@ export HA_TOKEN=...
 energy-advisor serve --auto-discover --host 0.0.0.0 --timezone Europe/Madrid
 ```
 
-The web server never writes to Home Assistant and never returns `HA_TOKEN` or LLM API keys.
+The web server changes Home Assistant only through the **Approve**, **Disable** and **Remove** routes, and never returns `HA_TOKEN` or LLM API keys. Approve also needs `--allow-automation-apply`, and all three need `--events-db` and, for Home Assistant, a token of an administrator.
 
-`/api/analyze` returns a policy outcome and safety-check results with each proposal. They are not shown on the cards yet, and `allowed` or `none_found` do not prove that a proposal is safe or free of conflicts. See [Policy and safety checks](home_energy_agent/DOCS.md#policy-and-safety-checks). `serve` takes two related flags:
+`/api/analyze` returns a policy outcome and safety-check results with each proposal. The cards show their reasons, and `allowed` or `none_found` do not prove that a proposal is safe or free of conflicts. See [Policy and safety checks](home_energy_agent/DOCS.md#policy-and-safety-checks). `serve` takes these related flags:
 
-- `--allow-automation-apply` marks automation proposals that pass the policy as `approval_required` instead of `proposal_only`. This version applies nothing either way.
-- `--events-db PATH` records proposals in a local SQLite event log. There is no default path and no environment variable, the parent directory must already exist, and it cannot be combined with `--demo`. The rows hold entity ids, which can include room names, but no friendly names.
+- `--allow-automation-apply` marks automation proposals that pass the policy as `approval_required` instead of `proposal_only`, so that the card offers **Approve** when the safety checks also allow it.
+- `--protected-entity GLOB` adds to the entities no proposal may target. Repeat for more than one.
+- `--write-client IP` lets one more address call the `/api/proposals` routes, besides `127.0.0.1` and `::1`. Repeat for more than one.
+- `--events-db PATH` records proposals and decisions in a local SQLite event log. There is no default path and no environment variable, the parent directory must already exist, and it cannot be combined with `--demo`. The rows hold entity ids, which can include room names, but no friendly names.
 
 ## How the engine stays honest
 

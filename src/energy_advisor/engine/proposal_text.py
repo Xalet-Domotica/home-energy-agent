@@ -152,8 +152,10 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Comprueba que ningún horario o automatización existente lo controle ya.",
     ),
     "climate_night_setback.step_paste": (
-        "To use it, copy the YAML into your Home Assistant automations.",
-        "Para usarlo, copia el YAML en tus automatizaciones de Home Assistant.",
+        "To use it, either approve it here, if that button is shown, or copy the YAML into "
+        "your Home Assistant automations. Do not do both, or you get two copies.",
+        "Para usarlo, apruébalo aquí, si aparece ese botón, o copia el YAML en tus "
+        "automatizaciones de Home Assistant. No hagas ambas cosas o tendrás dos copias.",
     ),
     "climate_night_setback.lower_alias": (
         "Night setback: {name}",
@@ -195,8 +197,10 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Parar a las {stop} puede dejar el coche sin cargar del todo.",
     ),
     "ev_off_peak_charging.step_paste": (
-        "To use it, copy the YAML into your Home Assistant automations.",
-        "Para usarlo, copia el YAML en tus automatizaciones de Home Assistant.",
+        "To use it, either approve it here, if that button is shown, or copy the YAML into "
+        "your Home Assistant automations. Do not do both, or you get two copies.",
+        "Para usarlo, apruébalo aquí, si aparece ese botón, o copia el YAML en tus "
+        "automatizaciones de Home Assistant. No hagas ambas cosas o tendrás dos copias.",
     ),
     "ev_off_peak_charging.start_alias": (
         "Start off-peak EV charging: {name}",

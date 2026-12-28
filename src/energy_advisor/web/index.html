@@ -253,6 +253,14 @@
       background: var(--paper);
       font-size: 0.85rem;
     }
+    .card-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.65rem; }
+    .warning-note {
+      border-left: 4px solid var(--orange);
+      background: #fff7ed;
+      color: var(--orange-dark);
+      padding: 0.45rem 0.65rem;
+    }
+    button.highlight { outline: 3px solid var(--orange); outline-offset: 2px; }
     textarea { width: 100%; min-height: 5.5rem; resize: vertical; }
     .ask-toolbar {
       display: flex;
@@ -385,7 +393,7 @@
   <header>
     <div>
       <h1 id="title">Xalet Energy</h1>
-      <p class="lede" id="lede">Read-only 7-day summary from the deterministic engine.</p>
+      <p class="lede" id="lede">7-day summary from the deterministic engine.</p>
     </div>
     <div class="status" id="source-status">Demo</div>
   </header>
@@ -488,9 +496,20 @@
 
     <section class="panel hidden" id="proposals-panel">
       <h2 id="proposals-heading">Proposals</h2>
-      <p class="muted" id="proposals-help">Read-only previews. Nothing has been changed in Home Assistant.</p>
+      <p class="muted" id="proposals-help">Nothing is written to Home Assistant unless you approve a proposal. Either approve it or paste its YAML, not both, or you get two copies.</p>
       <div id="proposals"></div>
     </section>
+
+    <section class="panel hidden" id="managed-panel">
+      <h2 id="managed-heading">Managed by Xalet Energy</h2>
+      <div id="action-status" role="status"></div>
+      <div id="managed"></div>
+    </section>
+
+    <details class="discovery-notes hidden" id="history-panel">
+      <summary id="history-heading">Audit history</summary>
+      <div id="history"></div>
+    </details>
 
     <section class="panel hidden" id="health-panel">
       <h2 id="health-heading">Sensor health and data gaps</h2>
@@ -529,7 +548,7 @@
     const I18N = {
       en: {
         title: "Xalet Energy",
-        lede: "Read-only 7-day summary from the deterministic engine.",
+        lede: "7-day summary from the deterministic engine.",
         run: "Run / Refresh Analysis",
         language: "Language",
         demo: "Demo",
@@ -539,7 +558,7 @@
         summary: "Summary",
         recs: "Recommendations",
         proposals: "Proposals",
-        proposalsHelp: "Read-only previews. Nothing has been changed in Home Assistant.",
+        proposalsHelp: "Nothing is written to Home Assistant unless you approve a proposal. Either approve it or paste its YAML, not both, or you get two copies.",
         proposalsEmpty: "No additional proposals.",
         scanUnavailable: "The home scan was unavailable, so no device-based proposals could be prepared.",
         kindManual: "Manual",
@@ -634,11 +653,76 @@
         cloud_key_required: "{provider} needs an API key. Paste a key or save one in Add-on Options.",
         model_required: "Choose or type a model name before applying.",
         apply_deterministic: "Deterministic mode is active for this session.",
-        apply_model: "Using {model} for Analyze and Ask in this session."
+        apply_model: "Using {model} for Analyze and Ask in this session.",
+        approve: "Approve",
+        reject: "Reject",
+        disable: "Disable",
+        remove: "Remove",
+        copyYaml: "Copy YAML",
+        copied: "YAML copied.",
+        copyManual: "Copying is blocked here. The YAML is selected: press Ctrl+C or Cmd+C.",
+        confirmApprove: "Create these automations in Home Assistant? Home Assistant rewrites automations.yaml when it saves them, which may drop comments. Do not also paste the YAML.",
+        stateLabel: "State",
+        relatedWarning: "Other automations already refer to {entity} ({total}): {names}",
+        relatedWarningOwn: "Automations that refer to {entity} ({total}), which may include this proposal's own: {names}",
+        appliedDiffers: "What was applied differs from this proposal, in values or in wording such as the language, or only because a night setback is active now. Check the values before replacing it.",
+        setbackWarning: "A scan during the night setback reads the lowered setpoint. Before approving or replacing, check that the restore temperature ({temperature} °C) is your normal daytime value.",
+        managedHeading: "Managed by Xalet Energy",
+        managedEmpty: "Nothing is managed right now.",
+        historyHeading: "Audit history",
+        historyEmpty: "No events yet.",
+        historyFailed: "The history could not be loaded.",
+        log_chain_broken: "The event log failed its integrity check. Approve and reject are blocked; disable and remove still work.",
+        log_unavailable: "The event log cannot be read or written.",
+        log_disabled: "The event log is off.",
+        msgApplied: "The automations were created in Home Assistant.",
+        msgAppliedOff: "The automations were created, but one is off. Turn it on in Home Assistant.",
+        msgRejected: "The proposal was rejected.",
+        msgDisabled: "The automations were turned off.",
+        msgRemoved: "The automations were removed.",
+        warnRestore: "A lowered setpoint or a running charger is not restored. Check the device yourself.",
+        msgApplyFailed: "Applying failed and the automations were cleaned up. Run the analysis again to retry, or copy the YAML.",
+        msgLoadedDisabled: "A new automation loaded turned off, so the apply was undone. Copy the YAML to add it yourself.",
+        msgRollbackFailed: "Applying failed and the cleanup is not confirmed. Automations may be running. Use Remove before pasting the YAML.",
+        msgApplyNotLogged: "The result could not be logged. Automations may be running. Use Remove.",
+        msgNotLogged: "Home Assistant was changed, but the log could not record it. You can repeat the action.",
+        msgExists: "These automations already exist in Home Assistant. Remove them before approving.",
+        msgNotFound: "Home Assistant has none of these automations. Remove clears the proposal.",
+        msgLogBroken: "The event log failed its integrity check, so this is blocked. Use the managed list to disable or remove.",
+        msgRollbackHaFailed: "Home Assistant did not confirm it. Automations may still be running. Try again.",
+        msgHaUnavailable: "Home Assistant cannot apply this safely right now. Nothing was created. You can copy the YAML.",
+        msgStale: "Not done ({code}). Run a new analysis and try again.",
+        msgNoAnswer: "No answer from the server, so the outcome is unknown. Automations may be running. Check the managed list.",
+        state_pending: "Pending",
+        state_rejected: "Rejected",
+        state_applying: "Applying",
+        state_interrupted: "Interrupted. Automations may be running.",
+        state_applied: "Applied",
+        state_disabled: "Disabled",
+        state_failed: "Failed",
+        state_cleanup_needed: "Cleanup needed. Automations may be running.",
+        state_removed: "Removed",
+        ev_proposal_created: "Proposal created",
+        ev_proposal_approved: "Proposal approved",
+        ev_proposal_rejected: "Proposal rejected",
+        ev_automation_applied: "Automations applied",
+        ev_automation_apply_failed: "Apply failed",
+        ev_automation_rollback_failed: "Cleanup not confirmed",
+        ev_automation_disabled: "Automations disabled",
+        ev_automation_removed: "Automations removed",
+        reason_action_not_allowed: "Action not allowed: {subject}",
+        reason_entity_protected: "Protected entity: {subject}",
+        reason_automation_apply_disabled: "Applying automations is turned off.",
+        reason_evaluation_failed: "The proposal could not be checked.",
+        check_inventory_unavailable: "{entity}: the home scan was unavailable.",
+        check_not_in_inventory: "{entity}: not found in the home scan.",
+        check_not_reporting: "{entity}: not reporting.",
+        check_setpoint_out_of_range: "{entity}: setpoint outside the safe range.",
+        check_related_unavailable: "{entity}: existing automations could not be checked."
       },
       es: {
         title: "Xalet Energy",
-        lede: "Resumen de solo lectura de 7 días del motor determinista.",
+        lede: "Resumen de 7 días del motor determinista.",
         run: "Ejecutar / actualizar análisis",
         language: "Idioma",
         demo: "Demo",
@@ -648,7 +732,7 @@
         summary: "Resumen",
         recs: "Recomendaciones",
         proposals: "Propuestas",
-        proposalsHelp: "Vistas previas de solo lectura. No se ha cambiado nada en Home Assistant.",
+        proposalsHelp: "No se escribe nada en Home Assistant salvo que apruebes una propuesta. Apruébala o pega su YAML, pero no ambas cosas, o tendrás dos copias.",
         proposalsEmpty: "No hay más propuestas.",
         scanUnavailable: "El análisis de la vivienda no estaba disponible, así que no se han podido preparar propuestas sobre dispositivos.",
         kindManual: "Manual",
@@ -743,7 +827,72 @@
         cloud_key_required: "{provider} necesita una clave API. Pega una clave o guárdala en las opciones del complemento.",
         model_required: "Elige o escribe un nombre de modelo antes de aplicar.",
         apply_deterministic: "El modo determinista está activo en esta sesión.",
-        apply_model: "Usando {model} para Analizar y Preguntar en esta sesión."
+        apply_model: "Usando {model} para Analizar y Preguntar en esta sesión.",
+        approve: "Aprobar",
+        reject: "Rechazar",
+        disable: "Desactivar",
+        remove: "Eliminar",
+        copyYaml: "Copiar YAML",
+        copied: "YAML copiado.",
+        copyManual: "Aquí no se puede copiar. El YAML está seleccionado: pulsa Ctrl+C o Cmd+C.",
+        confirmApprove: "¿Crear estas automatizaciones en Home Assistant? Al guardarlas, Home Assistant reescribe automations.yaml y puede borrar los comentarios. No pegues además el YAML.",
+        stateLabel: "Estado",
+        relatedWarning: "Otras automatizaciones ya usan {entity} ({total}): {names}",
+        relatedWarningOwn: "Automatizaciones que usan {entity} ({total}), que pueden incluir las de esta propuesta: {names}",
+        appliedDiffers: "Lo aplicado difiere de esta propuesta, en los valores o en el texto (por ejemplo el idioma), o solo porque ahora hay una reducción nocturna activa. Revisa los valores antes de sustituirlo.",
+        setbackWarning: "Un análisis durante la reducción nocturna lee la consigna rebajada. Antes de aprobar o sustituir, comprueba que la temperatura de recuperación ({temperature} °C) sea tu valor diurno habitual.",
+        managedHeading: "Gestionado por Xalet Energy",
+        managedEmpty: "Ahora mismo no se gestiona nada.",
+        historyHeading: "Historial de auditoría",
+        historyEmpty: "Todavía no hay eventos.",
+        historyFailed: "No se pudo cargar el historial.",
+        log_chain_broken: "El registro de eventos no supera la comprobación de integridad. Aprobar y rechazar están bloqueados; desactivar y eliminar siguen funcionando.",
+        log_unavailable: "No se puede leer ni escribir el registro de eventos.",
+        log_disabled: "El registro de eventos está desactivado.",
+        msgApplied: "Las automatizaciones se han creado en Home Assistant.",
+        msgAppliedOff: "Las automatizaciones se han creado, pero una está apagada. Actívala en Home Assistant.",
+        msgRejected: "La propuesta se ha rechazado.",
+        msgDisabled: "Se han desactivado las automatizaciones.",
+        msgRemoved: "Se han eliminado las automatizaciones.",
+        warnRestore: "Una consigna rebajada o un cargador en marcha no se restauran. Comprueba el dispositivo.",
+        msgApplyFailed: "No se pudo aplicar y las automatizaciones se han limpiado. Ejecuta de nuevo el análisis para reintentar, o copia el YAML.",
+        msgLoadedDisabled: "Una automatización nueva se cargó apagada, así que se ha deshecho. Copia el YAML para añadirla tú.",
+        msgRollbackFailed: "No se pudo aplicar y la limpieza no está confirmada. Puede haber automatizaciones en marcha. Usa Eliminar antes de pegar el YAML.",
+        msgApplyNotLogged: "No se pudo registrar el resultado. Puede haber automatizaciones en marcha. Usa Eliminar.",
+        msgNotLogged: "Home Assistant se ha cambiado, pero el registro no pudo anotarlo. Puedes repetir la acción.",
+        msgExists: "Estas automatizaciones ya existen en Home Assistant. Elimínalas antes de aprobar.",
+        msgNotFound: "Home Assistant no tiene ninguna de estas automatizaciones. Eliminar limpia la propuesta.",
+        msgLogBroken: "El registro de eventos no supera la comprobación de integridad y esto está bloqueado. Usa la lista gestionada para desactivar o eliminar.",
+        msgRollbackHaFailed: "Home Assistant no lo confirmó. Puede que las automatizaciones sigan en marcha. Inténtalo de nuevo.",
+        msgHaUnavailable: "Home Assistant no puede aplicarlo con seguridad ahora. No se ha creado nada. Puedes copiar el YAML.",
+        msgStale: "No se ha hecho ({code}). Ejecuta un nuevo análisis e inténtalo de nuevo.",
+        msgNoAnswer: "El servidor no respondió y el resultado se desconoce. Puede haber automatizaciones en marcha. Revisa la lista gestionada.",
+        state_pending: "Pendiente",
+        state_rejected: "Rechazada",
+        state_applying: "Aplicando",
+        state_interrupted: "Interrumpida. Puede haber automatizaciones en marcha.",
+        state_applied: "Aplicada",
+        state_disabled: "Desactivada",
+        state_failed: "Fallida",
+        state_cleanup_needed: "Requiere limpieza. Puede haber automatizaciones en marcha.",
+        state_removed: "Eliminada",
+        ev_proposal_created: "Propuesta creada",
+        ev_proposal_approved: "Propuesta aprobada",
+        ev_proposal_rejected: "Propuesta rechazada",
+        ev_automation_applied: "Automatizaciones aplicadas",
+        ev_automation_apply_failed: "Fallo al aplicar",
+        ev_automation_rollback_failed: "Limpieza sin confirmar",
+        ev_automation_disabled: "Automatizaciones desactivadas",
+        ev_automation_removed: "Automatizaciones eliminadas",
+        reason_action_not_allowed: "Acción no permitida: {subject}",
+        reason_entity_protected: "Entidad protegida: {subject}",
+        reason_automation_apply_disabled: "La aplicación de automatizaciones está desactivada.",
+        reason_evaluation_failed: "No se pudo comprobar la propuesta.",
+        check_inventory_unavailable: "{entity}: el análisis de la vivienda no estaba disponible.",
+        check_not_in_inventory: "{entity}: no aparece en el análisis de la vivienda.",
+        check_not_reporting: "{entity}: no está informando.",
+        check_setpoint_out_of_range: "{entity}: consigna fuera del rango seguro.",
+        check_related_unavailable: "{entity}: no se pudieron comprobar las automatizaciones existentes."
       }
     };
 
@@ -757,7 +906,12 @@
       askBusy: false,
       askGeneration: 0,
       askAbort: null,
-      pendingAsk: null
+      pendingAsk: null,
+      history: null,
+      busy: false,
+      acted: {},
+      notices: {},
+      lastActed: null
     };
 
     const els = {
@@ -824,7 +978,14 @@
       cloudTest: document.getElementById("cloud-test-btn"),
       applyBtn: document.getElementById("apply-btn"),
       probe: document.getElementById("probe-status"),
-      persistHint: document.getElementById("persist-hint")
+      persistHint: document.getElementById("persist-hint"),
+      managedPanel: document.getElementById("managed-panel"),
+      managedHeading: document.getElementById("managed-heading"),
+      actionStatus: document.getElementById("action-status"),
+      managed: document.getElementById("managed"),
+      historyPanel: document.getElementById("history-panel"),
+      historyHeading: document.getElementById("history-heading"),
+      history: document.getElementById("history")
     };
 
     function t(key) {
@@ -946,6 +1107,10 @@
       setText(els.cloudTest, t("cloudTest"));
       setText(els.applyBtn, t("apply"));
       setText(els.persistHint, t("persist"));
+      setText(els.managedHeading, t("managedHeading"));
+      setText(els.historyHeading, t("historyHeading"));
+      renderManaged();
+      renderHistory();
       updateProviderFields();
       updateSource();
       updateAskState();
@@ -1180,9 +1345,169 @@
       });
     }
 
+    function label(prefix, code) {
+      return I18N[state.language][prefix + code] || String(code);
+    }
+
+    function managedEntry(id) {
+      const list = (state.history && state.history.managed) || [];
+      return list.find(function (entry) { return entry.proposal_id === id; }) || null;
+    }
+
+    // What may be done with a proposal now, always as the server listed it. The managed
+    // list wins when it is as new as the analysis, and is all there is with a broken log.
+    function currentApproval(item) {
+      const approval = item.approval || null;
+      const entry = managedEntry(item.id);
+      if (entry && (!approval || entry.version >= approval.version)) return entry;
+      return state.acted[item.id] ? null : approval;
+    }
+
+    // A managed entry carries the first 12 characters of its approval digest.
+    function appliedDiffers(item) {
+      const entry = managedEntry(item.id);
+      if (!item.approval || !entry || !entry.hash) return false;
+      return entry.hash !== item.approval.digest.slice(0, 12);
+    }
+
+    // Empty unless the proposal sets a temperature. The last automation restores it.
+    function setbackWarning(item) {
+      const temperatures = [];
+      (item.automations || []).forEach(function (spec) {
+        (spec.actions || []).forEach(function (step) {
+          if (step.temperature != null) temperatures.push(step.temperature);
+        });
+      });
+      if (!temperatures.length) return "";
+      return formatTemplate(t("setbackWarning"), {
+        temperature: temperatures[temperatures.length - 1]
+      });
+    }
+
+    function reasonLines(item) {
+      const lines = [];
+      // Once applied, the related automations may be this proposal's own.
+      const known = managedEntry(item.id) || item.approval || {};
+      const own = ["applied", "disabled", "interrupted", "cleanup_needed"].includes(known.state);
+      ((item.policy && item.policy.reasons) || []).forEach(function (reason) {
+        lines.push({
+          text: formatTemplate(label("reason_", reason.code), { subject: reason.subject }),
+          warning: false
+        });
+      });
+      ((item.constraints && item.constraints.results) || []).forEach(function (result) {
+        if (result.status === "pass") return;
+        if (result.code === "related_automations") {
+          const names = result.related || [];
+          lines.push({
+            text: formatTemplate(t(own ? "relatedWarningOwn" : "relatedWarning"), {
+              entity: result.entity_id,
+              total: result.related_total,
+              names: names.length ? names.join(", ") : t("na")
+            }),
+            warning: true
+          });
+          return;
+        }
+        lines.push({
+          text: formatTemplate(label("check_", result.code), { entity: result.entity_id }),
+          warning: result.status === "warn"
+        });
+      });
+      return lines;
+    }
+
+    function approveMessage(item) {
+      const lines = [t("confirmApprove")];
+      (item.automations || []).forEach(function (spec) {
+        const times = (spec.triggers || []).map(function (trigger) { return trigger.at; });
+        const steps = (spec.actions || []).map(function (step) {
+          const setpoint = step.temperature == null ? "" : " " + step.temperature + " °C";
+          return step.action + " " + step.entity_id + setpoint;
+        });
+        lines.push(spec.alias + " — " + times.join(", ") + ": " + steps.join("; "));
+      });
+      const warning = setbackWarning(item);
+      if (warning) lines.push(warning);
+      return lines.join("\n");
+    }
+
+    function actionButton(name, onClick) {
+      const button = textNode("button", t(name), name === "approve" ? "" : "secondary");
+      button.type = "button";
+      button.disabled = state.busy;
+      button.addEventListener("click", onClick);
+      return button;
+    }
+
+    function actionRow(id, approval, item) {
+      const row = document.createElement("div");
+      row.className = "card-actions";
+      ((approval && approval.actions) || []).forEach(function (action) {
+        row.appendChild(actionButton(action, function () {
+          runAction(action, id, approval, item);
+        }));
+      });
+      return row;
+    }
+
+    function noticeNode(id) {
+      const notice = state.notices[id];
+      const box = document.createElement("div");
+      if (!notice) return box;
+      const values = { code: notice.code };
+      const message = notice.text || formatTemplate(t(notice.key), values);
+      box.appendChild(textNode("p", message, notice.ok ? "" : "warning-note"));
+      if (notice.restore) box.appendChild(textNode("p", t("warnRestore"), "warning-note"));
+      if (notice.removeVersion != null) {
+        box.appendChild(actionRow(id, { actions: ["remove"], version: notice.removeVersion }));
+      }
+      return box;
+    }
+
+    function selectText(node) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    // Ingress is often plain HTTP or a restricted frame, so there are two fallbacks.
+    function copyYaml(yaml, details, code, status) {
+      function done() { setText(status, t("copied")); }
+      function fallback() {
+        const area = document.createElement("textarea");
+        area.value = yaml;
+        document.body.appendChild(area);
+        area.select();
+        let copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch (error) {
+          copied = false;
+        }
+        document.body.removeChild(area);
+        if (copied) {
+          done();
+          return;
+        }
+        details.open = true;
+        selectText(code);
+        setText(status, t("copyManual"));
+      }
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        navigator.clipboard.writeText(yaml).then(done, fallback);
+      } else {
+        fallback();
+      }
+    }
+
     function proposalCard(item) {
       const automated = item.kind === "automation";
       const card = document.createElement("article");
+      let yamlDetails = null;
+      let yamlCode = null;
       card.className = automated ? "proposal-card automation" : "proposal-card";
 
       const head = document.createElement("div");
@@ -1215,7 +1540,41 @@
         code.tabIndex = 0;
         details.appendChild(code);
         card.appendChild(details);
+        yamlDetails = details;
+        yamlCode = code;
       }
+
+      reasonLines(item).forEach(function (line) {
+        card.appendChild(textNode("p", line.text, line.warning ? "warning-note" : "meta"));
+      });
+      if (!automated) return card;
+      const approval = currentApproval(item);
+      if (approval && approval.state !== "pending") {
+        const stateText = t("stateLabel") + ": " + label("state_", approval.state);
+        card.appendChild(textNode("p", stateText, "meta"));
+      }
+      if (appliedDiffers(item)) {
+        card.appendChild(textNode("p", t("appliedDiffers"), "warning-note"));
+        const warning = setbackWarning(item);
+        if (warning) card.appendChild(textNode("p", warning, "warning-note"));
+      }
+      const row = actionRow(item.id, approval, item);
+      const status = textNode("p", "", "meta");
+      status.setAttribute("role", "status");
+      if (item.yaml) {
+        const notice = state.notices[item.id];
+        const copy = textNode(
+          "button", t("copyYaml"), notice && notice.highlight ? "secondary highlight" : "secondary"
+        );
+        copy.type = "button";
+        copy.addEventListener("click", function () {
+          copyYaml(item.yaml, yamlDetails, yamlCode, status);
+        });
+        row.appendChild(copy);
+      }
+      card.appendChild(row);
+      card.appendChild(status);
+      card.appendChild(noticeNode(item.id));
       return card;
     }
 
@@ -1236,6 +1595,163 @@
         els.proposals.appendChild(proposalCard(item));
       });
       els.proposalsPanel.classList.remove("hidden");
+    }
+
+    function snapshotItem(id) {
+      const items = (state.snapshot && state.snapshot.proposals) || [];
+      return items.find(function (item) { return item.id === id; }) || null;
+    }
+
+    function renderManaged() {
+      clearNode(els.managed);
+      clearNode(els.actionStatus);
+      if (state.lastActed) els.actionStatus.appendChild(noticeNode(state.lastActed));
+      const history = state.history;
+      const entries = (history && history.managed) || [];
+      const hidden = !state.lastActed
+        && (!history || (history.status === "disabled" && !entries.length));
+      els.managedPanel.classList.toggle("hidden", hidden);
+      if (history && history.failed) {
+        els.managed.appendChild(textNode("p", t("historyFailed"), "warning-note"));
+      } else if (history && history.status === "unavailable") {
+        // An unread log says nothing about what is running.
+        els.managed.appendChild(textNode("p", t("log_unavailable"), "warning-note"));
+      } else if (history && !entries.length) {
+        els.managed.appendChild(textNode("p", t("managedEmpty")));
+      }
+      entries.forEach(function (entry) {
+        const item = snapshotItem(entry.proposal_id);
+        const box = document.createElement("div");
+        box.className = "item";
+        box.appendChild(textNode("strong", item ? item.title : entry.proposal_id));
+        box.appendChild(textNode("div", label("state_", entry.state), "meta"));
+        box.appendChild(actionRow(entry.proposal_id, entry));
+        els.managed.appendChild(box);
+      });
+    }
+
+    function renderHistory() {
+      clearNode(els.history);
+      const history = state.history;
+      if (!history || (history.status === "disabled" && !history.events.length)) {
+        els.historyPanel.classList.add("hidden");
+        return;
+      }
+      els.historyPanel.classList.remove("hidden");
+      if (history.failed) {
+        els.history.appendChild(textNode("p", t("historyFailed"), "warning-note"));
+        return;
+      }
+      if (history.status !== "ok") {
+        els.history.appendChild(textNode("p", label("log_", history.status), "warning-note"));
+        // A problem with the log must not stay folded away.
+        els.historyPanel.open = true;
+      }
+      const events = history.events || [];
+      if (!events.length && history.status !== "unavailable") {
+        els.history.appendChild(textNode("p", t("historyEmpty")));
+      }
+      events.forEach(function (event) {
+        addItem(els.history, label("ev_", event.type), [
+          event.time,
+          event.proposal_id + (event.hash ? " · " + event.hash : "")
+        ]);
+      });
+    }
+
+    function renderActions() {
+      if (state.snapshot) renderProposals(state.snapshot);
+      renderManaged();
+      renderHistory();
+    }
+
+    async function loadHistory() {
+      try {
+        const response = await fetch("./api/proposals/history");
+        state.history = await readJson(response);
+      } catch (error) {
+        state.history = { failed: true, status: "unavailable", managed: [], events: [] };
+      }
+      renderActions();
+    }
+
+    function setBusy(busy) {
+      state.busy = busy;
+      els.run.disabled = busy;
+      renderActions();
+    }
+
+    // The notice for one answer of an action route. ``status`` 0 means no answer came.
+    function actionNotice(action, status, payload, sentVersion) {
+      const highlight = Boolean(payload && payload.copy_yaml);
+      const code = (payload && payload.code) || "";
+      const rollback = action === "disable" || action === "remove";
+      if (status === 0) return { key: "msgNoAnswer", acted: true };
+      if (code === "outcome_not_logged") {
+        if (rollback) return { key: "msgNotLogged", restore: true, acted: true };
+        return {
+          key: "msgApplyNotLogged", removeVersion: payload.version, highlight: highlight,
+          acted: true
+        };
+      }
+      if (status === 200) {
+        if (action === "approve") {
+          const off = payload.enabled === false;
+          return { key: off ? "msgAppliedOff" : "msgApplied", ok: !off, acted: true };
+        }
+        if (action === "reject") return { key: "msgRejected", ok: true, acted: true };
+        const key = action === "disable" ? "msgDisabled" : "msgRemoved";
+        return { key: key, ok: true, restore: true, acted: true };
+      }
+      const failures = {
+        apply_failed: "msgApplyFailed",
+        loaded_disabled: "msgLoadedDisabled",
+        rollback_failed: "msgRollbackFailed"
+      };
+      if (failures[code]) return { key: failures[code], highlight: highlight, acted: true };
+      if (code === "automation_exists" || code === "automation_not_found") {
+        const key = code === "automation_exists" ? "msgExists" : "msgNotFound";
+        return { key: key, removeVersion: sentVersion };
+      }
+      if (code === "log_broken") return { key: "msgLogBroken" };
+      if (code === "log_unavailable") return { key: "log_unavailable" };
+      if (status === 502) {
+        return { key: rollback ? "msgRollbackHaFailed" : "msgHaUnavailable", highlight: highlight };
+      }
+      if (status === 409) return { key: "msgStale", code: code, acted: true };
+      return { text: (payload && payload.error) || "HTTP " + status };
+    }
+
+    async function runAction(action, id, approval, item) {
+      if (state.busy) return;
+      if (action === "approve" && !window.confirm(approveMessage(item))) return;
+      const body = { expected_version: approval.version };
+      if (action === "approve") body.digest = approval.digest;
+      delete state.notices[id];
+      state.lastActed = null;
+      setBusy(true);
+      let status = 0;
+      let payload = null;
+      try {
+        const url = "./api/proposals/" + encodeURIComponent(id) + "/" + action;
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        status = response.status;
+        payload = await response.json();
+      } catch (error) {
+        // An unreadable answer, such as a proxy error page, leaves the outcome unknown.
+        status = 0;
+        payload = null;
+      }
+      const notice = actionNotice(action, status, payload, approval.version);
+      state.notices[id] = notice;
+      state.lastActed = id;
+      if (notice.acted) state.acted[id] = true;
+      await loadHistory();
+      setBusy(false);
     }
 
     function renderSnapshot(payload) {
@@ -1506,7 +2022,7 @@
 
     async function runAnalysis() {
       hideBanner();
-      els.run.disabled = true;
+      setBusy(true);
       showBanner(t("running"), false);
       try {
         const noLlm = Boolean(state.llm && state.llm.no_llm);
@@ -1521,14 +2037,18 @@
         const payload = await readJson(response);
         hideBanner();
         clearChat();
+        state.acted = {};
+        state.notices = {};
+        state.lastActed = null;
         renderSnapshot(payload);
+        await loadHistory();
         const health = await fetch("./api/health");
         state.health = await readJson(health);
         updateAskState();
       } catch (error) {
         showBanner(error.message, true);
       } finally {
-        els.run.disabled = false;
+        setBusy(false);
       }
     }
 
@@ -1902,6 +2422,7 @@
     loadHealth().catch(function (error) {
       showBanner(error.message, true);
     });
+    loadHistory();
   </script>
 </body>
 </html>

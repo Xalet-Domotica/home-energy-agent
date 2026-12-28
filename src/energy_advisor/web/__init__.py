@@ -1,4 +1,4 @@
-"""Local FastAPI web UI for the read-only energy advisor."""
+"""Local FastAPI web UI for the energy advisor."""
 
 from energy_advisor.web.app import ServeSettings, create_app, run_server
 

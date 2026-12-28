@@ -1,9 +1,20 @@
-"""Read-only Home Assistant access and the energy data port.
+"""Home Assistant access: the read-only energy data port and the gated writer.
 
 ``EnergyDataSource`` is the port. ``HomeAssistantClient`` is the adapter. It
 issues only ``GET /api/states/{entity_id}`` and
 ``GET /api/history/period/{start}``. It never calls ``/api/services`` or any
 other mutating route.
+
+``AutomationWriter`` is a separate class, so that holding a data source never
+grants write access. Only the action gateway may use it. It touches nothing but
+automations whose config id it accepts (``xalet_energy_<16 hex>_<slot>``):
+
+- ``GET``, ``POST`` and ``DELETE /api/config/automation/config/{config_id}``
+- ``GET /api/states``, to resolve a config id to its ``automation.*`` entity
+- ``POST /api/services/automation/turn_off`` for that one entity
+
+It follows no redirects and never retries. Its errors carry the HTTP status,
+never the response body or the token.
 
 Timezones. Home Assistant timestamps are ISO-8601, usually with an offset.
 Hour buckets follow the clock of ``start``:
@@ -25,11 +36,12 @@ from __future__ import annotations
 
 import bisect
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NamedTuple, Protocol, Self, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -46,6 +58,9 @@ _STEP_NOISE = Decimal("0.000001")
 _NON_NUMERIC = frozenset({"", "unavailable", "unknown", "none", "null", "nan"})
 _UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
 
+_CONFIG_ID = re.compile(r"xalet_energy_[0-9a-f]{16}_[1-9]")
+_AUTOMATION_ENTITY = re.compile(r"automation\.[a-z0-9_]+")
+
 _POINT_FIELD = {
     "grid_import": "grid_import_kwh",
     "grid_export": "grid_export_kwh",
@@ -57,6 +72,25 @@ _POINT_FIELD = {
 
 class HomeAssistantError(RuntimeError):
     """Home Assistant returned an error, or this client refused the call."""
+
+
+class HomeAssistantWriteError(HomeAssistantError):
+    """An ``AutomationWriter`` request failed.
+
+    ``status`` is the HTTP status Home Assistant answered with. ``None`` means a
+    timeout or lost connection: a write may or may not have happened.
+    """
+
+    def __init__(self, message: str, *, status: int | None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class AutomationState(NamedTuple):
+    """The ``automation.*`` entity behind one config id."""
+
+    entity_id: str
+    enabled: bool
 
 
 class EntityStatus(BaseModel):
@@ -142,22 +176,7 @@ class HomeAssistantClient:
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
     ) -> None:
-        cleaned_url = base_url.strip().rstrip("/")
-        cleaned_token = token.strip()
-        if not cleaned_url.startswith(("http://", "https://")):
-            raise ValueError("base_url must start with http:// or https://")
-        if not cleaned_token:
-            raise ValueError("token is required")
-        self._http = httpx.Client(
-            base_url=cleaned_url,
-            headers={
-                "Authorization": f"Bearer {cleaned_token}",
-                "Accept": "application/json",
-            },
-            transport=transport,
-            timeout=timeout,
-            follow_redirects=False,
-        )
+        self._http = _http_client(base_url, token, transport, timeout)
 
     @classmethod
     def from_env(
@@ -261,8 +280,7 @@ class HomeAssistantClient:
         )
         grouped = _group_price_history(payload, start)
         return {
-            entity_id: _hourly_prices(grouped.get(entity_id, []), hours)
-            for entity_id in unique_ids
+            entity_id: _hourly_prices(grouped.get(entity_id, []), hours) for entity_id in unique_ids
         }
 
     def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
@@ -293,6 +311,177 @@ class HomeAssistantClient:
             return response.json()
         except ValueError as exc:
             raise HomeAssistantError(f"Home Assistant returned non-JSON for GET {path}") from exc
+
+
+class AutomationWriter:
+    """Gated writes for Xalet Energy automations. See the module docstring.
+
+    Every method refuses a foreign config id with ``HomeAssistantError`` before
+    sending anything. A request that fails raises ``HomeAssistantWriteError``.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        self._http = _http_client(base_url, token, transport, timeout)
+
+    @classmethod
+    def from_env(
+        cls,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> Self:
+        """Build a writer with the same credentials as ``HomeAssistantClient.from_env``."""
+        url, token = resolve_home_assistant_auth()
+        return cls(url, token, transport, timeout)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def read_config(self, config_id: str) -> dict[str, Any] | None:
+        """Return the stored automation config, or ``None`` when HA answers 404."""
+        path = _config_path(config_id)
+        response = self._request("GET", path)
+        if response.status_code == 404:
+            return None
+        payload = _ok_json(response, "GET", path)
+        if not isinstance(payload, dict):
+            raise HomeAssistantWriteError(
+                f"Home Assistant returned an unexpected body for GET {path}",
+                status=response.status_code,
+            )
+        return payload
+
+    def write_config(self, config_id: str, config: Mapping[str, object]) -> None:
+        """Create or replace one automation config."""
+        path = _config_path(config_id)
+        _require_ok(self._request("POST", path, dict(config)), "POST", path)
+
+    def delete_config(self, config_id: str) -> None:
+        """Delete one automation config. An absent id raises with HA's status."""
+        path = _config_path(config_id)
+        _require_ok(self._request("DELETE", path), "DELETE", path)
+
+    def find_automation(self, config_id: str) -> AutomationState | None:
+        """Return the loaded automation whose ``attributes.id`` is ``config_id``.
+
+        ``None`` when there is none, or when its state is neither ``on`` nor
+        ``off``. Two entities with the id are an error. Every other state in the
+        response is discarded.
+        """
+        _require_config_id(config_id)
+        path = "/api/states"
+        response = self._request("GET", path)
+        payload = _ok_json(response, "GET", path)
+        if not isinstance(payload, list):
+            raise HomeAssistantWriteError(
+                f"Home Assistant returned an unexpected body for GET {path}",
+                status=response.status_code,
+            )
+        matches: list[tuple[str, object]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            entity_id = item.get("entity_id")
+            attributes = item.get("attributes")
+            if (
+                isinstance(entity_id, str)
+                and _AUTOMATION_ENTITY.fullmatch(entity_id)
+                and isinstance(attributes, dict)
+                and attributes.get("id") == config_id
+            ):
+                matches.append((entity_id, item.get("state")))
+        if len(matches) > 1:
+            raise HomeAssistantWriteError(
+                f"more than one automation has the id {config_id}",
+                status=response.status_code,
+            )
+        if not matches or matches[0][1] not in ("on", "off"):
+            return None
+        entity_id, state = matches[0]
+        return AutomationState(entity_id, state == "on")
+
+    def turn_off(self, config_id: str) -> None:
+        """Call ``automation.turn_off`` on the entity resolved from ``config_id``.
+
+        Raises ``HomeAssistantError``, without writing, when none is found.
+        """
+        found = self.find_automation(config_id)
+        if found is None:
+            raise HomeAssistantError(f"no loaded automation has the id {config_id}")
+        path = "/api/services/automation/turn_off"
+        _require_ok(self._request("POST", path, {"entity_id": found.entity_id}), "POST", path)
+
+    def _request(
+        self, method: str, path: str, body: dict[str, object] | None = None
+    ) -> httpx.Response:
+        """Send one request, once."""
+        try:
+            return self._http.request(method, path, json=body)
+        except httpx.HTTPError:
+            raise HomeAssistantWriteError(
+                f"no response from Home Assistant for {method} {path}", status=None
+            ) from None
+
+
+def _http_client(
+    base_url: str,
+    token: str,
+    transport: httpx.BaseTransport | None,
+    timeout: float,
+) -> httpx.Client:
+    cleaned_url = base_url.strip().rstrip("/")
+    cleaned_token = token.strip()
+    if not cleaned_url.startswith(("http://", "https://")):
+        raise ValueError("base_url must start with http:// or https://")
+    if not cleaned_token:
+        raise ValueError("token is required")
+    try:
+        return httpx.Client(
+            base_url=cleaned_url,
+            headers={
+                "Authorization": f"Bearer {cleaned_token}",
+                "Accept": "application/json",
+            },
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    except httpx.InvalidURL:
+        raise ValueError("base_url is not a valid URL") from None
+
+
+def _require_config_id(config_id: str) -> None:
+    if not _CONFIG_ID.fullmatch(config_id):
+        raise HomeAssistantError(f"writer refused automation id {config_id!r}")
+
+
+def _config_path(config_id: str) -> str:
+    _require_config_id(config_id)
+    return f"/api/config/automation/config/{config_id}"
+
+
+def _require_ok(response: httpx.Response, method: str, path: str) -> None:
+    if response.status_code != 200:
+        raise HomeAssistantWriteError(
+            f"Home Assistant returned HTTP {response.status_code} for {method} {path}",
+            status=response.status_code,
+        )
+
+
+def _ok_json(response: httpx.Response, method: str, path: str) -> Any:
+    _require_ok(response, method, path)
+    try:
+        return response.json()
+    except ValueError:
+        raise HomeAssistantWriteError(
+            f"Home Assistant returned non-JSON for {method} {path}",
+            status=response.status_code,
+        ) from None
 
 
 def _roles(entities: EntityMapping) -> list[tuple[str, str, str]]:
