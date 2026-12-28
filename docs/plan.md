@@ -14,6 +14,7 @@ Extend `Xalet Energy` so the agent can:
    - **Manual actions** (behavior changes, thermostat schedules, tariff/setup fixes, standby checks).
    - **Home Assistant automations** (ready-to-apply automations referencing the user's real `entity_id`s).
 3. Apply approved automations **automatically without manual YAML copy-paste**, while enforcing a **strict human-in-the-loop approval gate** and production-grade agent safety architecture.
+4. Use a capable LLM as an untrusted opportunity and proposal layer ([issue #3](https://github.com/Xalet-Domotica/home-energy-agent/issues/3)). Deterministic code remains the feature/math floor and safety verifier, and the guaranteed baseline for `no_llm` and small local Ollama models. Human approval is always required.
 
 ---
 
@@ -21,7 +22,7 @@ Extend `Xalet Energy` so the agent can:
 
 ```text
 Inventory (+ Privacy Filter)
-   -> Proposal Engine (deterministic + LLM explanation)
+   -> Proposal Engine (deterministic floor + LLM explanation & untrusted proposals)
    -> Policy Engine (authorization: allowed domains/services)
    -> Constraint Engine (domain invariants: bounds, live entities, conflicts)
    -> Event Store (append-only SQLite + optimistic concurrency)
@@ -88,6 +89,8 @@ src/energy_advisor/
 | **PR 2 — Policy Engine, Constraint Engine & SQLite Event Store** | Implement `policy/` (`default_policy.yaml` + evaluator + `allow_automation_apply: false` add-on option), `constraints/engine.py` (entity availability, safe bounds, related-automation conflicts), and `events/store.py` (append-only SQLite log with optimistic concurrency `expected_version`). Verify HA write-API auth in a small spike. | Full unit test coverage on policy allow/deny, constraint violations, and concurrent event-store appends (concurrent approval is tested in PR 3). |
 | **PR 3 — Action Gateway & 1-Click Approve / Rollback UI** | Implement `gateway/digest.py` + `gateway/executor.py` (re-checks policy, constraints, payload SHA-256 digest, and `expected_version` before calling HA). Add gated write methods in `ha_client.py` (`xalet_energy_` prefix only) and wire `/api/proposals/<id>/approve`, `reject`, `disable`, and `remove` in Ingress UI with audit history view. | 1-click **Approve & Apply** creates and reloads the automation in HA with zero manual YAML copy-paste, plus 1-click **Disable / Remove** rollback. |
 | **PR 4 — Expanded Automation Library & Ask Integration** | Expand deterministic automation templates (EV solar/off-peak charging, overnight standby plug shutoff, climate/AC setback, hybrid heating cost switch) and let Ask explain or suggest adjustments to a pending proposal before the user approves it. Includes [issue #1](https://github.com/Xalet-Domotica/home-energy-agent/issues/1): 7-day climate history and heating, AC and gas detectors. | Community-ready library of safe, high-value automations across diverse HA setups. |
+| **PR 5 — LLM Opportunity Discovery (read-only habit & manual proposals)** | Feed the LLM a compact, privacy-safe feature summary of the home (building on PR 4's broader history + `SafeState`) so it discovers cross-entity energy-saving opportunities and proposes habit/consumption changes, labeled as AI-suggested by extending the existing `Proposal.source` Literal, guarded by `prose_guards` and evals, with zero HA write risk. Impact kWh/€ figures stay deterministic or are omitted; the LLM does not supply them. Includes [issue #3](https://github.com/Xalet-Domotica/home-energy-agent/issues/3). | AI-suggested habit and consumption proposals appear alongside deterministic findings; `no_llm` and small local Ollama models keep the deterministic baseline; zero HA writes. |
+| **PR 6 — LLM Candidate Automations (via existing Action Gateway)** | Let the LLM emit structured candidate `AutomationProposal` objects (using typed templates rather than arbitrary raw YAML: the LLM selects a template and parameters, deterministic code builds the config) routed through the existing deterministic `policy/` -> `constraints/` -> `gateway/` -> 1-click approve/rollback pipeline. Includes [issue #3](https://github.com/Xalet-Domotica/home-energy-agent/issues/3). | LLM-proposed automations apply only after the same policy, constraint, digest, and human-approval checks as rule-based proposals, with 1-click rollback. |
 
 ---
 
