@@ -33,6 +33,7 @@ from energy_advisor.demo_data import (
     demo_entity_registry,
     demo_home_inventory,
     demo_inventory_states,
+    demo_related_automations,
 )
 from energy_advisor.discovery import DiscoveryResult
 from energy_advisor.engine.proposals import (
@@ -41,7 +42,10 @@ from energy_advisor.engine.proposals import (
     AutomationSpec,
     AutomationTrigger,
     build_proposals,
+    payload_hash,
 )
+from energy_advisor.events import EventStore, EventStoreError, EventType
+from energy_advisor.gateway.digest import approval_digest, planned_writes
 from energy_advisor.ha_client import HomeAssistantClient
 from energy_advisor.inventory.models import HomeInventory
 from energy_advisor.inventory.transport import _READ_ONLY_COMMANDS
@@ -2216,7 +2220,9 @@ def test_new_fields_never_reach_the_model(
     assert ask.status_code == 200
     assert 0 < analysis_calls < len(seen)
 
+    digests = [item["approval"]["digest"] for item in _automations(analyze.json())]
     markers = (
+        *digests,
         "automation.porch_light_at_sunset",
         "approval_required",
         "related_automations",
@@ -2293,10 +2299,126 @@ def test_analysis_sends_no_home_assistant_writes(
 
     (conflict,) = _conflicts(payload)
     assert conflict["code"] == "related_automations"
+    for item in _automations(payload):
+        assert item["approval"]["actions"] == ["approve", "reject"]
     assert methods and set(methods) == {"GET"}
     commands = {message["type"] for message in sent}
     assert "search/related" in commands
     assert commands <= _READ_ONLY_COMMANDS | {"auth"}
+
+
+def test_approval_fields_follow_policy_verdict_and_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _with_proposal(monkeypatch, _setpoint_proposal(30.0))  # blocked by the constraints
+    settings = _event_settings(
+        tmp_path, allow_automation_apply=True, related_factory=demo_related_automations
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    store = EventStore(tmp_path / "events.db")
+
+    def approvals() -> dict[str, dict]:
+        return {item["id"]: item["approval"] for item in _automations(_analyze(client))}
+
+    first = _analyze(client)
+    for item in first["proposals"]:
+        if item["kind"] == "manual":
+            assert item["approval"] is None
+    blocked = first["proposals"][-1]["approval"]
+    assert blocked["actions"] == ["reject"]
+
+    target = _automations(first)[0]
+    proposal = app.state.session.snapshot.automations[target["id"]]
+    assert target["approval"] == {
+        "digest": approval_digest(planned_writes(proposal)),
+        "version": 1,  # read after proposal_created was recorded
+        "state": "pending",
+        "actions": ["approve", "reject"],
+    }
+
+    def log(type: EventType, digest: str = target["approval"]["digest"]) -> dict:
+        version = store.events(proposal.id)[-1].version
+        store.append(
+            proposal_id=proposal.id, type=type, payload_hash=digest, expected_version=version
+        )
+        found = approvals()[proposal.id]
+        assert found["version"] == version + 1
+        return found
+
+    expected: tuple[tuple[EventType, str, list[str]], ...] = (
+        ("automation_apply_failed", "failed", ["approve", "reject"]),
+        ("proposal_approved", "interrupted", ["remove"]),
+        ("automation_applied", "applied", ["disable", "remove"]),
+        ("automation_disabled", "disabled", ["remove"]),
+        ("automation_rollback_failed", "cleanup_needed", ["remove"]),
+        ("automation_removed", "removed", ["approve", "reject"]),
+    )
+    for event_type, state, actions in expected:
+        found = log(event_type)
+        assert (found["state"], found["actions"]) == (state, actions)
+
+    rejected = log("proposal_rejected", payload_hash(proposal))
+    assert (rejected["state"], rejected["actions"]) == ("rejected", ["approve"])
+    stale = log("proposal_rejected", "0" * 64)  # a rejection of other content
+    assert (stale["state"], stale["actions"]) == ("pending", ["approve", "reject"])
+
+    monkeypatch.setattr(app.state.gateway, "in_flight", lambda _id: True)
+    applying = log("proposal_approved")
+    assert (applying["state"], applying["actions"]) == ("applying", [])
+
+
+def test_approval_with_the_apply_flag_off_omits_only_approve(tmp_path: Path) -> None:
+    client = TestClient(create_app(_event_settings(tmp_path)))
+    target = _automations(_analyze(client))[0]
+    assert target["approval"]["actions"] == ["reject"]
+
+    EventStore(tmp_path / "events.db").append(
+        proposal_id=target["id"],
+        type="automation_applied",
+        payload_hash=target["approval"]["digest"],
+        expected_version=1,
+    )
+    # Rollback stays available without the flag.
+    assert _automations(_analyze(client))[0]["approval"]["actions"] == ["disable", "remove"]
+
+
+def test_unverified_verdict_omits_approve(tmp_path: Path) -> None:
+    # An injected home has no related-automation read, so the conflict check is unknown.
+    client = TestClient(create_app(_event_settings(tmp_path, allow_automation_apply=True)))
+    target = _automations(_analyze(client))[0]
+    assert target["constraints"]["verdict"] == "unverified"
+    assert target["approval"]["actions"] == ["reject"]
+
+
+def test_manual_and_demo_have_no_approval(tmp_path: Path) -> None:
+    for settings in (
+        _demo_settings(allow_automation_apply=True),
+        _event_settings(tmp_path, allow_automation_apply=True, events_db=None),
+        _event_settings(tmp_path, allow_automation_apply=True, events_db=tmp_path),
+    ):
+        app = create_app(settings)
+        assert app.state.gateway is None
+        payload = _analyze(TestClient(app))
+        assert _automations(payload)
+        assert [item["approval"] for item in payload["proposals"]] == [None] * len(
+            payload["proposals"]
+        )
+
+
+def test_unreadable_log_gives_no_approval_and_keeps_the_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise EventStoreError("cannot read")
+
+    monkeypatch.setattr("energy_advisor.web.app.EventStore.events", boom)
+    client = TestClient(create_app(_event_settings(tmp_path, allow_automation_apply=True)))
+
+    payload = _analyze(client)
+
+    assert payload["findings"]
+    assert all(item["approval"] is None for item in payload["proposals"])
 
 
 def test_protected_entities_setting_blocks_proposals() -> None:

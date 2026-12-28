@@ -55,6 +55,8 @@ ProposalState = Literal[
     "removed",
 ]
 
+ProposalAction = Literal["approve", "reject", "disable", "remove"]
+
 _STATE_AFTER: dict[EventType, ProposalState] = {
     "automation_applied": "applied",
     "automation_disabled": "disabled",
@@ -67,6 +69,13 @@ _REJECTABLE: frozenset[ProposalState] = frozenset({"pending", "failed", "removed
 _DISABLABLE: frozenset[ProposalState] = frozenset({"applied"})
 _REMOVABLE: frozenset[ProposalState] = frozenset(
     {"interrupted", "applied", "disabled", "cleanup_needed"}
+)
+
+_ALLOWED_IN: tuple[tuple[ProposalAction, frozenset[ProposalState]], ...] = (
+    ("approve", _APPROVABLE),
+    ("reject", _REJECTABLE),
+    ("disable", _DISABLABLE),
+    ("remove", _REMOVABLE),
 )
 
 _POLL_SECONDS = 0.1
@@ -130,6 +139,14 @@ def proposal_state(
     if last.type == "proposal_approved":
         return "applying" if in_flight else "interrupted"
     return _STATE_AFTER[last.type]
+
+
+def allowed_actions(state: ProposalState) -> tuple[ProposalAction, ...]:
+    """What :class:`ActionGateway` accepts in ``state``.
+
+    ``approve`` also has to pass the policy, the constraints and the digest.
+    """
+    return tuple(action for action, states in _ALLOWED_IN if state in states)
 
 
 class ActionGateway:

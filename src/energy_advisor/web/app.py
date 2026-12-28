@@ -60,8 +60,10 @@ from energy_advisor.engine.proposals import (
     payload_hash,
     render_yaml,
 )
-from energy_advisor.events import EventStore
+from energy_advisor.events import EventStore, ProposalEvent
 from energy_advisor.formatters import decimal_json
+from energy_advisor.gateway.digest import approval_digest, planned_writes
+from energy_advisor.gateway.executor import ActionGateway, allowed_actions, proposal_state
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
@@ -252,6 +254,8 @@ class AnalysisSnapshot:
     proposals: tuple[dict[str, Any], ...] = ()
     events_status: EventStatus = "disabled"
     events_appended: int = 0
+    # By proposal id, as analysed. Approve and reject act on these, never on client input.
+    automations: Mapping[str, AutomationProposal] = field(default_factory=dict)
 
 
 @dataclass
@@ -381,6 +385,10 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
         extra_protected=resolved.protected_entities,
     )
     event_store, event_status = _open_event_log(resolved.events_db)
+    # Disable, remove and reject work with applying turned off, so the flag does not
+    # decide this: the policy is checked per action. Creating it does no I/O.
+    # Demo mode has no log, so it has no gateway either.
+    gateway = None if event_store is None else ActionGateway(event_store, policy)
     app = FastAPI(
         title="Xalet Energy",
         version=__version__,
@@ -396,6 +404,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     )
     app.state.settings = resolved
     app.state.session = state
+    app.state.gateway = gateway
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
@@ -575,6 +584,17 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
         events_status, events_appended = await asyncio.to_thread(
             _record_created, event_store, event_status, proposals
         )
+        automations = {
+            item.id: item for item in proposals if isinstance(item, AutomationProposal)
+        }
+        # After the record, so that the versions include this analysis.
+        payloads = await asyncio.to_thread(
+            _with_approvals,
+            payloads,
+            automations,
+            gateway if events_status == "ok" else None,
+            event_store,
+        )
         snapshot = AnalysisSnapshot(
             source=source_mode(resolved),
             language=language,
@@ -589,6 +609,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             proposals=payloads,
             events_status=events_status,
             events_appended=events_appended,
+            automations=automations,
         )
         with state.lock:
             state.snapshot = snapshot
@@ -939,6 +960,57 @@ def _assessment(
             outcome="blocked", reasons=(PolicyReason(code="evaluation_failed"),)
         )
         return {"policy": failed.model_dump(mode="json"), "constraints": None}
+
+
+def _with_approvals(
+    payloads: Sequence[dict[str, Any]],
+    automations: Mapping[str, AutomationProposal],
+    gateway: ActionGateway | None,
+    store: EventStore | None,
+) -> tuple[dict[str, Any], ...]:
+    """Add ``approval`` to every payload: ``None`` when nothing can be done with it."""
+    return tuple(
+        {**data, "approval": _approval(data, automations.get(data["id"]), gateway, store)}
+        for data in payloads
+    )
+
+
+def _approval(
+    data: Mapping[str, Any],
+    proposal: AutomationProposal | None,
+    gateway: ActionGateway | None,
+    store: EventStore | None,
+) -> dict[str, Any] | None:
+    """Digest, version, state and actions of one automation proposal.
+
+    ``None`` for a manual proposal, without a gateway, or if any of it cannot be read.
+    The gateway checks everything again before it acts.
+    """
+    if proposal is None or gateway is None or store is None:
+        return None
+    try:
+        # Asked before and after the read, so an apply that ends meanwhile is not
+        # reported as interrupted.
+        busy = gateway.in_flight(proposal.id)
+        events: tuple[ProposalEvent, ...] = store.events(proposal.id)
+        busy = gateway.in_flight(proposal.id) or busy
+        state = proposal_state(events, payload_hash=payload_hash(proposal), in_flight=busy)
+        approvable = (
+            data["policy"]["outcome"] == "approval_required"
+            and data["constraints"] is not None
+            and data["constraints"]["verdict"] == "allowed"
+        )
+        return {
+            "digest": approval_digest(planned_writes(proposal)),
+            "version": events[-1].version if events else 0,
+            "state": state,
+            "actions": [
+                action for action in allowed_actions(state) if action != "approve" or approvable
+            ],
+        }
+    except Exception as exc:
+        _LOGGER.warning("approval data unavailable: %s", type(exc).__name__)
+        return None
 
 
 def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:

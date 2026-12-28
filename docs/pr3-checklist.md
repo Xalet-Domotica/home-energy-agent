@@ -219,7 +219,7 @@ Tests: `test_other_container_cannot_reach_proposal_routes`, `test_forged_forward
 
 **Done when** a peer outside `write_clients` gets 403 on every proposal route.
 
-### 8. [ ] Approval data in `/api/analyze`
+### 8. [x] Approval data in `/api/analyze`
 
 File: `web/app.py`
 
