@@ -6,6 +6,8 @@ back. One that cannot be logged, or is cut off, reads as ``interrupted``.
 
 Disable and remove need only the proposal id and work with applying turned off. They
 write first and log only what Home Assistant confirms, so a failure changes no state.
+They are the way out of trouble, so a broken hash chain does not block them, and remove
+deletes even when the log cannot be read.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -70,6 +72,9 @@ _DISABLABLE: frozenset[ProposalState] = frozenset({"applied"})
 _REMOVABLE: frozenset[ProposalState] = frozenset(
     {"interrupted", "applied", "disabled", "cleanup_needed"}
 )
+# Wider than what a card offers: an orphan, left by a lost log or a late write, must
+# always be removable.
+_REMOVE_ACCEPTED: frozenset[ProposalState] = frozenset(get_args(ProposalState)) - {"applying"}
 
 _ALLOWED_IN: tuple[tuple[ProposalAction, frozenset[ProposalState]], ...] = (
     ("approve", _APPROVABLE),
@@ -79,9 +84,9 @@ _ALLOWED_IN: tuple[tuple[ProposalAction, frozenset[ProposalState]], ...] = (
 )
 
 _POLL_SECONDS = 0.1
-# A proxy answering for Home Assistant: the request may still be carried out. A plain
-# 500 is Home Assistant's own answer, so it counts as a known failure.
-_PROXY_ERRORS = frozenset({502, 503, 504})
+# The only answers to a POST that show Home Assistant did not carry it out. After any
+# other, such as a proxy's, the write may still land.
+_DEFINITE_FAILURES = frozenset({400, 401, 403, 404, 405, 500})
 _APPEND_ATTEMPTS = 5
 
 # One approval at a time in this process, and the proposals being applied right now.
@@ -102,11 +107,15 @@ class GatewayRefused(RuntimeError):
 
 
 class _UnknownWrite(Exception):
-    """A ``POST`` failed without an answer from Home Assistant, which may still carry it out."""
+    """A ``POST`` failed without a definite answer, so it may still be carried out."""
 
     def __init__(self, config_id: str) -> None:
         super().__init__(config_id)
         self.config_id = config_id
+
+
+class _LoadedDisabled(Exception):
+    """A new automation loaded off while others were still to be written."""
 
 
 class GatewayResult(BaseModel):
@@ -142,9 +151,10 @@ def proposal_state(
 
 
 def allowed_actions(state: ProposalState) -> tuple[ProposalAction, ...]:
-    """What :class:`ActionGateway` accepts in ``state``.
+    """What a card offers in ``state``.
 
     ``approve`` also has to pass the policy, the constraints and the digest.
+    :meth:`ActionGateway.remove` accepts more: every state but ``applying``.
     """
     return tuple(action for action, states in _ALLOWED_IN if state in states)
 
@@ -223,7 +233,9 @@ class ActionGateway:
         loaded, which leaves ``remove`` to clear the proposal.
         """
         with _LOCK:
-            state, last = self._check_log(proposal_id, expected_version, _DISABLABLE)
+            state, events = self._check_log(
+                proposal_id, expected_version, _DISABLABLE, require_chain=False
+            )
             writer = self._open_writer()
             try:
                 self._turn_off_all(writer, proposal_id)
@@ -234,19 +246,34 @@ class ActionGateway:
                 raise GatewayRefused("disable_failed") from error
             finally:
                 writer.close()
-            return self._finish("automation_disabled", last, state, expected_version)
+            return self._finish("automation_disabled", proposal_id, events, state, expected_version)
 
     def remove(self, proposal_id: str, *, expected_version: int) -> GatewayResult:
-        """Delete the automations. Ones that are already gone count as removed."""
+        """Delete the automations. Ones that are already gone count as removed.
+
+        Accepted in every state but ``applying``. If the log cannot be read, the state
+        and version go unchecked and the result says ``outcome_not_logged``.
+        """
         with _LOCK:
-            state, last = self._check_log(proposal_id, expected_version, _REMOVABLE)
+            events: tuple[ProposalEvent, ...] | None = None
+            try:
+                state, events = self._check_log(
+                    proposal_id, expected_version, _REMOVE_ACCEPTED, require_chain=False
+                )
+            except GatewayRefused as error:
+                if error.code != "log_unavailable":
+                    raise
             writer = self._open_writer()
             try:
-                if not _clean_up(writer, proposal_id, None):
+                if not _clean_up(writer, proposal_id, None, self._confirm_timeout):
                     raise GatewayRefused("remove_failed")
             finally:
                 writer.close()
-            return self._finish("automation_removed", last, state, expected_version)
+            if events is None:
+                return GatewayResult(
+                    state="removed", version=expected_version, code="outcome_not_logged"
+                )
+            return self._finish("automation_removed", proposal_id, events, state, expected_version)
 
     def _check_log(
         self,
@@ -254,13 +281,15 @@ class ActionGateway:
         expected_version: int,
         allowed: frozenset[ProposalState],
         current_hash: str | None = None,
-    ) -> tuple[ProposalState, ProposalEvent | None]:
-        """Require an intact log, an allowed state and the version the caller read.
+        *,
+        require_chain: bool = True,
+    ) -> tuple[ProposalState, tuple[ProposalEvent, ...]]:
+        """Require a readable log, an allowed state and the version the caller read.
 
-        Returns the state and the event that gave it, if any.
+        ``require_chain`` also requires an intact hash chain.
         """
         try:
-            if self._store.verify_chain() is not None:
+            if require_chain and self._store.verify_chain() is not None:
                 raise GatewayRefused("log_broken")
             events = self._store.events(proposal_id)
         except EventStoreError as error:
@@ -271,8 +300,7 @@ class ActionGateway:
             raise GatewayRefused("state_not_allowed", f"not allowed while {state}")
         if (events[-1].version if events else 0) != expected_version:
             raise GatewayRefused("stale_version")
-        last = next((item for item in reversed(events) if item.type != "proposal_created"), None)
-        return state, last
+        return state, events
 
     def _open_writer(self) -> AutomationWriter:
         try:
@@ -285,6 +313,8 @@ class ActionGateway:
         slots = config_ids(proposal_id)
         loaded = [writer.find_automation(config_id) is not None for config_id in slots]
         if not any(loaded):
+            if any(writer.read_config(config_id) is not None for config_id in slots):
+                raise HomeAssistantError("a stored automation is not loaded")
             raise GatewayRefused("automation_not_found")
         for config_id, found in zip(slots, loaded, strict=True):
             if not found:
@@ -302,13 +332,22 @@ class ActionGateway:
     def _finish(
         self,
         outcome: EventType,
-        last: ProposalEvent | None,
+        proposal_id: str,
+        events: Sequence[ProposalEvent],
         state: ProposalState,
         version: int,
     ) -> GatewayResult:
         """Log a confirmed rollback. If that fails, the state stays and it can be repeated."""
-        assert last is not None  # every state that can be rolled back comes from an event
-        logged = self._log_outcome(outcome, last)
+        # The approval digest, or nothing for an orphan that was never approved here.
+        digest = next(
+            (
+                item.payload_hash
+                for item in reversed(events)
+                if item.type not in ("proposal_created", "proposal_rejected")
+            ),
+            "",
+        )
+        logged = self._log_outcome(outcome, proposal_id, digest, version)
         if logged is None:
             return GatewayResult(state=state, version=version, code="outcome_not_logged")
         done = _STATE_AFTER[outcome]
@@ -377,19 +416,20 @@ class ActionGateway:
         try:
             enabled = self._create(writer, writes)
         except Exception as error:  # anything at all must lead to the cleanup
+            disabled = isinstance(error, _LoadedDisabled)
             unknown = error.config_id if isinstance(error, _UnknownWrite) else None
             cause = error if unknown is None else error.__cause__
             _LOGGER.warning("apply failed: %s", type(cause).__name__)
             # A write that may still land is never reported as cleaned up.
-            if _clean_up(writer, proposal_id, unknown) and unknown is None:
+            if _clean_up(writer, proposal_id, unknown, self._confirm_timeout) and unknown is None:
                 outcome: EventType = "automation_apply_failed"
-                code = "apply_failed"
+                code = "loaded_disabled" if disabled else "apply_failed"
             else:
                 outcome, code = "automation_rollback_failed", "rollback_failed"
         else:
             outcome, code = "automation_applied", "applied"
 
-        logged = self._log_outcome(outcome, claim)
+        logged = self._log_outcome(outcome, proposal_id, claim.payload_hash, claim.version)
         if logged is None:
             return GatewayResult(
                 state="interrupted",
@@ -402,13 +442,17 @@ class ActionGateway:
         )
 
     def _create(self, writer: AutomationWriter, writes: Sequence[AutomationWrite]) -> bool:
-        """Write last first and wait for each to load. ``False`` if any is off."""
+        """Write last first and wait for each to load.
+
+        One that loads off stops the apply, unless it was the last to be written:
+        then the result is ``False``.
+        """
         enabled = True
-        for write in reversed(writes):
+        for position, write in enumerate(reversed(writes), start=1):
             try:
                 writer.write_config(write.config_id, write.config)
             except HomeAssistantWriteError as error:
-                if error.status is None or error.status in _PROXY_ERRORS:
+                if error.status not in _DEFINITE_FAILURES:
                     raise _UnknownWrite(write.config_id) from error
                 raise
             except Exception as error:
@@ -418,28 +462,32 @@ class ActionGateway:
                 if time.monotonic() >= deadline:
                     raise HomeAssistantError("the new automation did not load")
                 time.sleep(_POLL_SECONDS)
-            enabled = enabled and found.enabled
+            if not found.enabled and position < len(writes):
+                raise _LoadedDisabled
+            enabled = found.enabled
         return enabled
 
-    def _log_outcome(self, outcome: EventType, after: ProposalEvent) -> ProposalEvent | None:
-        """Append the outcome of what followed ``after``, or ``None`` if that is not possible.
+    def _log_outcome(
+        self, outcome: EventType, proposal_id: str, digest: str, version: int
+    ) -> ProposalEvent | None:
+        """Append the outcome of what started at ``version``, or ``None`` if that is not possible.
 
         An analysis may add ``proposal_created`` meanwhile. Only such rows are skipped over.
         """
-        expected = after.version
+        expected = version
         try:
             for _ in range(_APPEND_ATTEMPTS):
                 try:
                     return self._store.append(
-                        proposal_id=after.proposal_id,
+                        proposal_id=proposal_id,
                         type=outcome,
-                        payload_hash=after.payload_hash,
+                        payload_hash=digest,
                         expected_version=expected,
                     )
                 except VersionConflictError:
-                    events = self._store.events(after.proposal_id)
+                    events = self._store.events(proposal_id)
                     if any(
-                        item.version > after.version and item.type != "proposal_created"
+                        item.version > version and item.type != "proposal_created"
                         for item in events
                     ):
                         break
@@ -449,26 +497,42 @@ class ActionGateway:
         return None
 
 
-def _clean_up(writer: AutomationWriter, proposal_id: str, unknown: str | None) -> bool:
+def _clean_up(
+    writer: AutomationWriter, proposal_id: str, unknown: str | None, timeout: float
+) -> bool:
     """Delete the slots first to last. ``True`` only if all are then confirmed absent.
 
+    Absent means no stored config and no loaded automation, within ``timeout`` per slot.
     The last slot is the safe half. Deletion stops at the first slot that is not
     confirmed absent, so the safe half is never removed while a risky one may remain.
     ``unknown`` is a slot whose ``POST`` may still land: finding nothing to delete
     there confirms nothing.
     """
     for config_id in config_ids(proposal_id):
-        deleted = False
         try:
-            writer.delete_config(config_id)
-            deleted = True
-        except Exception as error:  # an absent slot fails too; the read below decides
-            _LOGGER.debug("cleanup delete failed: %s", type(error).__name__)
-        try:
-            absent = writer.read_config(config_id) is None
+            deleted = _delete(writer, config_id)
+            deadline = time.monotonic() + timeout
+            while (
+                writer.read_config(config_id) is not None
+                or writer.find_automation(config_id) is not None
+            ):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(_POLL_SECONDS)
         except Exception as error:
             _LOGGER.warning("cleanup not confirmed: %s", type(error).__name__)
             return False
-        if not absent or (config_id == unknown and not deleted):
+        if config_id == unknown and not deleted:
             return False
+    return True
+
+
+def _delete(writer: AutomationWriter, config_id: str) -> bool:
+    """``False`` if Home Assistant says there was nothing to delete. Other failures raise."""
+    try:
+        writer.delete_config(config_id)
+    except HomeAssistantWriteError as error:
+        if error.status not in (400, 404):
+            raise
+        return False
     return True

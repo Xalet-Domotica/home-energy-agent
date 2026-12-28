@@ -280,8 +280,7 @@ class HomeAssistantClient:
         )
         grouped = _group_price_history(payload, start)
         return {
-            entity_id: _hourly_prices(grouped.get(entity_id, []), hours)
-            for entity_id in unique_ids
+            entity_id: _hourly_prices(grouped.get(entity_id, []), hours) for entity_id in unique_ids
         }
 
     def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
@@ -441,16 +440,19 @@ def _http_client(
         raise ValueError("base_url must start with http:// or https://")
     if not cleaned_token:
         raise ValueError("token is required")
-    return httpx.Client(
-        base_url=cleaned_url,
-        headers={
-            "Authorization": f"Bearer {cleaned_token}",
-            "Accept": "application/json",
-        },
-        transport=transport,
-        timeout=timeout,
-        follow_redirects=False,
-    )
+    try:
+        return httpx.Client(
+            base_url=cleaned_url,
+            headers={
+                "Authorization": f"Bearer {cleaned_token}",
+                "Accept": "application/json",
+            },
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    except httpx.InvalidURL:
+        raise ValueError("base_url is not a valid URL") from None
 
 
 def _require_config_id(config_id: str) -> None:

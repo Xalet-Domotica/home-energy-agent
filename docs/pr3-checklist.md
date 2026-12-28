@@ -31,6 +31,10 @@ The state comes from the last event that is not `proposal_created`.
 | `automation_rollback_failed` (something may remain) | `cleanup_needed` | remove |
 | `automation_removed` | `removed` | approve, reject |
 
+The table is what a card offers. The gateway also accepts remove in every state except while this process is applying, so an orphan (lost log, late `POST`) can always be removed. The routes offer Remove when approve returns `automation_exists`.
+
+A broken hash chain blocks approve and reject, not disable or remove. Those proceed if the proposal's events can be read. If they cannot, remove still deletes and reports `outcome_not_logged`.
+
 ## Checklist
 
 One commit per item.
@@ -169,12 +173,13 @@ Under one process-wide lock, in this order:
 5. `POST` in reverse order. After each, poll `find_automation` until `confirm_timeout`.
 6. Append `automation_applied`.
 
-- On any failure after step 4, clean up (best effort): `DELETE` the slots first to last, confirming each with `read_config` returning `None`, and stop at the first that is not confirmed absent, so the safe half never goes while a risky one may remain.
-- A `POST` with an unknown outcome (timeout, lost connection, 502, 503, 504, or an unexpected exception) may still land. It always logs `automation_rollback_failed`, and its slot counts as absent only if the `DELETE` removed something.
+- On any failure after step 4, clean up (best effort): `DELETE` the slots first to last, confirming each, and stop at the first that is not confirmed absent, so the safe half never goes while a risky one may remain.
+- A slot is confirmed absent only when `read_config` and `find_automation` both return `None` within `confirm_timeout`. Any error means not confirmed. A failed `DELETE` is tolerated only with status 400 or 404.
+- Only a `POST` answered with 400, 401, 403, 404, 405 or 500 definitely failed. Any other failure (another status, timeout, lost connection, unexpected exception) may still land. It always logs `automation_rollback_failed`, and its slot counts as absent only if the `DELETE` removed something.
 - Otherwise append `automation_apply_failed` when every slot is confirmed absent, else `automation_rollback_failed`.
 - `/api/analyze` can append `proposal_created` during an apply and take the version. Re-read and retry the outcome append when only such rows intervened.
 - If the outcome cannot be logged, return an error. The state reads `interrupted`.
-- If a new automation is `off`, return `enabled=False`.
+- If an automation loads `off` while others are still to be written, stop and clean up, code `loaded_disabled`. If the last one written is `off`, return `enabled=False`.
 
 Tests: `test_approve_applies_exact_digested_configs`, `test_each_gate_blocks_before_any_write` (flag, policy, `blocked`, `unverified`, digest, version, chain), `test_apply_order_is_last_first`, `test_concurrent_approve_applies_once`, `test_second_failure_deletes_first_and_is_logged`, `test_timed_out_post_is_also_deleted`, `test_failed_rollback_needs_cleanup`, `test_not_loaded_automation_rolls_back` (non-UI `automations.yaml`), `test_undeletable_home_is_refused_before_post`, `test_existing_config_is_not_overwritten`, `test_analyze_during_apply_does_not_lose_the_outcome`, `test_crash_after_claim_is_interrupted`, `test_only_executor_calls_write_methods` (AST scan)
 
@@ -192,9 +197,9 @@ def remove(self, proposal_id: str, *, expected_version: int) -> GatewayResult: .
 
 - Disable and remove need only the logged proposal id, never the in-memory proposal.
 - Write to Home Assistant, confirm, then log. Remove is idempotent, so a crash before logging is fixed by clicking again.
-- Disable confirms every found automation reads `off`. If none is found, say so and offer Remove.
+- Disable confirms every found automation reads `off`. If none is loaded and no config is stored, say so and offer Remove. A stored config that is not loaded fails the disable.
 - A Home Assistant failure appends nothing and leaves the state unchanged.
-- Remove deletes first to last and stops at the first slot that is not confirmed absent.
+- Remove deletes first to last, confirms each slot as in item 5, and stops at the first one that is not confirmed absent.
 
 Tests: `test_reject_writes_nothing_to_ha`, `test_disable_and_remove_work_without_a_snapshot`, `test_remove_after_manual_delete_succeeds`, `test_remove_cleans_an_interrupted_apply`, `test_partial_disable_is_not_logged_as_disabled`, `test_rollback_works_with_apply_flag_off`, `test_reapprove_after_remove`
 

@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from energy_advisor.gateway.digest import config_ids
 from energy_advisor.ha_client import (
     AutomationState,
     AutomationWriter,
@@ -250,3 +251,17 @@ def test_from_env_uses_the_environment_credentials(monkeypatch: pytest.MonkeyPat
     assert writer.read_config(_ID) is None
     writer.close()
     assert seen == [(f"http://supervisor/core{_CONFIG_PATH}", "Bearer supervisor")]
+
+
+@pytest.mark.parametrize("url", ["http://[::1", "http://ha.local:port"])
+def test_invalid_url_is_a_value_error(url: str) -> None:
+    with pytest.raises(ValueError, match="not a valid URL"):
+        AutomationWriter(url, _TOKEN)
+
+
+@pytest.mark.parametrize("proposal_id", ["", "inventory:climate_night_setback:climate.a", "ñ/..\n"])
+def test_writer_accepts_every_planned_config_id(proposal_id: str) -> None:
+    writer = _writer(lambda request: httpx.Response(404))
+
+    for config_id in config_ids(proposal_id):
+        assert writer.read_config(config_id) is None
