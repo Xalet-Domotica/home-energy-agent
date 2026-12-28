@@ -6,6 +6,15 @@ The numbers always come from the engine. A language model never calculates them.
 
 This project is released under the [MIT License](LICENSE).
 
+## Why Xalet Energy
+
+Any LLM can chat about your home. Xalet Energy is an advisor that runs inside Home Assistant and acts safely.
+
+- **Runs on its own:** scheduled analysis that notifies you only when something new shows up (on-demand Analyze too). Scheduled runs are coming soon ([issue #5](https://github.com/Xalet-Domotica/home-energy-agent/issues/5)).
+- **Numbers you can trust:** kWh and euro figures are computed deterministically in Python, never by the model.
+- **Local and private by default:** works with local Ollama or no LLM at all; if you choose a cloud provider, it receives energy readings, findings, entity ids and your questions, never person, location, camera or calendar entities.
+- **Closes the loop safely:** proposes automations you approve with one click after you turn on `allow_automation_apply`, checked by policy and constraints, with rollback.
+
 ## Install the Home Assistant add-on
 
 The add-on is the fastest way to use the advisor. It opens as an Ingress panel, discovers Energy Dashboard meters, and starts in deterministic mode so you can run a report before any LLM is configured.
