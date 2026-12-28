@@ -1869,7 +1869,7 @@ def _nodes(tree: dict, *names: str) -> list[dict]:
         (502, "rollback_failed", "Use Remove before pasting", True, None),
         (502, "ha_unavailable", "Nothing was created", True, None),
         (503, "outcome_not_logged", "Automations may be running", False, 2),
-        (502, "rollback_unavailable", "Nothing was created", False, None),
+        (502, "rollback_unavailable", "Nothing was created", True, None),
         (503, "log_broken", "integrity check", False, None),
     ],
 )
@@ -2026,6 +2026,26 @@ return {
     assert result["hidden"] is False
     assert "history could not be loaded" in _texts(result["managed"])
     assert "Nothing is managed" not in _texts(result["managed"])
+
+
+def test_unavailable_log_is_not_shown_as_nothing_managed() -> None:
+    result = _run_ui(
+        """
+fetch = async function () {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: function () { return "application/json"; } },
+    json: async function () { return { status: "unavailable", managed: [], events: [] }; }
+  };
+};
+await loadHistory();
+return { managed: dump(els.managed), history: dump(els.history) };
+"""
+    )
+    assert "cannot be read" in _texts(result["managed"])
+    assert "Nothing is managed" not in _texts(result["managed"])
+    assert "No events yet" not in _texts(result["history"])
 
 
 def test_copy_yaml_selects_the_text_when_copying_is_blocked() -> None:

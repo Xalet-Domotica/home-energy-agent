@@ -665,8 +665,8 @@
         stateLabel: "State",
         relatedWarning: "Other automations already refer to {entity} ({total}): {names}",
         relatedWarningOwn: "Automations that refer to {entity} ({total}), which may include this proposal's own: {names}",
-        appliedDiffers: "What was applied differs from this proposal, in values or in wording such as the language. Check the values before replacing it.",
-        setbackWarning: "A scan during the night setback reads the lowered setpoint, so a difference may only be the active setback. Before approving or replacing, check that the restore temperature ({temperature} °C) is your normal daytime value.",
+        appliedDiffers: "What was applied differs from this proposal, in values or in wording such as the language, or only because a night setback is active now. Check the values before replacing it.",
+        setbackWarning: "A scan during the night setback reads the lowered setpoint. Before approving or replacing, check that the restore temperature ({temperature} °C) is your normal daytime value.",
         managedHeading: "Managed by Xalet Energy",
         managedEmpty: "Nothing is managed right now.",
         historyHeading: "Audit history",
@@ -839,8 +839,8 @@
         stateLabel: "Estado",
         relatedWarning: "Otras automatizaciones ya usan {entity} ({total}): {names}",
         relatedWarningOwn: "Automatizaciones que usan {entity} ({total}), que pueden incluir las de esta propuesta: {names}",
-        appliedDiffers: "Lo aplicado difiere de esta propuesta, en los valores o en el texto (por ejemplo el idioma). Revisa los valores antes de sustituirlo.",
-        setbackWarning: "Un análisis durante la reducción nocturna lee la consigna rebajada, así que la diferencia puede deberse solo a la reducción activa. Antes de aprobar o sustituir, comprueba que la temperatura de recuperación ({temperature} °C) sea tu valor diurno habitual.",
+        appliedDiffers: "Lo aplicado difiere de esta propuesta, en los valores o en el texto (por ejemplo el idioma), o solo porque ahora hay una reducción nocturna activa. Revisa los valores antes de sustituirlo.",
+        setbackWarning: "Un análisis durante la reducción nocturna lee la consigna rebajada. Antes de aprobar o sustituir, comprueba que la temperatura de recuperación ({temperature} °C) sea tu valor diurno habitual.",
         managedHeading: "Gestionado por Xalet Energy",
         managedEmpty: "Ahora mismo no se gestiona nada.",
         historyHeading: "Historial de auditoría",
@@ -1613,6 +1613,9 @@
       els.managedPanel.classList.toggle("hidden", hidden);
       if (history && history.failed) {
         els.managed.appendChild(textNode("p", t("historyFailed"), "warning-note"));
+      } else if (history && history.status === "unavailable") {
+        // An unread log says nothing about what is running.
+        els.managed.appendChild(textNode("p", t("log_unavailable"), "warning-note"));
       } else if (history && !entries.length) {
         els.managed.appendChild(textNode("p", t("managedEmpty")));
       }
@@ -1645,7 +1648,7 @@
         els.historyPanel.open = true;
       }
       const events = history.events || [];
-      if (!events.length) {
+      if (!events.length && history.status !== "unavailable") {
         els.history.appendChild(textNode("p", t("historyEmpty")));
       }
       events.forEach(function (event) {
