@@ -180,7 +180,7 @@ Tests: `test_approve_applies_exact_digested_configs`, `test_each_gate_blocks_bef
 
 **Done when** no test path leaves an automation in Home Assistant without an event that permits Remove.
 
-### 6. [ ] Executor: reject, disable, remove
+### 6. [x] Executor: reject, disable, remove
 
 File: `gateway/executor.py`
 

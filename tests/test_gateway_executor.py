@@ -37,6 +37,7 @@ _CLIMATE = "climate.living_room"
 _PROPOSAL_ID = f"inventory:climate_night_setback:{_CLIMATE}"
 _CONFIG_PREFIX = "/api/config/automation/config/"
 _FIRST, _SECOND = config_ids(_PROPOSAL_ID)
+_TURN_OFF = "/api/services/automation/turn_off"
 
 
 class _Crash(BaseException):
@@ -58,6 +59,9 @@ class FakeHome:
         self.delete_faults: dict[str, int] = {}
         self.read_faults: set[str] = set()  # ids whose GET fails once a DELETE was sent
         self.on_post: Callable[[], object] = lambda: None
+        self.off: set[str] = set()
+        self.unavailable: set[str] = set()
+        self.turn_off_faults: dict[str, int] = {}  # 200 answers but leaves it on
         self._lock = threading.Lock()
 
     def writer(self) -> AutomationWriter:
@@ -72,13 +76,24 @@ class FakeHome:
             if path == "/api/states":
                 self.requests.append(("GET", "states"))
                 return httpx.Response(200, json=self._states())
+            if path == _TURN_OFF:
+                entity_id = json.loads(request.content)["entity_id"]
+                config_id = next(
+                    item["attributes"]["id"]
+                    for item in self._states()
+                    if item["entity_id"] == entity_id
+                )
+                self.requests.append(("TURN_OFF", config_id))
+                if status := self.turn_off_faults.get(config_id):
+                    return httpx.Response(status, json=[])
+                self.off.add(config_id)
+                return httpx.Response(200, json=[])
             assert path.startswith(_CONFIG_PREFIX), path
             config_id = path.removeprefix(_CONFIG_PREFIX)
             self.requests.append((request.method, config_id))
             if request.method == "GET":
                 if config_id in self.read_faults and ("DELETE", config_id) in self.requests[:-1]:
-                    if any(method == "POST" for method, _ in self.requests):
-                        return httpx.Response(500)
+                    return httpx.Response(500)
                 if config_id in self.configs:
                     return httpx.Response(200, json=self.configs[config_id])
                 return httpx.Response(404)
@@ -88,6 +103,7 @@ class FakeHome:
                 if status := self.delete_faults.get(config_id, self.delete_status):
                     return httpx.Response(status)
                 del self.configs[config_id]
+                self.off.discard(config_id)
                 return httpx.Response(200, json={})
             self.on_post()
             if config_id not in self.lost_posts:
@@ -102,7 +118,11 @@ class FakeHome:
         return [
             {
                 "entity_id": f"automation.a{config_id[-1]}",
-                "state": self.state,
+                "state": "unavailable"
+                if config_id in self.unavailable
+                else "off"
+                if config_id in self.off
+                else self.state,
                 "attributes": {"id": config_id},
             }
             for config_id in self.configs
@@ -341,15 +361,12 @@ def test_timed_out_post_is_also_deleted(
 
 
 @pytest.mark.parametrize("status", [502, 503, 504])
-def test_proxy_error_is_an_unknown_outcome(
-    store: EventStore, home: FakeHome, status: int
-) -> None:
+def test_proxy_error_is_an_unknown_outcome(store: EventStore, home: FakeHome, status: int) -> None:
     home.post_faults[_FIRST] = _status(status)
 
     result = _approve(_gateway(store, home))
 
     assert (result.state, result.code) == ("cleanup_needed", "rollback_failed")
-
 
 
 @pytest.mark.parametrize("fault", _UNKNOWN_FAULTS, ids=_UNKNOWN_IDS)
@@ -582,3 +599,250 @@ def test_unreachable_home_assistant_is_refused_before_the_claim(
 
     assert refused.value.code == "ha_unavailable"
     assert _types(store) == ["proposal_created"]
+
+
+def _applied(store: EventStore, home: FakeHome) -> ActionGateway:
+    """A gateway after a successful approval, with the request record cleared."""
+    gateway = _gateway(store, home)
+    assert _approve(gateway).state == "applied"
+    home.requests.clear()
+    return gateway
+
+
+def _interrupted(store: EventStore, home: FakeHome) -> ActionGateway:
+    home.post_faults[_FIRST] = _raise(_Crash())
+    gateway = _gateway(store, home)
+    with pytest.raises(_Crash):
+        _approve(gateway)
+    home.post_faults.clear()
+    home.requests.clear()
+    return gateway
+
+
+def _version(store: EventStore) -> int:
+    return store.events(_PROPOSAL_ID)[-1].version
+
+
+def _changes(home: FakeHome) -> list[tuple[str, str]]:
+    return [item for item in home.requests if item[0] != "GET"]
+
+
+def test_reject_writes_nothing_to_ha(store: EventStore, home: FakeHome) -> None:
+    gateway = _gateway(store, home)
+
+    result = gateway.reject(_proposal(), expected_version=1)
+
+    assert result == GatewayResult(state="rejected", version=2, code="rejected")
+    assert home.requests == []
+    assert store.events(_PROPOSAL_ID)[-1].payload_hash == payload_hash(_proposal())
+    assert _state(store) == "rejected"
+    with pytest.raises(GatewayRefused) as refused:
+        gateway.reject(_proposal(), expected_version=2)
+    assert refused.value.code == "state_not_allowed"
+    # A changed proposal is pending again, and can be rejected again.
+    assert gateway.reject(_proposal(19.0), expected_version=2).version == 3
+
+
+def test_rejected_proposal_can_still_be_approved(store: EventStore, home: FakeHome) -> None:
+    gateway = _gateway(store, home)
+    gateway.reject(_proposal(), expected_version=1)
+
+    assert _approve(gateway, expected_version=2).state == "applied"
+
+
+def test_disable_turns_off_first_to_last(store: EventStore, home: FakeHome) -> None:
+    gateway = _applied(store, home)
+    digest = store.events(_PROPOSAL_ID)[-1].payload_hash
+
+    result = gateway.disable(_PROPOSAL_ID, expected_version=3)
+
+    assert result == GatewayResult(state="disabled", version=4, code="disabled")
+    assert _changes(home) == [("TURN_OFF", _FIRST), ("TURN_OFF", _SECOND)]
+    assert home.off == {_FIRST, _SECOND}
+    assert store.events(_PROPOSAL_ID)[-1].payload_hash == digest
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+def test_disable_and_remove_work_without_a_snapshot(
+    store: EventStore, home: FakeHome, tmp_path: Path, action: str
+) -> None:
+    _applied(store, home)
+    # A new process: only the log and the proposal id are left.
+    gateway = _gateway(EventStore(tmp_path / "events.db"), home)
+
+    result = getattr(gateway, action)(_PROPOSAL_ID, expected_version=3)
+
+    assert result.code == f"{action}d"
+    assert _types(store)[-1] == f"automation_{action}d"
+
+
+def test_rollback_works_with_apply_flag_off(store: EventStore, home: FakeHome) -> None:
+    _applied(store, home)
+    gateway = _gateway(store, home, allow_automation_apply=False)
+
+    assert gateway.disable(_PROPOSAL_ID, expected_version=3).state == "disabled"
+    assert gateway.remove(_PROPOSAL_ID, expected_version=4).state == "removed"
+    assert home.configs == {}
+
+
+def test_remove_after_manual_delete_succeeds(store: EventStore, home: FakeHome) -> None:
+    gateway = _applied(store, home)
+    home.configs.clear()
+
+    with pytest.raises(GatewayRefused) as refused:
+        gateway.disable(_PROPOSAL_ID, expected_version=3)
+    assert refused.value.code == "automation_not_found"
+    assert _changes(home) == []
+
+    assert gateway.remove(_PROPOSAL_ID, expected_version=3).state == "removed"
+
+
+def test_remove_cleans_an_interrupted_apply(store: EventStore, home: FakeHome) -> None:
+    gateway = _interrupted(store, home)
+
+    result = gateway.remove(_PROPOSAL_ID, expected_version=2)
+
+    assert result == GatewayResult(state="removed", version=3, code="removed")
+    assert home.configs == {}
+    assert _changes(home) == [("DELETE", _FIRST), ("DELETE", _SECOND)]
+
+
+@pytest.mark.parametrize("problem", ["delete_refused", "delete_ignored", "read_fails"])
+def test_remove_stops_before_the_safe_half(store: EventStore, home: FakeHome, problem: str) -> None:
+    gateway = _applied(store, home)
+    if problem == "read_fails":
+        home.read_faults.add(_FIRST)
+    else:
+        home.delete_faults[_FIRST] = 500 if problem == "delete_refused" else 200
+
+    with pytest.raises(GatewayRefused) as refused:
+        gateway.remove(_PROPOSAL_ID, expected_version=3)
+
+    assert refused.value.code == "remove_failed"
+    assert _SECOND in home.configs
+    assert ("DELETE", _SECOND) not in home.requests
+    assert _version(store) == 3
+
+
+@pytest.mark.parametrize("problem", ["refused", "ignored"])
+@pytest.mark.parametrize("failing", [_FIRST, _SECOND], ids=["first", "second"])
+def test_partial_disable_is_not_logged_as_disabled(
+    store: EventStore, home: FakeHome, problem: str, failing: str
+) -> None:
+    gateway = _applied(store, home)
+    home.turn_off_faults[failing] = 500 if problem == "refused" else 200
+
+    with pytest.raises(GatewayRefused) as refused:
+        gateway.disable(_PROPOSAL_ID, expected_version=3)
+
+    assert refused.value.code == "disable_failed"
+    assert _state(store) == "applied"
+    assert _version(store) == 3
+    # The safe half stays on unless the risky one is confirmed off.
+    assert home.off == (set() if failing == _FIRST else {_FIRST})
+
+
+def test_disable_does_not_skip_a_stored_automation_without_a_state(
+    store: EventStore, home: FakeHome
+) -> None:
+    gateway = _applied(store, home)
+    home.unavailable.add(_FIRST)
+
+    with pytest.raises(GatewayRefused) as refused:
+        gateway.disable(_PROPOSAL_ID, expected_version=3)
+
+    assert refused.value.code == "disable_failed"
+    assert _changes(home) == []
+
+
+def test_disable_skips_a_manually_deleted_automation(store: EventStore, home: FakeHome) -> None:
+    gateway = _applied(store, home)
+    del home.configs[_FIRST]
+
+    assert gateway.disable(_PROPOSAL_ID, expected_version=3).state == "disabled"
+    assert home.off == {_SECOND}
+
+
+def test_reapprove_after_remove(store: EventStore, home: FakeHome) -> None:
+    gateway = _applied(store, home)
+    gateway.disable(_PROPOSAL_ID, expected_version=3)
+    gateway.remove(_PROPOSAL_ID, expected_version=4)
+
+    result = _approve(gateway, expected_version=5)
+
+    assert (result.state, result.enabled) == ("applied", True)
+    assert set(home.configs) == {_FIRST, _SECOND}
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+def test_analyze_during_rollback_does_not_lose_the_outcome(
+    store: EventStore, home: FakeHome, action: str
+) -> None:
+    _applied(store, home)
+
+    def writer() -> AutomationWriter:
+        store.record_created([(_PROPOSAL_ID, "a" * 64)])
+        return home.writer()
+
+    gateway = ActionGateway(store, load_default_policy(), writer_factory=writer)
+
+    result = getattr(gateway, action)(_PROPOSAL_ID, expected_version=3)
+
+    assert (result.code, result.version) == (f"{action}d", 5)
+
+
+def test_unlogged_remove_can_be_repeated(
+    store: EventStore, home: FakeHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = _applied(store, home)
+
+    def failing(**fields: Any) -> ProposalEvent:
+        raise EventStoreError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "append", failing)
+        result = gateway.remove(_PROPOSAL_ID, expected_version=3)
+    assert result == GatewayResult(state="applied", version=3, code="outcome_not_logged")
+
+    assert gateway.remove(_PROPOSAL_ID, expected_version=3).state == "removed"
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+def test_rollback_checks_state_and_version_before_any_request(
+    store: EventStore, home: FakeHome, action: str
+) -> None:
+    gateway = _gateway(store, home)
+    with pytest.raises(GatewayRefused) as refused:
+        getattr(gateway, action)(_PROPOSAL_ID, expected_version=1)
+    assert refused.value.code == "state_not_allowed"
+
+    _approve(gateway)
+    home.requests.clear()
+    with pytest.raises(GatewayRefused) as refused:
+        getattr(gateway, action)(_PROPOSAL_ID, expected_version=2)
+    assert refused.value.code == "stale_version"
+    assert home.requests == []
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+def test_unreachable_home_assistant_leaves_the_state(
+    store: EventStore, home: FakeHome, action: str
+) -> None:
+    _applied(store, home)
+    gateway = ActionGateway(store, load_default_policy(), writer_factory=_unreachable)
+
+    with pytest.raises(GatewayRefused) as refused:
+        getattr(gateway, action)(_PROPOSAL_ID, expected_version=3)
+
+    assert refused.value.code == f"{action}_failed"
+    assert _version(store) == 3
+
+
+def test_cleanup_needed_has_a_way_out(store: EventStore, home: FakeHome) -> None:
+    home.post_faults[_FIRST] = _status(500)
+    home.delete_status = 500
+    gateway = _gateway(store, home)
+    assert _approve(gateway).state == "cleanup_needed"
+    home.delete_status = None
+
+    assert gateway.remove(_PROPOSAL_ID, expected_version=3).state == "removed"

@@ -3,6 +3,9 @@
 An approval is checked against the log, the policy, the constraints and the digest,
 then claimed in the log before anything is written. An apply that fails is rolled
 back. One that cannot be logged, or is cut off, reads as ``interrupted``.
+
+Disable and remove need only the proposal id and work with applying turned off. They
+write first and log only what Home Assistant confirms, so a failure changes no state.
 """
 
 from __future__ import annotations
@@ -60,6 +63,11 @@ _STATE_AFTER: dict[EventType, ProposalState] = {
     "automation_removed": "removed",
 }
 _APPROVABLE: frozenset[ProposalState] = frozenset({"pending", "rejected", "failed", "removed"})
+_REJECTABLE: frozenset[ProposalState] = frozenset({"pending", "failed", "removed"})
+_DISABLABLE: frozenset[ProposalState] = frozenset({"applied"})
+_REMOVABLE: frozenset[ProposalState] = frozenset(
+    {"interrupted", "applied", "disabled", "cleanup_needed"}
+)
 
 _POLL_SECONDS = 0.1
 # A proxy answering for Home Assistant: the request may still be carried out. A plain
@@ -73,7 +81,11 @@ _IN_FLIGHT: set[str] = set()
 
 
 class GatewayRefused(RuntimeError):
-    """The gateway did not start the action: nothing was created or claimed."""
+    """The action was not done and nothing was logged.
+
+    ``approve`` and ``reject`` raise it before changing anything. ``disable`` and
+    ``remove`` also raise it when Home Assistant fails part way.
+    """
 
     def __init__(self, code: str, message: str = "") -> None:
         super().__init__(message or code)
@@ -121,7 +133,7 @@ def proposal_state(
 
 
 class ActionGateway:
-    """Applies approved proposals. ``writer_factory`` is called once per action."""
+    """Carries out decisions on proposals. ``writer_factory`` is called once per action."""
 
     def __init__(
         self,
@@ -155,12 +167,9 @@ class ActionGateway:
         failures are reported in the result.
         """
         with _LOCK:
-            self._check_log(proposal, expected_version)
+            self._check_log(proposal.id, expected_version, _APPROVABLE, payload_hash(proposal))
             writes = self._check_proposal(proposal, digest, inventory, related)
-            try:
-                writer = self._writer_factory()
-            except ValueError as error:
-                raise GatewayRefused("ha_unavailable") from error
+            writer = self._open_writer()
             try:
                 self._preflight(writer, proposal.id)
                 _IN_FLIGHT.add(proposal.id)
@@ -172,18 +181,121 @@ class ActionGateway:
             finally:
                 writer.close()
 
-    def _check_log(self, proposal: AutomationProposal, expected_version: int) -> None:
+    def reject(self, proposal: AutomationProposal, *, expected_version: int) -> GatewayResult:
+        """Log that ``proposal``, as it is now, is not wanted. Home Assistant is not touched."""
+        with _LOCK:
+            current = payload_hash(proposal)
+            self._check_log(proposal.id, expected_version, _REJECTABLE, current)
+            try:
+                event = self._store.append(
+                    proposal_id=proposal.id,
+                    type="proposal_rejected",
+                    payload_hash=current,
+                    expected_version=expected_version,
+                )
+            except VersionConflictError as error:
+                raise GatewayRefused("stale_version") from error
+            except EventStoreError as error:
+                raise GatewayRefused("log_unavailable") from error
+            return GatewayResult(state="rejected", version=event.version, code="rejected")
+
+    def disable(self, proposal_id: str, *, expected_version: int) -> GatewayResult:
+        """Turn off the applied automations, first to last, and confirm each one.
+
+        Raises :class:`GatewayRefused` with ``automation_not_found`` when none is
+        loaded, which leaves ``remove`` to clear the proposal.
+        """
+        with _LOCK:
+            state, last = self._check_log(proposal_id, expected_version, _DISABLABLE)
+            writer = self._open_writer()
+            try:
+                self._turn_off_all(writer, proposal_id)
+            except GatewayRefused:
+                raise
+            except Exception as error:
+                _LOGGER.warning("disable failed: %s", type(error).__name__)
+                raise GatewayRefused("disable_failed") from error
+            finally:
+                writer.close()
+            return self._finish("automation_disabled", last, state, expected_version)
+
+    def remove(self, proposal_id: str, *, expected_version: int) -> GatewayResult:
+        """Delete the automations. Ones that are already gone count as removed."""
+        with _LOCK:
+            state, last = self._check_log(proposal_id, expected_version, _REMOVABLE)
+            writer = self._open_writer()
+            try:
+                if not _clean_up(writer, proposal_id, None):
+                    raise GatewayRefused("remove_failed")
+            finally:
+                writer.close()
+            return self._finish("automation_removed", last, state, expected_version)
+
+    def _check_log(
+        self,
+        proposal_id: str,
+        expected_version: int,
+        allowed: frozenset[ProposalState],
+        current_hash: str | None = None,
+    ) -> tuple[ProposalState, ProposalEvent | None]:
+        """Require an intact log, an allowed state and the version the caller read.
+
+        Returns the state and the event that gave it, if any.
+        """
         try:
             if self._store.verify_chain() is not None:
                 raise GatewayRefused("log_broken")
-            events = self._store.events(proposal.id)
+            events = self._store.events(proposal_id)
         except EventStoreError as error:
             raise GatewayRefused("log_unavailable") from error
-        state = proposal_state(events, payload_hash=payload_hash(proposal), in_flight=False)
-        if state not in _APPROVABLE:
-            raise GatewayRefused("state_not_allowed", f"cannot approve while {state}")
+        # Only called under the lock, so nothing is in flight.
+        state = proposal_state(events, payload_hash=current_hash, in_flight=False)
+        if state not in allowed:
+            raise GatewayRefused("state_not_allowed", f"not allowed while {state}")
         if (events[-1].version if events else 0) != expected_version:
             raise GatewayRefused("stale_version")
+        last = next((item for item in reversed(events) if item.type != "proposal_created"), None)
+        return state, last
+
+    def _open_writer(self) -> AutomationWriter:
+        try:
+            return self._writer_factory()
+        except ValueError as error:
+            raise GatewayRefused("ha_unavailable") from error
+
+    def _turn_off_all(self, writer: AutomationWriter, proposal_id: str) -> None:
+        """Turn off slot by slot, so a later one never goes off while an earlier one is on."""
+        slots = config_ids(proposal_id)
+        loaded = [writer.find_automation(config_id) is not None for config_id in slots]
+        if not any(loaded):
+            raise GatewayRefused("automation_not_found")
+        for config_id, found in zip(slots, loaded, strict=True):
+            if not found:
+                # A stored automation without a readable state cannot be confirmed off.
+                if writer.read_config(config_id) is not None:
+                    raise HomeAssistantError("a stored automation is not loaded")
+                continue
+            writer.turn_off(config_id)
+            deadline = time.monotonic() + self._confirm_timeout
+            while (now := writer.find_automation(config_id)) is None or now.enabled:
+                if time.monotonic() >= deadline:
+                    raise HomeAssistantError("the automation did not turn off")
+                time.sleep(_POLL_SECONDS)
+
+    def _finish(
+        self,
+        outcome: EventType,
+        last: ProposalEvent | None,
+        state: ProposalState,
+        version: int,
+    ) -> GatewayResult:
+        """Log a confirmed rollback. If that fails, the state stays and it can be repeated."""
+        assert last is not None  # every state that can be rolled back comes from an event
+        logged = self._log_outcome(outcome, last)
+        if logged is None:
+            return GatewayResult(state=state, version=version, code="outcome_not_logged")
+        done = _STATE_AFTER[outcome]
+        return GatewayResult(state=done, version=logged.version, code=done)
 
     def _check_proposal(
         self,
@@ -292,25 +404,25 @@ class ActionGateway:
             enabled = enabled and found.enabled
         return enabled
 
-    def _log_outcome(self, outcome: EventType, claim: ProposalEvent) -> ProposalEvent | None:
-        """Append the outcome after the claim, or ``None`` if that is not possible.
+    def _log_outcome(self, outcome: EventType, after: ProposalEvent) -> ProposalEvent | None:
+        """Append the outcome of what followed ``after``, or ``None`` if that is not possible.
 
         An analysis may add ``proposal_created`` meanwhile. Only such rows are skipped over.
         """
-        expected = claim.version
+        expected = after.version
         try:
             for _ in range(_APPEND_ATTEMPTS):
                 try:
                     return self._store.append(
-                        proposal_id=claim.proposal_id,
+                        proposal_id=after.proposal_id,
                         type=outcome,
-                        payload_hash=claim.payload_hash,
+                        payload_hash=after.payload_hash,
                         expected_version=expected,
                     )
                 except VersionConflictError:
-                    events = self._store.events(claim.proposal_id)
+                    events = self._store.events(after.proposal_id)
                     if any(
-                        item.version > claim.version and item.type != "proposal_created"
+                        item.version > after.version and item.type != "proposal_created"
                         for item in events
                     ):
                         break
