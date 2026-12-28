@@ -101,7 +101,7 @@ Tests: `test_new_types_need_no_schema_change`, `test_existing_v1_log_accepts_new
 
 **Done when** a 0.5.0 log opens, extends and verifies.
 
-### 4. [ ] Home Assistant writer
+### 4. [x] Home Assistant writer
 
 File: `ha_client.py`
 
