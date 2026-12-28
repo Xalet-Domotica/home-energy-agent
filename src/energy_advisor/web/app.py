@@ -1283,7 +1283,7 @@ def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:
         _LOGGER.warning("event log unavailable: %s", type(exc).__name__)
         return None, "unavailable"
     if broken_at is not None:
-        _LOGGER.warning("event log hash chain is broken; nothing more is recorded")
+        _LOGGER.warning("event log hash chain is broken; approve and reject are blocked")
         return store, "chain_broken"
     return store, "ok"
 

@@ -1,7 +1,7 @@
 [project]
 name = "home-energy-agent"
 version = "0.1.0"
-description = "Read-only Home Assistant energy advisor with a deterministic calculation engine."
+description = "Home Assistant energy advisor with a deterministic calculation engine."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

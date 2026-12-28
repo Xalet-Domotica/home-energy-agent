@@ -48,7 +48,7 @@ def test_addon_config_yaml_matches_ingress_and_readonly_requirements() -> None:
     assert payload["schema"]["language"] == "list(en|es)"
     assert payload["schema"]["ev_charger_entity"] == "str?"
     assert payload["schema"]["battery_soc_entity"] == "str?"
-    assert payload["version"] == "0.5.0"
+    assert payload["version"] == "0.6.0"
     assert (ADDON / "Dockerfile").is_file()
     assert (ADDON / "run.sh").is_file()
     assert (ADDON / "DOCS.md").is_file()
@@ -284,8 +284,8 @@ def test_option_is_translated_in_both_languages(language: str) -> None:
     assert set(entries) == set(schema)
     option = entries["allow_automation_apply"]
     assert option["name"].strip()
-    nothing_applied = {"en": "applies nothing", "es": "no aplica nada"}[language]
-    assert nothing_applied in option["description"]
+    approves = {"en": "Approve button", "es": "botón Aprobar"}[language]
+    assert approves in option["description"]
 
 
 def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:

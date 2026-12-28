@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- **Upgrade warning:** if you already set `allow_automation_apply: true`, you get a live **Approve** button after upgrading. It creates automations in Home Assistant. Turn the option off first if you do not want that. Anyone who can open the panel may approve.
+- Add **Approve**, **Reject**, **Disable** and **Remove** for automation proposals, a **Managed by Xalet Energy** list and an **Audit history**. Cards now show the policy and safety reasons.
+- The add-on can now write to Home Assistant: it creates and deletes automation configs with `xalet_energy_` ids, and turns those automations off. Nothing is written without a button press.
+- Disable and remove do not restore a lowered setpoint or stop a running charger.
+- Add the `protected_entities` option (`--protected-entity`): extra entity id globs that no proposal may target. It does not affect applied automations.
+- The `/api/proposals` routes answer only the Ingress proxy and loopback. Standalone users add addresses with `--write-client`. Other routes are not restricted this way.
+- The event log records approvals, rejections, failures, disables and removals. An existing log is used as it is.
+- These write paths are tested only against a simulated Home Assistant, not a live instance.
+
 ## 0.5.0
 
 - Check every proposal against a policy and against safety checks: allowed actions, protected entities (matched on entity ids, not names), entity availability, 16–28 °C setpoint bounds and related automations. The results are in the `/api/analyze` JSON and are not shown on the cards yet. This version applies nothing to Home Assistant.

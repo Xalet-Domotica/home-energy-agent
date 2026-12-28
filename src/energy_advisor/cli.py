@@ -1,10 +1,11 @@
-"""Command-line interface for the read-only energy advisor.
+"""Command-line interface for the energy advisor.
 
 ``energy-advisor analyze`` loads a YAML config, discovers one from the Home
 Assistant Energy Dashboard, or uses the built-in demo home, then runs the
 deterministic engine and optionally asks the language-model advisor to
 explain the result. ``energy-advisor discover`` prints that mapped YAML.
-``energy-advisor serve`` starts the local read-only web UI.
+``energy-advisor serve`` starts the local web UI, which can apply approved
+automations.
 Secrets stay in the environment. Expected user errors print a short message
 on stderr and never dump a traceback or a token.
 """
@@ -121,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Return the ``energy-advisor`` argument parser."""
     parser = argparse.ArgumentParser(
         prog="energy-advisor",
-        description="Read-only Home Assistant energy advisor.",
+        description="Home Assistant energy advisor.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     analyze = subparsers.add_parser(
@@ -161,7 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve = subparsers.add_parser(
         "serve",
-        help="Start the local read-only web UI.",
+        help="Start the local web UI.",
     )
     serve.add_argument(
         "--host",
@@ -184,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--allow-automation-apply",
         action="store_true",
-        help="Let the policy mark proposals as needing approval. Nothing is applied yet.",
+        help="Allow approving proposed automations, which creates them in Home Assistant.",
     )
     serve.add_argument(
         "--protected-entity",

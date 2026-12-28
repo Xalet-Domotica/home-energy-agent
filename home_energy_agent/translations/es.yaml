@@ -40,7 +40,7 @@ configuration:
     description: Zona horaria IANA para las horas en vivo, por ejemplo Europe/Madrid.
   allow_automation_apply:
     name: Permitir aplicar automatizaciones
-    description: Reservado para la aprobación con un clic de una versión posterior. Esta versión no aplica nada, aunque esté activado.
+    description: Mostrar un botón Aprobar que crea en Home Assistant las automatizaciones propuestas. Cualquiera que pueda abrir el panel puede aprobar.
   protected_entities:
     name: Entidades protegidas
     description: "Patrones adicionales de ID de entidad que ninguna propuesta puede usar como destino, por ejemplo switch.*bomba*. Se suman a la lista integrada, que no se puede quitar. Use minúsculas y un punto; [...] no se admite, y un patrón no válido impide que el complemento arranque."

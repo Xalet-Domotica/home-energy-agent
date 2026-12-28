@@ -1,6 +1,6 @@
 # Xalet Energy
 
-This add-on runs the read-only energy advisor inside Home Assistant Ingress. It never calls Home Assistant services and never writes Energy Dashboard preferences.
+This add-on runs the Xalet Energy advisor inside Home Assistant Ingress. The report only reads. The add-on changes automations only when you press **Approve**, **Disable** or **Remove** (see [What the add-on writes](#what-the-add-on-writes)), and it never writes Energy Dashboard preferences.
 
 The engine computes kilowatt-hours and euros. An optional language model only explains that summary.
 
@@ -36,21 +36,21 @@ API keys stay masked. They are never written to the add-on log or returned by th
 
 ## Proposals
 
-After **Run / Refresh Analysis**, the **Proposals** panel shows read-only previews. The add-on never writes to Home Assistant, so nothing is created or changed until you do it yourself. Each card is one of two kinds:
+After **Run / Refresh Analysis**, the **Proposals** panel shows previews. An analysis creates and changes nothing in Home Assistant. Each card is one of two kinds:
 
 - **Manual**: something to check or do by hand. These come from the report findings (overnight baseload, EV charging cost, sensor or data gaps), plus one for a window that is open while the heating runs.
-- **Automation**: the same kind of preview with the YAML in a closed **Automation YAML** section. To use it, review it and copy it into your Home Assistant automations yourself.
+- **Automation**: the same kind of preview with the YAML in a closed **Automation YAML** section. To use it, review it, then either approve it on the card or copy the YAML into your Home Assistant automations yourself. Do not do both, or you get two copies.
 
 There are two automation templates:
 
 - **Night setback**: lowers a thermostat by 1 °C at 23:00 and restores the scanned setpoint at 07:00. It appears for each climate entity that is in `heat` mode and whose current and lowered setpoints are both within 16–28 °C. Fahrenheit setpoints fall outside that range. The scanned setpoint is whatever was set at analysis time, so check that it is your usual daytime value, especially after a run at night or while a schedule was active.
 - **EV off-peak charging**: starts and stops the charger switch around the cheapest hours. It appears only with a time-of-use tariff that has one continuous cheapest window, and exactly one EV charger switch that is available. Every switch that names a known charger in its id, name or registry names and is not an `outlet` counts, including pause, boost, lock or schedule switches, so a second one means no automation. A switch whose name was too long or partly redacted is treated as a possible second charger if its id or any of its names mentions a known charger. Switches named like `Cargador coche` or `Cargador VE` also count, but are never automated on that name alone. Switches whose id or name contains phone, laptop, smart plug or battery charger (also Android, toothbrush, solar charger and inverter charger) are not counted as chargers, even if they name a known one, unless the name was too long or partly redacted. Switches that are hidden, disabled, configuration or diagnostic, or dropped by the privacy filter (for example names with a location word) are not counted either. Chargers with other names or brands are not recognized, so check for a second charger yourself. The single switch is automated only if every other word in its id, name and registry names is a plain charging, car or place word in English or Spanish (or a number), its names hold only letters, numbers, spaces and `-_.:/'` (plus accent marks on letters), and no name is over 120 characters. So an emoji, symbol, bracket or other character in a charger's name blocks the automation. Such a character does not by itself make a switch count as a charger. The demo and auto-discovered homes use flat or sensor tariffs, so it needs a time-of-use YAML in `config_path`.
 
-While the language-model **Recommendations** panel is shown, cards based on report findings are hidden so they are not repeated. Cards based on your devices stay visible. The cards do not show any policy or safety result, and the YAML templates themselves do not check your existing schedules or automations for conflicts.
+While the language-model **Recommendations** panel is shown, cards based on report findings are hidden so they are not repeated. Cards based on your devices stay visible. Cards show the reasons from the policy and safety checks. The YAML templates themselves do not check your existing schedules or automations for conflicts.
 
 ## Policy and safety checks
 
-Each analysis also runs a policy check and safety checks on every proposal. The results are in the JSON that `/api/analyze` returns. **They are not shown on the cards yet**, so a card can show YAML for a proposal whose JSON result is `blocked`. This version applies nothing, whatever the results say.
+Each analysis also runs a policy check and safety checks on every proposal. The results are in the JSON that `/api/analyze` returns, and the cards show their reasons. **A card can still show YAML, with Copy YAML, for a proposal that is `blocked`**: it has no Approve button, but nothing stops you pasting it.
 
 The policy check (`policy.outcome`) says what the policy permits:
 
@@ -58,7 +58,7 @@ The policy check (`policy.outcome`) says what the policy permits:
 | --- | --- |
 | `read_only` | A manual proposal. |
 | `proposal_only` | An automation proposal while `allow_automation_apply` is off. |
-| `approval_required` | An automation proposal while `allow_automation_apply` is on. A later version would ask you to approve it. |
+| `approval_required` | An automation proposal while `allow_automation_apply` is on. You may approve it if the safety verdict is also `allowed`. |
 | `blocked` | It uses an action other than `climate.set_temperature`, `switch.turn_on` or `switch.turn_off`, it targets a protected entity, or the checks could not be run. |
 
 Protected entities are those whose id looks like a fridge, freezer, router, modem or frost-protection device, in English or Spanish (a fixed list of words, so check your own ids). The match is on the entity id only, so `switch.relay_2` named "Fridge" is not protected.
@@ -73,13 +73,91 @@ Each result is `pass`, `warn`, `fail` or `unknown`. The `verdict` is `blocked` i
 
 **`allowed` and `none_found` do not prove that a proposal is safe or free of conflicts.** `allowed` can include warnings. `none_found` misses automations that reach the entity through a device, area, label, group or script, and schedules stored in a thermostat. An entity reported as `not_in_inventory` may still exist in Home Assistant, because the privacy filter and the device classification leave entities out. In demo mode no search is made, and every target reads `none_found`.
 
+## Approve, reject, disable and remove
+
+Each automation card has its own buttons. **Approve** is offered only when `allow_automation_apply` is on, the policy outcome is `approval_required` and the safety verdict is `allowed` (`unverified` blocks). Reject, Disable and Remove work with the option off.
+
+**Anyone who can open the panel may approve.** The add-on does not check which Home Assistant user clicked, and the event log does not record it.
+
+| Button | What it does |
+| --- | --- |
+| Approve | After a confirmation, creates the automations shown on the card. |
+| Reject | Records that you do not want this version of the proposal. Home Assistant is not touched. You can still approve it later. |
+| Disable | Turns the applied automations off. Turn them on again in Home Assistant if you want. |
+| Remove | Deletes the automations. Ones that are already gone count as removed. |
+
+Before it writes anything, Approve reads the home again and repeats the policy and safety checks. It also checks that the automations on the card are the ones it would send, that their ids are free, and that Home Assistant answers a delete request. If an automation with one of those ids already exists, nothing is written and the card offers Remove. The card carries a SHA-256 digest of the ids and full configs, wording included. The digest has no key: it detects a difference between what was shown and what would be sent, and proves nothing about who approved. Changing the language changes the wording, so run the analysis again.
+
+Approve and Reject act on the latest analysis, which is kept in memory. After a restart or a new analysis, you may be asked to run it again. Disable and Remove need only the event log, and are also in the **Managed by Xalet Energy** list, which needs no analysis.
+
+### States
+
+| State | Meaning | Buttons |
+| --- | --- | --- |
+| `pending` | Nothing decided. | Approve, Reject |
+| `rejected` | Rejected, and the proposal has not changed since. | Approve |
+| `applying` | An approval is running now. | none |
+| `interrupted` | An approval was claimed but no outcome was logged, for example after a restart. It is never resumed or cleaned up on its own. | Remove |
+| `applied` | The automations were created. | Disable, Remove |
+| `disabled` | Turned off by Disable. | Remove |
+| `failed` | Applying failed and the cleanup was confirmed. | Approve, Reject |
+| `cleanup_needed` | Applying failed and something may still be in Home Assistant. | Remove |
+| `removed` | Removed. | Approve, Reject |
+
+The state comes from the event log, not from Home Assistant. If you turn off, edit or delete an automation in Home Assistant, the panel does not notice.
+
+### When applying fails
+
+The automations are written one at a time, the second one first (the restore or stop half), and each must appear in Home Assistant before the next is written. If something fails, the add-on tries to delete what it wrote and offers the YAML to copy. This cleanup is best effort: if it cannot be confirmed, the state is `cleanup_needed` and you should check Home Assistant.
+
+- If the first automation written loads turned off, Approve rolls back. If only the last one written loads off, it is kept and the panel says that one automation is off.
+- A setup whose `automations.yaml` is not the one Home Assistant's editor writes to is expected to fail this way, because the new automation never appears.
+
+### Rollback limits
+
+- Disable and Remove do not restore devices. A lowered thermostat setpoint stays lowered, and a running charger stays on.
+- Remove deletes the automations even if you have edited them in Home Assistant.
+- Home Assistant rewrites the whole `automations.yaml` when an automation is saved. From its source code, it may drop comments and add ids to entries without one.
+- A new `protected_entities` glob blocks new approvals. It does not disable or remove automations that are already applied.
+- If the event log **cannot be opened when the add-on starts**, there is no Disable or Remove. Delete the automations in Home Assistant. Their ids start with `xalet_energy_`.
+- If the log becomes unreadable later, the managed list is empty. Delete the automations in Home Assistant.
+
+These write paths have been tested only against a simulated Home Assistant, not a live instance.
+
+## What the add-on writes
+
+In Home Assistant, only automations whose config id is `xalet_energy_<16 hex>_<number>`:
+
+| Request | When |
+| --- | --- |
+| `POST /api/config/automation/config/{id}` | Approve. |
+| `DELETE /api/config/automation/config/{id}` | Remove, the cleanup after a failed Approve, and once before Approve on an unused id, to check that deleting works. |
+| `POST /api/services/automation/turn_off` | Disable, for the matching `automation.*` entity only. |
+
+To check these, it reads `GET /api/config/automation/config/{id}` for its own ids and `GET /api/states`. Outside Home Assistant, it writes its event log.
+
+## Who can reach the add-on
+
+The `/api/proposals` routes, which approve, reject, disable, remove and list the history, answer only the Ingress proxy (`172.30.32.2`) and the add-on itself over loopback. **The other routes are not restricted this way.** `/api/analyze`, `/api/ask`, `/api/ask/stream` and `/api/llm*` answer any client that can reach the port, including other containers on the add-on network.
+
 ## Event log
 
-The add-on records the proposals it has made in `/data/events.db`, a SQLite file in its private storage that survives restarts and updates. Demo mode records nothing. A proposal is recorded once for each version of what it would do, including manual and blocked proposals.
+The add-on records proposals and decisions in `/data/events.db`, a SQLite file in its private storage that survives restarts and updates. Demo mode records nothing. A proposal is recorded once for each version of what it would do, including manual and blocked proposals.
 
-Each row holds a sequence number, the proposal id, a version number, the event type (`proposal_created`), a hash of the proposal's content, the time in UTC, and two chain hashes. Proposal ids contain entity ids, which can include room names. No friendly names or YAML are stored, and the log is not sent to a language model.
+Each row holds a sequence number, the proposal id, a version number, the event type, a hash, the time in UTC, and two chain hashes. The hash is of the proposal's content for `proposal_created` and `proposal_rejected`, and the approval digest for the other types. Proposal ids contain entity ids, which can include room names. No friendly names or YAML are stored, and the log is not sent to a language model.
 
-The `events` field of the `/api/analyze` JSON reports `ok`, `disabled`, `unavailable` or `chain_broken`, and the number of rows added. The chain is checked once when the add-on starts. If it is broken, nothing more is recorded and the file is left as it is. The chain has no key: it finds accidental edits and missing rows, but not someone who rewrites the whole file or removes the last rows. A problem with the log never stops the report.
+| Event type | Meaning |
+| --- | --- |
+| `proposal_created` | The analysis made this proposal. |
+| `proposal_approved` | An approval started. |
+| `proposal_rejected` | Rejected. |
+| `automation_applied` | The automations were created. |
+| `automation_apply_failed` | Applying failed and nothing is left in Home Assistant. |
+| `automation_rollback_failed` | Applying failed and something may remain. |
+| `automation_disabled` | Disabled. |
+| `automation_removed` | Removed. |
+
+The **Audit history** section shows the newest 100 events. The `events` field of the `/api/analyze` JSON reports `ok`, `disabled`, `unavailable` or `chain_broken`, and the number of rows added. The hash chain is checked when the add-on starts, before each Approve and Reject, and when the history is loaded. **A broken chain blocks Approve and Reject only.** Disable and Remove still work from the managed list and are still logged. If the chain is broken at startup, new proposals are not recorded. The chain has no key: it finds accidental edits and missing rows, but not someone who rewrites the whole file or removes the last rows. A problem with the log never stops the report.
 
 ## Options
 
@@ -98,7 +176,8 @@ The `events` field of the `/api/analyze` JSON reports `ok`, `disabled`, `unavail
 | `timeout` | unset | LLM HTTP timeout in seconds. |
 | `language` | `en` | `en` or `es`. |
 | `timezone` | unset | IANA timezone for live hour buckets, for example `Europe/Madrid`. |
-| `allow_automation_apply` | `false` | Reserved for one-click approval in a later version. When on, automation proposals that pass the policy are marked `approval_required` instead of `proposal_only`. This version applies nothing either way. |
+| `allow_automation_apply` | `false` | Offer **Approve** on automation proposals that pass the policy and the safety checks. See [Approve, reject, disable and remove](#approve-reject-disable-and-remove). |
+| `protected_entities` | `[]` | Extra entity id globs that no proposal may target, such as `switch.*pump*`. They are added to the built-in list and cannot remove from it. Use lowercase with exactly one dot; `[...]` is not supported, and an invalid glob stops the add-on from starting. Applied automations are not affected. |
 
 Restart the add-on after saving options if you want those values to become the new startup defaults.
 
@@ -124,9 +203,9 @@ The filter cannot recognise everything. A person's name inside an entity id or a
 
 The inventory and the proposals are never sent to a language model. The proposals, including entity ids, names and YAML, are shown in your browser. If the entity registry or the states cannot be read, the registry is empty while there are states, or the scan takes more than 10 seconds longer than the analysis, nothing is inventoried and the panel says the home scan was unavailable. The report and the proposals based on findings still work.
 
-## Read-only guarantee
+## Reads
 
-The add-on never writes to Home Assistant. The report reads `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors and build the home inventory. With `config_path`, the inventory scan sends only `config/entity_registry/list` and reads `GET /api/states`. Outside demo mode, when there are automation proposals, a separate short WebSocket session sends `search/related` for each entity they would act on. Only automation ids are kept from the reply, and automation configurations are never read. Mutating commands are refused. The only thing the add-on writes for proposals is its own event log in `/data`. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
+The report reads `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. Discovery sends the read-only WebSocket commands `energy/get_prefs`, `config/entity_registry/list`, and `config/device_registry/list`, and may `GET /api/states` to confirm candidate sensors and build the home inventory. With `config_path`, the inventory scan sends only `config/entity_registry/list` and reads `GET /api/states`. Outside demo mode, when there are automation proposals, a separate short WebSocket session sends `search/related` for each entity they would act on, during analysis and again on Approve. Only automation ids are kept from the reply. An analysis never reads automation configurations; the action buttons read only those with Xalet Energy's own ids. `SUPERVISOR_TOKEN` and LLM API keys are stripped from logs and error messages.
 
 ## Help
 

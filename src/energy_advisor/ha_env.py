@@ -26,7 +26,7 @@ def env_value(name: str) -> str:
 
 
 def resolve_home_assistant_auth() -> tuple[str, str]:
-    """Return ``(base_url, token)`` for the read-only Home Assistant client.
+    """Return ``(base_url, token)`` for the Home Assistant clients.
 
     When both ``HA_URL`` and ``HA_TOKEN`` are set, those values are used
     unchanged. When neither is set and ``SUPERVISOR_TOKEN`` is present, the

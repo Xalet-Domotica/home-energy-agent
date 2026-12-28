@@ -1,4 +1,4 @@
-"""Read-only proposal contracts and their Home Assistant YAML rendering.
+"""Proposal contracts and their Home Assistant YAML rendering.
 
 A proposal is a preview for a person to read. Nothing here writes to Home
 Assistant, records a decision or calls a model. The automation models accept
