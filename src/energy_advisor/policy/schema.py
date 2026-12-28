@@ -7,7 +7,7 @@ more permissive policy.
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from importlib import resources
 from importlib.resources.abc import Traversable
 from typing import Annotated, Any, Literal
@@ -67,13 +67,26 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def load_default_policy(*, allow_automation_apply: bool = False) -> Policy:
+def load_default_policy(
+    *, allow_automation_apply: bool = False, extra_protected: Sequence[str] = ()
+) -> Policy:
     """Load the packaged policy.
 
     ``allow_automation_apply`` comes from the add-on option only; the YAML may not set it.
+    ``extra_protected`` globs are added to the packaged ones and can never remove one.
+    An invalid glob raises ``ValueError``.
     """
     source = resources.files("energy_advisor.policy").joinpath("default_policy.yaml")
-    return _load_policy(source, allow_automation_apply=allow_automation_apply)
+    policy = _load_policy(source, allow_automation_apply=allow_automation_apply)
+    # Validated again as a whole: ``model_copy`` alone would not check the user globs.
+    merged = Policy.model_validate(
+        {
+            **policy.model_dump(),
+            "protected_entities": (*policy.protected_entities, *extra_protected),
+        }
+    )
+    unique = tuple(dict.fromkeys(merged.protected_entities))
+    return merged.model_copy(update={"protected_entities": unique})
 
 
 def _load_policy(source: Traversable, *, allow_automation_apply: bool) -> Policy:

@@ -2296,3 +2296,15 @@ def test_analysis_sends_no_home_assistant_writes(
     commands = {message["type"] for message in sent}
     assert "search/related" in commands
     assert commands <= _READ_ONLY_COMMANDS | {"auth"}
+
+
+def test_protected_entities_setting_blocks_proposals() -> None:
+    settings = _demo_settings(protected_entities=("*.*",))
+
+    proposals = _analyze(_client(settings))["proposals"]
+
+    automations = [item for item in proposals if item["kind"] == "automation"]
+    assert automations
+    for item in automations:
+        assert item["policy"]["outcome"] == "blocked"
+        assert {reason["code"] for reason in item["policy"]["reasons"]} == {"entity_protected"}

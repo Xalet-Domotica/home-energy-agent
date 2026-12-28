@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from energy_advisor.cli import main
 from energy_advisor.engine.proposals import (
     AutomationAction,
     AutomationProposal,
@@ -304,3 +305,45 @@ def test_importing_policy_loads_no_ha_or_model_modules() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == ""
+
+
+def test_user_globs_are_added_to_defaults() -> None:
+    defaults = load_default_policy().protected_entities
+
+    policy = load_default_policy(
+        allow_automation_apply=True,
+        extra_protected=["switch.*pump*", "*.*fridge*", "switch.*pump*"],
+    )
+
+    assert policy.protected_entities == (*defaults, "switch.*pump*")
+    assert policy.allow_automation_apply is True
+    proposal = _proposal(("switch.turn_on", "switch.pool_pump"))
+    assert evaluate(proposal, policy) == PolicyDecision(
+        outcome="blocked",
+        reasons=(PolicyReason(code="entity_protected", subject="switch.pool_pump"),),
+    )
+
+
+def test_user_globs_cannot_remove_a_default() -> None:
+    defaults = load_default_policy().protected_entities
+
+    policy = load_default_policy(extra_protected=("switch.pool_pump",))
+
+    assert policy.protected_entities[: len(defaults)] == defaults
+    for pattern in defaults:
+        entity_id = pattern.replace("*.*", "switch.").replace("*", "")
+        proposal = _proposal(("switch.turn_on", entity_id))
+        assert evaluate(proposal, policy).outcome == "blocked", entity_id
+
+
+@pytest.mark.parametrize(
+    "glob",
+    ["", " ", "switch.Pump", "switch_pump", "*pump*", "switch.pump_[12]", "switch.pump\n"],
+)
+def test_invalid_glob_stops_startup(glob: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValidationError):
+        load_default_policy(extra_protected=(glob,))
+
+    # ``serve`` exits before it binds a port.
+    assert main(["serve", "--demo", f"--protected-entity={glob}"]) == 1
+    assert "protected_entities" in capsys.readouterr().err

@@ -212,6 +212,7 @@ class ServeSettings:
     allow_automation_apply: bool = False
     events_db: Path | None = None
     related_factory: RelatedReader | None = None  # tests
+    protected_entities: tuple[str, ...] = ()  # added to the packaged globs
 
 
 class RuntimeConfig(NamedTuple):
@@ -305,7 +306,10 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
     resolved = settings or ServeSettings(demo=True, no_llm=True)
     _validate_settings(resolved)
     # Not caught: without a policy the server must not start.
-    policy = load_default_policy(allow_automation_apply=resolved.allow_automation_apply)
+    policy = load_default_policy(
+        allow_automation_apply=resolved.allow_automation_apply,
+        extra_protected=resolved.protected_entities,
+    )
     event_store, event_status = _open_event_log(resolved.events_db)
     app = FastAPI(
         title="Xalet Energy",

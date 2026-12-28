@@ -35,7 +35,7 @@ The state comes from the last event that is not `proposal_created`.
 
 One commit per item.
 
-### 1. [ ] `protected_entities` option
+### 1. [x] `protected_entities` option
 
 Files: `policy/schema.py`, `addon.py`, `cli.py`, `web/app.py`, `home_energy_agent/config.yaml`, `translations/{en,es}.yaml`
 

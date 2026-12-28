@@ -41,3 +41,6 @@ configuration:
   allow_automation_apply:
     name: Allow applying automations
     description: Reserved for one-click approval in a later version. This version applies nothing, even when this is on.
+  protected_entities:
+    name: Protected entities
+    description: "Extra entity ID globs that no proposal may target, for example switch.*pump*. Added to the built-in list, which cannot be removed. Use lowercase with a dot; [...] is not supported, and an invalid glob stops the add-on from starting."

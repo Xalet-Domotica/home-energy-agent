@@ -187,6 +187,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Let the policy mark proposals as needing approval. Nothing is applied yet.",
     )
     serve.add_argument(
+        "--protected-entity",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help=(
+            "Entity id glob that no proposal may target, such as switch.*pump*. "
+            "Added to the built-in list. Repeat for more than one."
+        ),
+    )
+    serve.add_argument(
         "--events-db",
         type=Path,
         metavar="PATH",
@@ -229,6 +239,7 @@ def run_serve(args: argparse.Namespace) -> None:
         battery_soc_entity=args.battery_soc_entity,
         allow_automation_apply=bool(args.allow_automation_apply),
         events_db=args.events_db,
+        protected_entities=tuple(args.protected_entity),
     )
     run_server(settings, host=args.host, port=args.port)
 

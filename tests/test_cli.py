@@ -930,6 +930,8 @@ def test_serve_passes_apply_flag_and_events_db_to_settings(
                 "serve",
                 "--auto-discover",
                 "--allow-automation-apply",
+                "--protected-entity=switch.*pump*",
+                "--protected-entity=climate.nursery",
                 "--events-db",
                 str(events_db),
             ]
@@ -942,4 +944,6 @@ def test_serve_passes_apply_flag_and_events_db_to_settings(
     assert default.events_db is None
     assert default.related_factory is None
     assert custom.allow_automation_apply is True
+    assert default.protected_entities == ()
+    assert custom.protected_entities == ("switch.*pump*", "climate.nursery")
     assert custom.events_db == events_db

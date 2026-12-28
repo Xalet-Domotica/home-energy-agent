@@ -294,3 +294,41 @@ def test_root_dockerfile_still_defaults_to_standalone_cli() -> None:
     assert 'ENTRYPOINT ["energy-advisor"]' in dockerfile
     assert 'CMD ["analyze", "--demo", "--no-llm"]' in dockerfile
     assert main(["analyze", "--demo", "--no-llm", "--format", "json"]) == 0
+
+
+def test_missing_option_means_no_extra_globs(tmp_path: Path) -> None:
+    payload = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
+    assert payload["options"]["protected_entities"] == []
+    assert payload["schema"]["protected_entities"] == ["str"]
+
+    # An options.json written before the option existed.
+    for options in (
+        load_options(_write_options(tmp_path)),
+        load_options(_write_options(tmp_path, protected_entities=[])),
+    ):
+        argv = serve_argv(options)
+        assert not any(item.startswith("--protected-entity") for item in argv)
+        assert build_parser().parse_args(argv).protected_entity == []
+
+
+def test_protected_entities_reach_serve_argv(tmp_path: Path) -> None:
+    globs = ["switch.*pump*", "--demo", ""]
+    options = load_options(_write_options(tmp_path, protected_entities=globs))
+
+    argv = serve_argv(options)
+
+    assert [item for item in argv if item.startswith("--protected-entity")] == [
+        f"--protected-entity={glob}" for glob in globs
+    ]
+    args = build_parser().parse_args(argv)
+    assert args.protected_entity == globs
+    assert args.demo is False
+
+
+@pytest.mark.parametrize("value", [None, "switch.pump", {}, 1, [1], [None]])
+def test_non_list_protected_entities_is_rejected(tmp_path: Path, value: object) -> None:
+    path = _write_options(tmp_path, protected_entities=value)
+    with pytest.raises(AddonOptionsError, match="list of strings"):
+        load_options(path)
+    with pytest.raises(AddonOptionsError, match="list of strings"):
+        serve_argv({"protected_entities": value})
