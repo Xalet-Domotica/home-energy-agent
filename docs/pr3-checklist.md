@@ -133,7 +133,7 @@ Tests: `test_writer_refuses_foreign_ids`, `test_write_status_mapping` (200, 401,
 
 **Done when** all of it passes on `MockTransport`.
 
-### 5. [ ] Executor: approve and apply
+### 5. [x] Executor: approve and apply
 
 File: `gateway/executor.py`
 
@@ -169,7 +169,9 @@ Under one process-wide lock, in this order:
 5. `POST` in reverse order. After each, poll `find_automation` until `confirm_timeout`.
 6. Append `automation_applied`.
 
-- On any failure after step 4, `DELETE` every slot (best effort), including one whose `POST` timed out. Cleanup is confirmed only when `read_config` returns `None`. Then append `automation_apply_failed` or `automation_rollback_failed`.
+- On any failure after step 4, clean up (best effort): `DELETE` the slots first to last, confirming each with `read_config` returning `None`, and stop at the first that is not confirmed absent, so the safe half never goes while a risky one may remain.
+- A `POST` with an unknown outcome (timeout, lost connection, 502, 503, 504, or an unexpected exception) may still land. It always logs `automation_rollback_failed`, and its slot counts as absent only if the `DELETE` removed something.
+- Otherwise append `automation_apply_failed` when every slot is confirmed absent, else `automation_rollback_failed`.
 - `/api/analyze` can append `proposal_created` during an apply and take the version. Re-read and retry the outcome append when only such rows intervened.
 - If the outcome cannot be logged, return an error. The state reads `interrupted`.
 - If a new automation is `off`, return `enabled=False`.
@@ -192,6 +194,7 @@ def remove(self, proposal_id: str, *, expected_version: int) -> GatewayResult: .
 - Write to Home Assistant, confirm, then log. Remove is idempotent, so a crash before logging is fixed by clicking again.
 - Disable confirms every found automation reads `off`. If none is found, say so and offer Remove.
 - A Home Assistant failure appends nothing and leaves the state unchanged.
+- Remove deletes first to last and stops at the first slot that is not confirmed absent.
 
 Tests: `test_reject_writes_nothing_to_ha`, `test_disable_and_remove_work_without_a_snapshot`, `test_remove_after_manual_delete_succeeds`, `test_remove_cleans_an_interrupted_apply`, `test_partial_disable_is_not_logged_as_disabled`, `test_rollback_works_with_apply_flag_off`, `test_reapprove_after_remove`
 
