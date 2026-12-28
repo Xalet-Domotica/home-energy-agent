@@ -80,7 +80,7 @@ Tests: `test_digest_changes_with_alias_description_and_setpoint`, `test_digest_d
 
 **Done when** the YAML on the card parses to exactly the configs that would be sent.
 
-### 3. [ ] Event types and reads
+### 3. [x] Event types and reads
 
 Files: `events/models.py`, `events/store.py`
 

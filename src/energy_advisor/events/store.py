@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from energy_advisor.events.models import EventType, ProposalEvent
 
 _SCHEMA_VERSION = 1
@@ -113,7 +115,11 @@ class EventStore:
     def append(
         self, *, proposal_id: str, type: EventType, payload_hash: str, expected_version: int
     ) -> ProposalEvent:
-        """Add one event if the proposal is still at ``expected_version`` (0: no events)."""
+        """Add one event if the proposal is still at ``expected_version`` (0: no events).
+
+        ``payload_hash`` is the proposal's content hash for ``proposal_created`` and
+        ``proposal_rejected``, and the approval digest for every other type.
+        """
         with self._write() as connection:
             actual = _current_version(connection, proposal_id)
             if actual != expected_version:
@@ -140,6 +146,30 @@ class EventStore:
                 _insert(connection, proposal_id, version, "proposal_created", payload_hash)
                 added += 1
         return added
+
+    def events(self, proposal_id: str | None = None) -> tuple[ProposalEvent, ...]:
+        """Events in ``seq`` order, of one proposal or (``None``) of the whole log.
+
+        A row that is not a valid event, such as one with an unknown type, raises
+        :class:`EventStoreError`. The hash chain is not checked: see :meth:`verify_chain`.
+        """
+        where, parameters = "", ()
+        if proposal_id is not None:
+            where, parameters = " WHERE proposal_id = ?", (proposal_id,)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "SELECT seq, proposal_id, version, type, payload_hash, created_at,"
+                f" prev_hash, hash FROM events{where} ORDER BY seq",
+                parameters,
+            )
+            names = [column[0] for column in cursor.description]
+            try:
+                return tuple(
+                    ProposalEvent.model_validate(dict(zip(names, row, strict=True)), strict=True)
+                    for row in cursor
+                )
+            except ValidationError as error:
+                raise EventStoreError("the event log holds a row that is not an event") from error
 
     def verify_chain(self) -> int | None:
         """Return the first ``seq`` at which the log is broken, or ``None`` if intact.
