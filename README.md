@@ -12,7 +12,7 @@ Any LLM can chat about your home. Xalet Energy is an advisor that runs inside Ho
 
 - **Runs on its own:** scheduled analysis that notifies you only when something new or materially changed shows up (on-demand Analyze too). Scheduled runs are coming soon ([issue #5](https://github.com/Xalet-Domotica/home-energy-agent/issues/5)).
 - **Numbers you can trust:** kWh and euro figures use your own Energy Dashboard meters and tariff.
-- **Local and private by default:** works with local Ollama or no LLM at all. The home scan keeps only allowlisted domains (`automation`, `binary_sensor`, `climate`, `number`, `sensor`, `switch`, `water_heater`), so only those domains are used for proposals; `person`, `device_tracker`, `camera` and `calendar` domains are never sent. The inventory itself is never sent to a language model. A personal name inside an allowed entity id or friendly name can still get through.
+- **Local and private by default:** works with local Ollama or no LLM at all. The home scan keeps only allowlisted domains (`automation`, `binary_sensor`, `climate`, `number`, `sensor`, `switch`, `water_heater`) for proposals; `person`, `device_tracker`, `camera` and `calendar` domains are never sent. The inventory itself is never sent to a language model. See [Home inventory](home_energy_agent/DOCS.md#home-inventory) for what the filter drops and what can still get through.
 - **Closes the loop safely:** proposes automations you approve with one click after you turn on `allow_automation_apply`, checked by policy and constraints, with rollback.
 
 ## Install the Home Assistant add-on
