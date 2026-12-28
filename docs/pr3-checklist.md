@@ -267,7 +267,7 @@ Tests: `test_routes_require_json_post`, `test_demo_rejects_all_actions`, `test_a
 
 **Done when** two simultaneous approve requests give one 200, one 409 and one set of POSTs.
 
-### 10. [ ] Audit history route
+### 10. [x] Audit history route
 
 File: `web/app.py`
 

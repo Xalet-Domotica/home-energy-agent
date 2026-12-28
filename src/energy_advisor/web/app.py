@@ -120,6 +120,10 @@ _HA_FAILURE_CODES = frozenset(
     {"ha_unavailable", "rollback_unavailable", "disable_failed", "remove_failed"}
 )
 _FAILED_APPLY_CODES = frozenset({"apply_failed", "rollback_failed", "loaded_disabled"})
+# The history lists these as managed: something may be in Home Assistant.
+_MANAGED_STATES = frozenset({"applied", "disabled", "interrupted", "cleanup_needed"})
+_HISTORY_EVENTS = 100
+_SHORT_HASH_CHARS = 12
 _REFUSAL_MESSAGES: dict[str, str] = {
     "analysis_required": "run the analysis again",
     "apply_disabled": "applying automations is turned off",
@@ -790,6 +794,11 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             lambda: act(proposal_id, expected_version=body.expected_version)
         )
 
+    @app.get("/api/proposals/history")
+    async def proposal_history() -> dict[str, Any]:
+        """What Xalet Energy manages and the latest events. Needs no analysis."""
+        return await asyncio.to_thread(_history, event_store, gateway, event_status)
+
     @app.post("/api/proposals/{proposal_id}/approve")
     async def approve_proposal(proposal_id: str, request: Request) -> Response:
         body = await _action_body(request, ApproveRequest, resolved)
@@ -1193,6 +1202,70 @@ def _approval(
     except Exception as exc:
         _LOGGER.warning("approval data unavailable: %s", type(exc).__name__)
         return None
+
+
+def _history(
+    store: EventStore | None, gateway: ActionGateway | None, status: EventStatus
+) -> dict[str, Any]:
+    """The history payload, from the log alone. Ids, times and hashes only.
+
+    A broken hash chain is reported in ``status`` and hides nothing that can still be
+    read, so that disable and remove stay reachable. Both lists are empty without a
+    readable log.
+    """
+    if store is None or gateway is None:
+        return {"status": status, "managed": [], "events": []}
+    try:
+        # The chain may have broken since startup.
+        if status == "ok" and store.verify_chain() is not None:
+            status = "chain_broken"
+        events = store.events()
+        managed = _managed(events, store, gateway)
+    except EventStoreError as error:
+        _LOGGER.warning("event history unavailable: %s", type(error).__name__)
+        return {"status": "unavailable", "managed": [], "events": []}
+    return {
+        "status": status,
+        "managed": managed,
+        "events": [
+            {
+                "time": item.created_at,
+                "type": item.type,
+                "proposal_id": item.proposal_id,
+                "hash": item.payload_hash[:_SHORT_HASH_CHARS],
+            }
+            for item in reversed(events[-_HISTORY_EVENTS:])
+        ],
+    }
+
+
+def _managed(
+    events: Sequence[ProposalEvent], store: EventStore, gateway: ActionGateway
+) -> list[dict[str, Any]]:
+    """Every managed proposal in the whole log, the most recently changed first."""
+    by_proposal: dict[str, list[ProposalEvent]] = {}
+    for event in reversed(events):
+        by_proposal.setdefault(event.proposal_id, []).append(event)
+    managed: list[dict[str, Any]] = []
+    for proposal_id, newest_first in by_proposal.items():
+        own: Sequence[ProposalEvent] = newest_first[::-1]
+        state = proposal_state(own, payload_hash=None, in_flight=False)
+        if state == "interrupted":
+            # It may be applying now, or have finished since the log was read.
+            busy = gateway.in_flight(proposal_id)
+            own = store.events(proposal_id)
+            busy = gateway.in_flight(proposal_id) or busy
+            state = proposal_state(own, payload_hash=None, in_flight=busy)
+        if state in _MANAGED_STATES:
+            managed.append(
+                {
+                    "proposal_id": proposal_id,
+                    "state": state,
+                    "version": own[-1].version,
+                    "actions": list(allowed_actions(state)),
+                }
+            )
+    return managed
 
 
 def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:

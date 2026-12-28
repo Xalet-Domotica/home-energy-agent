@@ -2462,8 +2462,10 @@ def test_other_container_cannot_reach_proposal_routes(path: str) -> None:
         assert outsider.request(method, path).status_code == 403
     for peer in (_SUPERVISOR, f"::ffff:{_SUPERVISOR}"):
         allowed = _peer_client(app, peer, "homeassistant.local:8123")
-        # Past the guard, the action route asks for JSON; the other paths do not exist.
-        assert allowed.post(path).status_code == (415 if path.endswith("/approve") else 404)
+        # Past the guard, an action route asks for JSON, the history only takes GET and
+        # the other paths do not exist.
+        expected = 415 if path.endswith("/approve") else 405 if path.endswith("/history") else 404
+        assert allowed.post(path).status_code == expected
     # An unparsable peer is refused too.
     assert _peer_client(app, "testclient").get(path).status_code == 403
 

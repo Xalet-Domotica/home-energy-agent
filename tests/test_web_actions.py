@@ -22,7 +22,7 @@ from energy_advisor.demo_data import (
     demo_related_automations,
 )
 from energy_advisor.discovery import DiscoveryResult
-from energy_advisor.events import EventStore
+from energy_advisor.events import EventStore, EventType
 from energy_advisor.gateway.digest import config_ids
 from energy_advisor.gateway.executor import ActionGateway
 from energy_advisor.inventory.models import HomeInventory
@@ -428,3 +428,146 @@ def test_unlogged_apply_is_an_error(
 
     assert _outcome(response) == (503, "outcome_not_logged")
     assert response.json()["state"] == "interrupted"
+
+
+_HISTORY = "/api/proposals/history"
+
+
+def _log(tmp_path: Path, proposal_id: str, *types: EventType) -> None:
+    store = EventStore(tmp_path / "events.db")
+    for type_ in types:
+        store.append(
+            proposal_id=proposal_id,
+            type=type_,
+            payload_hash="a" * 64,
+            expected_version=len(store.events(proposal_id)),
+        )
+
+
+def test_history_lists_managed_after_restart(tmp_path: Path, home: FakeHome) -> None:
+    first = _client(create_app(_settings(tmp_path)))
+    card = _analyze(first)
+    assert _post(first, card, "approve").status_code == 200
+
+    client = _client(create_app(_settings(tmp_path)))
+    history = client.get(_HISTORY).json()
+
+    assert history["status"] == "ok"
+    [entry] = history["managed"]
+    assert entry == {
+        "proposal_id": card["id"],
+        "state": "applied",
+        "version": 3,
+        "actions": ["disable", "remove"],
+    }
+    newest = history["events"][0]
+    assert set(newest) == {"time", "type", "proposal_id", "hash"}
+    assert newest["type"] == "automation_applied"
+    assert newest["hash"] == card["approval"]["digest"][:12]
+
+    # No card and no analysis: the history alone is enough to remove it.
+    removed = client.post(
+        _url(entry["proposal_id"], "remove"), json={"expected_version": entry["version"]}
+    )
+    assert removed.status_code == 200
+    assert not home.configs
+    assert client.get(_HISTORY).json()["managed"] == []
+
+
+def test_history_lists_only_managed_states(tmp_path: Path, home: FakeHome) -> None:
+    approved: EventType = "proposal_approved"
+    _log(tmp_path, "pending", "proposal_created")
+    _log(tmp_path, "rejected", "proposal_rejected")
+    _log(tmp_path, "failed", approved, "automation_apply_failed")
+    _log(tmp_path, "removed", approved, "automation_applied", "automation_removed")
+    _log(tmp_path, "applied", approved, "automation_applied")
+    _log(tmp_path, "disabled", approved, "automation_applied", "automation_disabled")
+    _log(tmp_path, "interrupted", approved, "proposal_created")
+    _log(tmp_path, "cleanup_needed", approved, "automation_rollback_failed")
+
+    managed = _client(create_app(_settings(tmp_path))).get(_HISTORY).json()["managed"]
+
+    assert [(item["proposal_id"], item["version"], item["actions"]) for item in managed] == [
+        ("cleanup_needed", 2, ["remove"]),
+        ("interrupted", 2, ["remove"]),
+        ("disabled", 3, ["remove"]),
+        ("applied", 2, ["disable", "remove"]),
+    ]
+    assert all(item["state"] == item["proposal_id"] for item in managed)
+    assert home.requests == []
+
+
+def test_history_omits_an_apply_in_flight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: FakeHome
+) -> None:
+    _log(tmp_path, "busy", "proposal_approved")
+    monkeypatch.setattr(ActionGateway, "in_flight", lambda _self, _id: True)
+
+    history = _client(create_app(_settings(tmp_path))).get(_HISTORY).json()
+
+    assert history["managed"] == []
+    assert [item["type"] for item in history["events"]] == ["proposal_approved"]
+
+
+def test_managed_is_not_cut_by_the_event_limit(tmp_path: Path, home: FakeHome) -> None:
+    _log(tmp_path, "old", "proposal_approved", "automation_applied")
+    EventStore(tmp_path / "events.db").record_created((f"p{i}", "b" * 64) for i in range(150))
+
+    history = _client(create_app(_settings(tmp_path))).get(_HISTORY).json()
+
+    assert [item["proposal_id"] for item in history["managed"]] == ["old"]
+    assert [item["proposal_id"] for item in history["events"]] == [
+        f"p{i}" for i in range(149, 49, -1)
+    ]
+
+
+def test_history_has_no_names_or_yaml(tmp_path: Path, home: FakeHome) -> None:
+    client = _client(create_app(_settings(tmp_path)))
+    card = _analyze(client)
+    assert _post(client, card, "approve").status_code == 200
+
+    text = client.get(_HISTORY).text
+
+    names = [item.friendly_name for item in demo_home_inventory().entities if item.friendly_name]
+    aliases = [str(config["alias"]) for config in home.configs.values()]
+    assert names and aliases
+    for private in (*names, *aliases, "alias", "yaml", "description", card["approval"]["digest"]):
+        assert private not in text
+
+
+@pytest.mark.parametrize("while_running", [False, True])
+def test_history_reports_unusable_log(
+    tmp_path: Path, home: FakeHome, while_running: bool
+) -> None:
+    client = _client(create_app(_settings(tmp_path)))
+    card = _analyze(client)
+    assert _post(client, card, "approve").status_code == 200
+    _break_chain(tmp_path / "events.db")
+    if not while_running:
+        client = _client(create_app(_settings(tmp_path)))
+
+    history = client.get(_HISTORY).json()
+
+    assert history["status"] == "chain_broken"
+    [entry] = history["managed"]
+    assert (entry["version"], entry["actions"]) == (3, ["disable", "remove"])
+    assert history["events"][0]["type"] == "automation_applied"
+    for action, version in (("disable", 3), ("remove", 4)):
+        url = _url(card["id"], action)
+        assert client.post(url, json={"expected_version": version}).status_code == 200
+    assert not home.configs
+
+
+def test_history_without_a_readable_log(tmp_path: Path, home: FakeHome) -> None:
+    empty = {"managed": [], "events": []}
+    for app, status in (
+        (create_app(_settings(tmp_path, events_db=None)), "disabled"),
+        (create_app(ServeSettings(demo=True, no_llm=True)), "disabled"),
+        (create_app(_settings(tmp_path, events_db=tmp_path / "no" / "events.db")), "unavailable"),
+    ):
+        response = _client(app).get(_HISTORY)
+        assert (response.status_code, response.json()) == (200, {"status": status, **empty})
+
+    client = _client(create_app(_settings(tmp_path)))
+    (tmp_path / "events.db").unlink()
+    assert client.get(_HISTORY).json() == {"status": "unavailable", **empty}
