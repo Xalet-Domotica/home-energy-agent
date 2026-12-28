@@ -7,12 +7,14 @@ import gc
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import threading
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, get_args
 
 import httpx
 import pydantic_ai.models as pydantic_models
@@ -27,6 +29,7 @@ from energy_advisor.agent.deps import AdvisorDeps
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.cli import build_parser, main
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
+from energy_advisor.constraints.engine import ConstraintResult
 from energy_advisor.demo_data import (
     DemoDataSource,
     demo_advisor_config,
@@ -46,9 +49,11 @@ from energy_advisor.engine.proposals import (
 )
 from energy_advisor.events import EventStore, EventStoreError, EventType
 from energy_advisor.gateway.digest import approval_digest, planned_writes
+from energy_advisor.gateway.executor import ProposalState, allowed_actions
 from energy_advisor.ha_client import HomeAssistantClient
 from energy_advisor.inventory.models import HomeInventory
 from energy_advisor.inventory.transport import _READ_ONLY_COMMANDS
+from energy_advisor.policy import PolicyReason
 from energy_advisor.web.app import (
     ServeSettings,
     _read_related,
@@ -1550,12 +1555,15 @@ def test_analysis_error_does_not_wait_for_or_report_the_scan(
     assert released_by_close == [True]
 
 
-def test_proposals_have_no_route_and_no_approval_controls() -> None:
+def test_ui_still_uses_no_inner_html() -> None:
     app = create_app(_demo_settings())
     assert _peer_client(app, "127.0.0.1").get("/api/proposals").status_code == 404
-    html = INDEX_HTML.read_text(encoding="utf-8").lower()
-    for word in ("approve", "aprobar", "/api/proposals", "innerhtml"):
-        assert word not in html
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for word in ("innerhtml", "outerhtml", "insertadjacenthtml", "document.write"):
+        assert word not in html.lower()
+    # Ids are encoded, and URLs stay relative so that Ingress keeps working.
+    assert '"./api/proposals/" + encodeURIComponent(id) + "/" + action' in html
+    assert 'fetch("/' not in html
 
 
 def test_proposals_ui_strings_exist_in_both_languages() -> None:
@@ -1576,75 +1584,39 @@ def test_proposals_ui_strings_exist_in_both_languages() -> None:
         assert f"\n        {key}: " in english
         assert f"\n        {key}: " in spanish
     assert html.index('id="recs-panel"') < html.index('id="proposals-panel"')
-    assert "nothing has been changed in Home Assistant" in english.replace("Nothing", "nothing")
+    assert "Nothing is written to Home Assistant unless you approve" in english
+    assert "not both" in english
 
 
 def test_proposal_cards_render_and_hide_finding_duplicates() -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required to execute the Ingress UI helpers")
-    helpers = _ui_helper_source(
-        "setText",
-        "clearNode",
-        "formatNumber",
-        "textNode",
-        "visibleProposals",
-        "proposalCard",
-        "renderProposals",
-    )
-    program = (
-        """
-function makeNode(tag) {
-  return {
-    tag: tag, className: "", textContent: "", children: [],
-    appendChild(child) { this.children.push(child); },
-    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
-    get firstChild() { return this.children[0]; }
-  };
-}
-const document = { createElement: makeNode };
-const hidden = new Set();
-const els = {
-  proposals: makeNode("div"),
-  proposalsPanel: { classList: {
-    add(name) { hidden.add(name); },
-    remove(name) { hidden.delete(name); }
-  } }
-};
-function t(key) { return key; }
-"""
-        + helpers
-        + """
-function dump(node) {
-  return {
-    tag: node.tag, text: node.textContent, open: node.open === true,
-    children: node.children.map(dump)
-  };
-}
-function render(payload) {
+    finding = {
+        "id": "f", "kind": "manual", "source": "finding", "title": "F", "summary": "s",
+        "steps": ["a"], "impact_eur": 1.5, "impact_kind": "extra_cost", "yaml": None,
+    }
+    inventory = {
+        "id": "i", "kind": "automation", "source": "inventory", "title": "<img>",
+        "summary": "s", "steps": [], "impact_eur": None, "impact_kind": None, "yaml": "- alias: x",
+    }
+    base = {"proposals": [finding, inventory], "inventory": {"status": "scanned"}}
+    result = _run_ui(
+        f"""
+function render(payload) {{
   renderProposals(payload);
-  return { hidden: hidden.has("hidden"), nodes: els.proposals.children.map(dump) };
-}
-const finding = {
-  kind: "manual", source: "finding", title: "F", summary: "s", steps: ["a"],
-  impact_eur: 1.5, impact_kind: "extra_cost", yaml: null
-};
-const inventory = {
-  kind: "automation", source: "inventory", title: "<img>", summary: "s", steps: [],
-  impact_eur: null, impact_kind: null, yaml: "- alias: x"
-};
-const base = { proposals: [finding, inventory], inventory: { status: "scanned" } };
-console.log(JSON.stringify({
-  noReport: render(Object.assign({ report: null }, base)),
-  noRecs: render(Object.assign({ report: { recommendations: [] } }, base)),
-  recs: render(Object.assign({ report: { recommendations: [{}] } }, base)),
-  unavailable: render({ proposals: [], inventory: { status: "unavailable" } }),
-  missing: render({})
-}));
+  return {{
+    hidden: els.proposalsPanel.classList.contains("hidden"),
+    nodes: els.proposals.children.map(dump)
+  }};
+}}
+const base = {json.dumps(base)};
+return {{
+  noReport: render(Object.assign({{ report: null }}, base)),
+  noRecs: render(Object.assign({{ report: {{ recommendations: [] }} }}, base)),
+  recs: render(Object.assign({{ report: {{ recommendations: [{{}}] }} }}, base)),
+  unavailable: render({{ proposals: [], inventory: {{ status: "unavailable" }} }}),
+  missing: render({{}})
+}};
 """
     )
-    completed = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
-    result = json.loads(completed.stdout)
 
     def titles(view: dict) -> list[str]:
         return [card["children"][0]["children"][0]["text"] for card in view["nodes"]]
@@ -1653,23 +1625,407 @@ console.log(JSON.stringify({
     assert titles(result["noRecs"]) == ["F", "<img>"]
     assert titles(result["recs"]) == ["<img>"]
     manual, automation = result["noReport"]["nodes"]
-    assert manual["children"][0]["children"][1]["text"] == "kindManual"
-    assert manual["children"][-1]["text"] == "impactExtraCost: 1.50 EUR"
-    assert automation["children"][0]["children"][1]["text"] == "kindAutomation"
-    assert [child["tag"] for child in automation["children"]] == ["div", "p", "details"]
-    details = automation["children"][-1]
+    assert manual["children"][0]["children"][1]["text"] == "Manual"
+    assert manual["children"][-1]["text"] == "Extra cost: 1.50 EUR"
+    assert automation["children"][0]["children"][1]["text"] == "Automation"
+    details = automation["children"][2]
+    assert details["tag"] == "details"
     assert details["open"] is False
-    assert details["children"][1] == {
-        "tag": "pre",
-        "text": "- alias: x",
-        "open": False,
-        "children": [],
-    }
+    assert details["children"][1]["text"] == "- alias: x"
+    assert _buttons(automation) == ["Copy YAML"]
     assert [node["text"] for node in result["unavailable"]["nodes"]] == [
-        "scanUnavailable",
-        "proposalsEmpty",
+        "The home scan was unavailable, so no device-based proposals could be prepared.",
+        "No additional proposals.",
     ]
     assert result["missing"] == {"hidden": True, "nodes": []}
+
+
+# Enough of a browser to run the whole page script. ``server`` answers ``fetch``.
+_FAKE_BROWSER = """
+function makeNode(tag) {
+  const classes = new Set();
+  return {
+    tag: tag, textContent: "", value: "", children: [], listeners: {}, open: false,
+    disabled: false,
+    get className() { return Array.from(classes).join(" "); },
+    set className(value) {
+      classes.clear();
+      String(value).split(" ").filter(Boolean).forEach(function (name) { classes.add(name); });
+    },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+      toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }
+    },
+    appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+    get firstChild() { return this.children[0]; },
+    addEventListener(name, listener) { this.listeners[name] = listener; },
+    setAttribute() {},
+    querySelectorAll() { return []; },
+    select() {}
+  };
+}
+const nodes = {};
+const document = {
+  documentElement: {},
+  body: makeNode("body"),
+  createElement: makeNode,
+  createTextNode(value) { const node = makeNode("#text"); node.textContent = value; return node; },
+  createRange() { return { selectNodeContents(node) { this.node = node; } }; },
+  execCommand() { return false; },
+  getElementById(id) {
+    if (!nodes[id]) {
+      nodes[id] = makeNode(id);
+      nodes[id].options = [{}, {}, {}, {}];
+    }
+    return nodes[id];
+  }
+};
+const selected = [];
+const confirms = [];
+const window = {
+  confirm(message) { confirms.push(message); return true; },
+  getSelection() {
+    return { removeAllRanges() {}, addRange(range) { selected.push(range.node.textContent); } };
+  }
+};
+const requests = [];
+const server = { history: { status: "ok", managed: [], events: [] }, actions: [] };
+async function fetch(url, options) {
+  requests.push({ url: url, body: options && options.body ? JSON.parse(options.body) : null });
+  let answer = { status: 200, body: {} };
+  if (url === "./api/proposals/history") answer.body = server.history;
+  else if (url.indexOf("./api/proposals/") === 0) answer = server.actions.shift();
+  return {
+    status: answer.status,
+    ok: answer.status < 400,
+    headers: { get() { return "application/json"; } },
+    async json() { return answer.body; }
+  };
+}
+function settle() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+function dump(node) {
+  return {
+    tag: node.tag, text: node.textContent, open: node.open === true,
+    cls: node.className, disabled: node.disabled === true, children: node.children.map(dump)
+  };
+}
+function find(node, text) {
+  if (node.tag === "button" && node.textContent === text) return node;
+  for (const child of node.children) {
+    const found = find(child, text);
+    if (found) return found;
+  }
+  return null;
+}
+async function click(node, text) {
+  find(node, text).listeners.click();
+  for (let turn = 0; turn < 5; turn += 1) await settle();
+}
+"""
+
+
+def _run_ui(scenario: str) -> Any:
+    """Run the page script in Node, then ``scenario``, and return what it returns."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the Ingress UI")
+    script = INDEX_HTML.read_text(encoding="utf-8").split("<script>")[1].split("</script>")[0]
+    program = (
+        _FAKE_BROWSER
+        + script
+        + "\n(async function () {\nawait settle();\n"
+        + scenario
+        + "\n})().then(function (result) { console.log(JSON.stringify(result)); });\n"
+    )
+    completed = subprocess.run(
+        [node], input=program, check=True, capture_output=True, text=True, encoding="utf-8"
+    )
+    return json.loads(completed.stdout)
+
+
+def _buttons(tree: dict) -> list[str]:
+    own = [tree["text"]] if tree["tag"] == "button" else []
+    return own + [name for child in tree["children"] for name in _buttons(child)]
+
+
+def _texts(tree: dict) -> str:
+    return "\n".join([tree["text"], *(_texts(child) for child in tree["children"])])
+
+
+_DIGEST = "a" * 64
+
+
+def _ui_item(approval: dict | None, **extra: object) -> dict:
+    lower = {"action": "climate.set_temperature", "entity_id": "climate.x", "temperature": 20.0}
+    return {
+        "id": "night:climate.x/1",
+        "kind": "automation",
+        "source": "inventory",
+        "title": "Night setback",
+        "summary": "s",
+        "yaml": "- alias: x",
+        "approval": approval,
+        "automations": [
+            {"alias": "Lower", "triggers": [{"at": "23:00:00"}], "actions": [lower]},
+            {
+                "alias": "Restore",
+                "triggers": [{"at": "06:30:00"}],
+                "actions": [{**lower, "temperature": 21.0}],
+            },
+        ],
+        **extra,
+    }
+
+
+def _approval_for(state: str, actions: list[str], version: int = 1) -> dict:
+    return {"digest": _DIGEST, "version": version, "state": state, "actions": actions}
+
+
+def _card_scenario(item: dict, rest: str) -> str:
+    return f"""
+state.snapshot = {{ proposals: [{json.dumps(item)}] }};
+renderActions();
+const card = function () {{ return els.proposals.children[0]; }};
+{rest}
+"""
+
+
+@pytest.mark.parametrize("state", get_args(ProposalState))
+def test_card_buttons_follow_actions(state: ProposalState) -> None:
+    actions = list(allowed_actions(state))
+    item = _ui_item(_approval_for(state, actions))
+    result = _run_ui(_card_scenario(item, "return dump(card());"))
+    assert _buttons(result) == [name.capitalize() for name in actions] + ["Copy YAML"]
+
+
+def test_card_without_approval_offers_only_copy_and_shows_reasons() -> None:
+    item = _ui_item(
+        None,
+        policy={"reasons": [{"code": "entity_protected", "subject": "climate.x"}]},
+        constraints={
+            "results": [
+                {"status": "pass", "code": "ok", "entity_id": "climate.x"},
+                {
+                    "status": "warn",
+                    "code": "related_automations",
+                    "entity_id": "climate.x",
+                    "related": ["automation.old"],
+                    "related_total": 2,
+                },
+            ]
+        },
+    )
+    result = _run_ui(_card_scenario(item, "return dump(card());"))
+    assert _buttons(result) == ["Copy YAML"]
+    assert "Protected entity: climate.x" in _texts(result)
+    assert "climate.x (2): automation.old" in _texts(result)
+
+
+def test_approve_confirms_both_setpoints_and_disables_buttons_while_running() -> None:
+    item = _ui_item(_approval_for("pending", ["approve", "reject"]))
+    result = _run_ui(
+        _card_scenario(
+            item,
+            """
+server.actions.push({ status: 200, body: { code: "applied", version: 3, enabled: true } });
+find(card(), "Approve").listeners.click();
+const during = dump(card());
+for (let turn = 0; turn < 5; turn += 1) await settle();
+const posts = requests.filter(function (r) { return r.url.indexOf("/approve") > 0; });
+return { confirms: confirms, posts: posts, during: during, after: dump(card()) };
+""",
+        )
+    )
+    (message,) = result["confirms"]
+    assert "automations.yaml" in message and "comments" in message
+    assert "20 °C" in message and "21 °C" in message
+    assert result["posts"] == [
+        {
+            "url": "./api/proposals/night%3Aclimate.x%2F1/approve",
+            "body": {"expected_version": 1, "digest": _DIGEST},
+        }
+    ]
+    assert all(node["disabled"] for node in _nodes(result["during"], "Approve", "Reject"))
+    assert not any(node["disabled"] for node in _nodes(result["during"], "Copy YAML"))
+    assert "were created" in _texts(result["after"])
+
+
+def _nodes(tree: dict, *names: str) -> list[dict]:
+    own = [tree] if tree["tag"] == "button" and tree["text"] in names else []
+    return own + [node for child in tree["children"] for node in _nodes(child, *names)]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected", "highlight", "remove_version"),
+    [
+        (409, "stale_version", "Run a new analysis", False, None),
+        (409, "automation_exists", "already exist", False, 1),
+        (502, "apply_failed", "cleaned up", True, None),
+        (502, "loaded_disabled", "loaded turned off", True, None),
+        (502, "rollback_failed", "Automations may be running", True, None),
+        (502, "ha_unavailable", "Nothing was created", True, None),
+        (503, "outcome_not_logged", "Automations may be running", True, 2),
+        (503, "log_broken", "integrity check", False, None),
+    ],
+)
+def test_approve_failures_are_explained(
+    status: int, code: str, expected: str, highlight: bool, remove_version: int | None
+) -> None:
+    item = _ui_item(_approval_for("pending", ["approve", "reject"]))
+    answer = {"status": status, "body": {"code": code, "version": 2}}
+    result = _run_ui(
+        _card_scenario(
+            item,
+            f"""
+server.actions.push({json.dumps(answer)});
+await click(card(), "Approve");
+const after = dump(card());
+let sent = null;
+if (find(card(), "Remove")) {{
+  server.actions.push({{ status: 200, body: {{ code: "removed", version: 3 }} }});
+  await click(card(), "Remove");
+  sent = requests.filter(function (r) {{ return r.url.indexOf("/remove") > 0; }})[0].body;
+}}
+return {{ after: after, sent: sent }};
+""",
+        )
+    )
+    assert expected in _texts(result["after"])
+    (copy,) = _nodes(result["after"], "Copy YAML")
+    assert ("highlight" in copy["cls"]) is highlight
+    assert result["sent"] == (
+        None if remove_version is None else {"expected_version": remove_version}
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "code", "status", "expected"),
+    [
+        ("disable", "disabled", 200, "not restored"),
+        ("remove", "removed", 200, "not restored"),
+        ("remove", "outcome_not_logged", 200, "could not record it"),
+        ("disable", "automation_not_found", 409, "none of these automations"),
+        ("remove", "remove_failed", 502, "may still be running"),
+    ],
+)
+def test_rollback_answers_are_explained(
+    action: str, code: str, status: int, expected: str
+) -> None:
+    entry = {
+        "proposal_id": "p", "state": "applied", "version": 4, "actions": ["disable", "remove"]
+    }
+    history = {"status": "ok", "managed": [entry], "events": []}
+    answer = {"status": status, "body": {"code": code, "version": 5}}
+    result = _run_ui(
+        f"""
+server.history = {json.dumps(history)};
+await loadHistory();
+server.actions.push({json.dumps(answer)});
+await click(els.managed, "{action.capitalize()}");
+return dump(els.actionStatus);
+"""
+    )
+    assert expected in _texts(result)
+    assert _buttons(result) == (["Remove"] if code == "automation_not_found" else [])
+
+
+def test_managed_list_renders_without_a_snapshot() -> None:
+    history = {
+        "status": "chain_broken",
+        "managed": [
+            {"proposal_id": "p", "state": "interrupted", "version": 2, "actions": ["remove"]}
+        ],
+        "events": [
+            {"time": "t1", "type": "proposal_approved", "proposal_id": "p", "hash": "abc"}
+        ],
+    }
+    result = _run_ui(
+        f"""
+server.history = {json.dumps(history)};
+await loadHistory();
+return {{
+  snapshot: state.snapshot,
+  loaded: requests.map(function (r) {{ return r.url; }}),
+  hidden: els.managedPanel.classList.contains("hidden"),
+  managed: dump(els.managed),
+  history: dump(els.history)
+}};
+"""
+    )
+    assert result["snapshot"] is None
+    assert "./api/proposals/history" in result["loaded"]  # at page start
+    assert result["hidden"] is False
+    assert _buttons(result["managed"]) == ["Remove"]
+    assert "Interrupted" in _texts(result["managed"])
+    assert "integrity check" in _texts(result["history"])
+    assert "Proposal approved" in _texts(result["history"])
+
+
+def test_broken_log_card_takes_its_buttons_from_the_managed_list() -> None:
+    entry = {
+        "proposal_id": "night:climate.x/1",
+        "state": "applied",
+        "version": 4,
+        "actions": ["disable", "remove"],
+    }
+    history = {"status": "chain_broken", "managed": [entry], "events": []}
+    result = _run_ui(
+        f"server.history = {json.dumps(history)};\nawait loadHistory();\n"
+        + _card_scenario(_ui_item(None), "return dump(card());")
+    )
+    assert _buttons(result) == ["Disable", "Remove", "Copy YAML"]
+
+
+@pytest.mark.parametrize(("applied", "noted"), [(_DIGEST[:12], False), ("b" * 12, True)])
+def test_a_differing_applied_digest_is_noted(applied: str, noted: bool) -> None:
+    item = _ui_item(_approval_for("applied", ["disable", "remove"], version=3))
+    entry = {
+        "proposal_id": item["id"], "state": "applied", "version": 3,
+        "actions": ["disable", "remove"],
+    }
+    event = {"time": "t", "type": "automation_applied", "proposal_id": item["id"], "hash": applied}
+    history = {"status": "ok", "managed": [entry], "events": [event]}
+    result = _run_ui(
+        f"server.history = {json.dumps(history)};\nawait loadHistory();\n"
+        + _card_scenario(item, "return dump(card());")
+    )
+    assert ("differs from this proposal" in _texts(result)) is noted
+
+
+def test_copy_yaml_selects_the_text_when_copying_is_blocked() -> None:
+    result = _run_ui(
+        _card_scenario(
+            _ui_item(None),
+            """
+await click(card(), "Copy YAML");
+return { selected: selected, card: dump(card()) };
+""",
+        )
+    )
+    assert result["selected"] == ["- alias: x"]
+    assert "Ctrl+C" in _texts(result["card"])
+
+
+def test_new_ui_strings_exist_in_both_languages() -> None:
+    strings = _run_ui("return I18N;")
+    english, spanish = strings["en"], strings["es"]
+    assert set(english) == set(spanish)
+    dynamic = {
+        "state_": get_args(ProposalState),
+        "ev_": get_args(EventType),
+        "reason_": get_args(PolicyReason.model_fields["code"].annotation),
+        "check_": set(get_args(ConstraintResult.model_fields["code"].annotation))
+        - {"ok", "none_found", "related_automations"},
+    }
+    for prefix, codes in dynamic.items():
+        for code in codes:
+            assert prefix + code in english
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for key in re.findall(r'\bt\("(\w+)"\)|key: "(\w+)"', html):
+        assert "".join(key) in english
 
 
 def test_private_entity_in_config_is_a_clean_error(

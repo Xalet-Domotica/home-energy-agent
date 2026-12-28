@@ -280,7 +280,7 @@ Tests: `test_history_lists_managed_after_restart`, `test_managed_is_not_cut_by_t
 
 **Done when** an applied automation whose card has disappeared can still be removed.
 
-### 11. [ ] UI
+### 11. [x] UI
 
 Files: `web/index.html`, `engine/proposal_text.py`, `tests/test_web.py`
 
@@ -321,3 +321,4 @@ Not part of the offline loop, and not done by it. These are assumptions until so
 5. Disable survives a restart. After remove and re-approve, the automation starts `on`.
 6. The ingress peer is `172.30.32.2`, and encoded proposal ids survive ingress.
 7. What happens to comments in `automations.yaml`.
+8. The Ingress iframe allows the approve confirmation dialog (`window.confirm`). If it does not, Approve does nothing.
