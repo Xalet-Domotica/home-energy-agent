@@ -13,7 +13,7 @@ from importlib.resources.abc import Traversable
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError
 
 _YAML_KEYS = frozenset({"allowed_actions", "protected_entities"})
 
@@ -78,15 +78,22 @@ def load_default_policy(
     """
     source = resources.files("energy_advisor.policy").joinpath("default_policy.yaml")
     policy = _load_policy(source, allow_automation_apply=allow_automation_apply)
-    # Validated again as a whole: ``model_copy`` alone would not check the user globs.
-    merged = Policy.model_validate(
-        {
-            **policy.model_dump(),
-            "protected_entities": (*policy.protected_entities, *extra_protected),
-        }
-    )
-    unique = tuple(dict.fromkeys(merged.protected_entities))
-    return merged.model_copy(update={"protected_entities": unique})
+    _check_extra_protected(extra_protected)
+    unique = tuple(dict.fromkeys((*policy.protected_entities, *extra_protected)))
+    return policy.model_copy(update={"protected_entities": unique})
+
+
+def _check_extra_protected(globs: Sequence[str]) -> None:
+    """Reject a bad user glob by its position in the user's own list, in plain words."""
+    adapter = TypeAdapter(EntityPattern)
+    for position, glob in enumerate(globs, start=1):
+        try:
+            adapter.validate_python(glob)
+        except ValidationError:
+            raise ValueError(
+                f"protected_entities item {position} ({glob!r}) is not a valid glob: use lowercase "
+                "letters, digits, _, * and ?, with exactly one dot, such as switch.*pump*"
+            ) from None
 
 
 def _load_policy(source: Traversable, *, allow_automation_apply: bool) -> Policy:

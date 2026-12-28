@@ -341,9 +341,13 @@ def test_user_globs_cannot_remove_a_default() -> None:
     ["", " ", "switch.Pump", "switch_pump", "*pump*", "switch.pump_[12]", "switch.pump\n"],
 )
 def test_invalid_glob_stops_startup(glob: str, capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(ValidationError):
-        load_default_policy(extra_protected=(glob,))
+    with pytest.raises(ValueError, match="protected_entities item 2"):
+        load_default_policy(extra_protected=("switch.ok", glob))
 
     # ``serve`` exits before it binds a port.
-    assert main(["serve", "--demo", f"--protected-entity={glob}"]) == 1
-    assert "protected_entities" in capsys.readouterr().err
+    args = ["serve", "--demo", "--protected-entity=switch.ok", f"--protected-entity={glob}"]
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert f"protected_entities item 2 ({glob!r})" in error
+    assert "validation error for" not in error
+    assert "errors.pydantic.dev" not in error
