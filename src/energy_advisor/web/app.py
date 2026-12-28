@@ -1,7 +1,8 @@
 """FastAPI application for the local, Ingress-ready energy advisor UI.
 
-The server is read-only towards Home Assistant: it never mutates it. Each analysis
-checks the proposals against the policy and the constraints and applies nothing.
+An analysis is read-only towards Home Assistant: it checks the proposals against the
+policy and the constraints and applies nothing. Only the ``POST`` routes under
+``/api/proposals`` change anything, through the action gateway.
 Outside demo mode, proposed automations are also looked up with ``search/related``.
 Proposals are logged locally at ``ServeSettings.events_db``, when it is set. Secrets
 stay in the environment and are stripped from every HTTP error. The latest analysis
@@ -24,7 +25,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, TypeVar
 
 import httpx
 import httpx2
@@ -60,10 +61,16 @@ from energy_advisor.engine.proposals import (
     payload_hash,
     render_yaml,
 )
-from energy_advisor.events import EventStore, ProposalEvent
+from energy_advisor.events import EventStore, EventStoreError, ProposalEvent
 from energy_advisor.formatters import decimal_json
 from energy_advisor.gateway.digest import approval_digest, planned_writes
-from energy_advisor.gateway.executor import ActionGateway, allowed_actions, proposal_state
+from energy_advisor.gateway.executor import (
+    ActionGateway,
+    GatewayRefused,
+    GatewayResult,
+    allowed_actions,
+    proposal_state,
+)
 from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
 from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
@@ -107,6 +114,21 @@ SCAN_GRACE_SECONDS = 10.0
 # How long an analysis waits for the related-automation read.
 RELATED_WAIT_SECONDS = 4.0
 
+# Gateway codes that are not a stale or blocked request (409).
+_LOG_CODES = frozenset({"log_broken", "log_unavailable"})
+_HA_FAILURE_CODES = frozenset(
+    {"ha_unavailable", "rollback_unavailable", "disable_failed", "remove_failed"}
+)
+_FAILED_APPLY_CODES = frozenset({"apply_failed", "rollback_failed", "loaded_disabled"})
+_REFUSAL_MESSAGES: dict[str, str] = {
+    "analysis_required": "run the analysis again",
+    "apply_disabled": "applying automations is turned off",
+    "demo_mode": "demo mode changes nothing",
+    "invalid_request": "invalid request",
+    "json_required": "the content type must be application/json",
+    "unknown_proposal": "unknown proposal",
+}
+
 _SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
 _MAX_QUESTION_CHARS = 4000
@@ -149,6 +171,7 @@ _RUNTIME_ERRORS = (
 
 SourceFactory = Callable[[], EnergyDataSource]
 InventoryFactory = Callable[[], HomeInventory | None]
+_Body = TypeVar("_Body", bound=BaseModel)
 RelatedReader = Callable[[Sequence[str]], Mapping[str, tuple[str, ...]]]
 
 
@@ -170,6 +193,23 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=_MAX_QUESTION_CHARS)
     language: Language | None = None
     model: str | None = None
+
+
+class ApproveRequest(BaseModel):
+    """Approve the automations that ``digest`` describes."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    digest: str
+    expected_version: int
+
+
+class VersionRequest(BaseModel):
+    """Reject, disable or remove the proposal at the version the caller read."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_version: int
 
 
 class OllamaDiscoverRequest(BaseModel):
@@ -712,7 +752,137 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             headers=_ASK_STREAM_HEADERS,
         )
 
+    async def current_snapshot_automation(proposal_id: str) -> AutomationProposal | Response:
+        """The proposal as last analysed. The client never sends one."""
+        if event_status != "ok":
+            code = "log_broken" if event_status == "chain_broken" else "log_unavailable"
+            return _refusal(503, code)
+        with state.lock:
+            snapshot = state.snapshot
+        if snapshot is not None:
+            found = snapshot.automations.get(proposal_id)
+            if found is not None:
+                return found
+            if any(item["id"] == proposal_id for item in snapshot.proposals):
+                return _refusal(404, "unknown_proposal")  # a manual proposal
+        return _refusal(409, "analysis_required")
+
+    async def roll_back(
+        action: Literal["disable", "remove"], proposal_id: str, request: Request
+    ) -> Response:
+        """Disable or remove. Works from the log alone, also with a broken hash chain."""
+        body = await _action_body(request, VersionRequest, resolved)
+        if isinstance(body, Response):
+            return body
+        if gateway is None or event_store is None:
+            return _refusal(503, "log_unavailable")
+        with state.lock:
+            snapshot = state.snapshot
+        if snapshot is None or proposal_id not in snapshot.automations:
+            try:
+                if not await asyncio.to_thread(event_store.events, proposal_id):
+                    return _refusal(404, "unknown_proposal")
+            except EventStoreError:
+                pass  # the gateway still removes when the log cannot be read
+        # Not checked against allowed_actions: the gateway accepts more, for orphans.
+        act = gateway.disable if action == "disable" else gateway.remove
+        return await _run_action(
+            lambda: act(proposal_id, expected_version=body.expected_version)
+        )
+
+    @app.post("/api/proposals/{proposal_id}/approve")
+    async def approve_proposal(proposal_id: str, request: Request) -> Response:
+        body = await _action_body(request, ApproveRequest, resolved)
+        if isinstance(body, Response):
+            return body
+        if not resolved.allow_automation_apply:
+            return _refusal(403, "apply_disabled")
+        proposal = await current_snapshot_automation(proposal_id)
+        if isinstance(proposal, Response):
+            return proposal
+        assert gateway is not None  # there is one whenever the log is ok
+        # Read again: the home may have changed since the analysis.
+        inventory = await _scan_inventory(fresh_inventory_scanner(resolved))
+        related = await _read_related(related_reader(resolved), _action_targets((proposal,)))
+        return await _run_action(
+            lambda: gateway.approve(
+                proposal,
+                digest=body.digest,
+                expected_version=body.expected_version,
+                inventory=inventory,
+                related=related,
+            ),
+            applying=True,
+        )
+
+    @app.post("/api/proposals/{proposal_id}/reject")
+    async def reject_proposal(proposal_id: str, request: Request) -> Response:
+        body = await _action_body(request, VersionRequest, resolved)
+        if isinstance(body, Response):
+            return body
+        proposal = await current_snapshot_automation(proposal_id)
+        if isinstance(proposal, Response):
+            return proposal
+        assert gateway is not None
+        return await _run_action(
+            lambda: gateway.reject(proposal, expected_version=body.expected_version)
+        )
+
+    @app.post("/api/proposals/{proposal_id}/disable")
+    async def disable_proposal(proposal_id: str, request: Request) -> Response:
+        return await roll_back("disable", proposal_id, request)
+
+    @app.post("/api/proposals/{proposal_id}/remove")
+    async def remove_proposal(proposal_id: str, request: Request) -> Response:
+        return await roll_back("remove", proposal_id, request)
+
     return app
+
+
+def _refusal(status: int, code: str, message: str = "", **extra: Any) -> JSONResponse:
+    error = message or _REFUSAL_MESSAGES.get(code, code)
+    return JSONResponse({"error": error, "code": code, **extra}, status_code=status)
+
+
+async def _action_body(
+    request: Request, model: type[_Body], settings: ServeSettings
+) -> _Body | JSONResponse:
+    """The body of an action request, or why it is refused.
+
+    A JSON content type is required, which another site cannot send without a preflight.
+    """
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        return _refusal(415, "json_required")
+    if settings.demo:
+        return _refusal(403, "demo_mode")
+    try:
+        return model.model_validate_json(await request.body())
+    except ValidationError:
+        return _refusal(422, "invalid_request")
+
+
+async def _run_action(
+    act: Callable[[], GatewayResult], *, applying: bool = False
+) -> JSONResponse:
+    """Run a gateway call on a worker thread and turn its outcome into a response."""
+    try:
+        result = await asyncio.to_thread(act)
+    except GatewayRefused as error:
+        status = 409
+        if error.code in _LOG_CODES:
+            status = 503
+        elif error.code in _HA_FAILURE_CODES:
+            status = 502
+        extra = {"copy_yaml": True} if applying and status == 502 else {}
+        return _refusal(status, error.code, str(error), **extra)
+    data = result.model_dump(mode="json")
+    if result.code in _FAILED_APPLY_CODES:
+        return JSONResponse({**data, "error": result.code, "copy_yaml": True}, status_code=502)
+    # An apply that cannot be logged is an error. A disable or remove can be repeated.
+    if applying and result.code == "outcome_not_logged":
+        return JSONResponse({**data, "error": result.code}, status_code=503)
+    return JSONResponse(data)
 
 
 def run_server(settings: ServeSettings, *, host: str, port: int) -> None:
@@ -795,6 +965,18 @@ def inventory_scanner(
         return demo_home_inventory
     if settings.auto_discover:
         return lambda: discovered
+    return scan_home_inventory_from_env
+
+
+def fresh_inventory_scanner(settings: ServeSettings) -> InventoryFactory:
+    """Return the blocking call that reads the home again, right before an apply.
+
+    Unlike :func:`inventory_scanner`, auto-discover does not reuse an earlier scan.
+    """
+    if settings.inventory_factory is not None:
+        return settings.inventory_factory
+    if settings.demo:
+        return demo_home_inventory
     return scan_home_inventory_from_env
 
 
@@ -1014,7 +1196,11 @@ def _approval(
 
 
 def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:
-    """Open and verify the event log once. A store is returned only if it can be extended."""
+    """Open and verify the event log once.
+
+    A store with a broken chain is still returned, so that disable and remove work.
+    Only ``ok`` allows recording an analysis, approve or reject.
+    """
     if path is None:
         return None, "disabled"
     try:
@@ -1025,7 +1211,7 @@ def _open_event_log(path: Path | None) -> tuple[EventStore | None, EventStatus]:
         return None, "unavailable"
     if broken_at is not None:
         _LOGGER.warning("event log hash chain is broken; nothing more is recorded")
-        return None, "chain_broken"
+        return store, "chain_broken"
     return store, "ok"
 
 
@@ -1034,9 +1220,9 @@ def _record_created(
 ) -> tuple[EventStatus, int]:
     """Log each new proposal once; return the status and the number of rows added.
 
-    Without a store, ``status`` says why. A failure never fails the analysis.
+    Without a usable log, ``status`` says why. A failure never fails the analysis.
     """
-    if store is None:
+    if store is None or status != "ok":
         return status, 0
     try:
         appended = store.record_created((item.id, payload_hash(item)) for item in proposals)

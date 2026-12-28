@@ -1552,7 +1552,6 @@ def test_analysis_error_does_not_wait_for_or_report_the_scan(
 
 def test_proposals_have_no_route_and_no_approval_controls() -> None:
     app = create_app(_demo_settings())
-    assert not [route for route in app.routes if "proposal" in getattr(route, "path", "")]
     assert _peer_client(app, "127.0.0.1").get("/api/proposals").status_code == 404
     html = INDEX_HTML.read_text(encoding="utf-8").lower()
     for word in ("approve", "aprobar", "/api/proposals", "innerhtml"):
@@ -2463,7 +2462,8 @@ def test_other_container_cannot_reach_proposal_routes(path: str) -> None:
         assert outsider.request(method, path).status_code == 403
     for peer in (_SUPERVISOR, f"::ffff:{_SUPERVISOR}"):
         allowed = _peer_client(app, peer, "homeassistant.local:8123")
-        assert allowed.post(path).status_code == 404
+        # Past the guard, the action route asks for JSON; the other paths do not exist.
+        assert allowed.post(path).status_code == (415 if path.endswith("/approve") else 404)
     # An unparsable peer is refused too.
     assert _peer_client(app, "testclient").get(path).status_code == 403
 
@@ -2501,7 +2501,7 @@ def test_loopback_requires_loopback_host() -> None:
     for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
         for host in ("127.0.0.1:8099", "localhost:8099", "LOCALHOST", "[::1]:8099"):
             response = _peer_client(app, peer).post(path, headers={"Host": host})
-            assert response.status_code == 404, (peer, host)
+            assert response.status_code == 415  # past the guard: no JSON body, (peer, host)
         for host in (
             "evil.example",
             "evil.example:8099",

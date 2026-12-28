@@ -241,7 +241,7 @@ Tests: `test_approval_fields_follow_policy_verdict_and_state`, `test_manual_and_
 
 **Done when** analysis with the flag on still sends only GETs and read-only commands.
 
-### 9. [ ] Action routes
+### 9. [x] Action routes
 
 File: `web/app.py`
 
