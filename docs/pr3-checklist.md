@@ -55,7 +55,7 @@ Tests: `test_user_globs_are_added_to_defaults`, `test_user_globs_cannot_remove_a
 
 **Done when** a user glob blocks a proposal and every default still blocks.
 
-### 2. [ ] Planned writes and digest
+### 2. [x] Planned writes and digest
 
 Files: `gateway/__init__.py`, `gateway/digest.py`
 
