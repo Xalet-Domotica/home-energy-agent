@@ -49,6 +49,7 @@ from energy_advisor.web.app import (
     ServeSettings,
     _read_related,
     create_app,
+    run_server,
     safe_ingress_path,
 )
 
@@ -1548,7 +1549,7 @@ def test_analysis_error_does_not_wait_for_or_report_the_scan(
 def test_proposals_have_no_route_and_no_approval_controls() -> None:
     app = create_app(_demo_settings())
     assert not [route for route in app.routes if "proposal" in getattr(route, "path", "")]
-    assert TestClient(app).get("/api/proposals").status_code == 404
+    assert _peer_client(app, "127.0.0.1").get("/api/proposals").status_code == 404
     html = INDEX_HTML.read_text(encoding="utf-8").lower()
     for word in ("approve", "aprobar", "/api/proposals", "innerhtml"):
         assert word not in html
@@ -2308,3 +2309,99 @@ def test_protected_entities_setting_blocks_proposals() -> None:
     for item in automations:
         assert item["policy"]["outcome"] == "blocked"
         assert {reason["code"] for reason in item["policy"]["reasons"]} == {"entity_protected"}
+
+
+_PROPOSAL_PATHS = (
+    "/api/proposals",
+    "/api/proposals/",
+    "/api/proposals/history",
+    "/api/proposals/some%3Aid/approve",
+    "/api/proposals/a%2Fb/remove",
+)
+_SUPERVISOR = "172.30.32.2"
+_OTHER_CONTAINER = "172.30.33.7"
+
+
+def _peer_client(app: FastAPI, peer: str, host: str = "127.0.0.1:8099") -> TestClient:
+    """A client whose socket peer and ``Host`` header are the given ones."""
+    return TestClient(app, base_url=f"http://{host}", client=(peer, 50000))
+
+
+def _ingress_app() -> FastAPI:
+    return create_app(
+        _demo_settings(write_clients=frozenset({"127.0.0.1", "::1", _SUPERVISOR}))
+    )
+
+
+@pytest.mark.parametrize("path", _PROPOSAL_PATHS)
+def test_other_container_cannot_reach_proposal_routes(path: str) -> None:
+    app = _ingress_app()
+    outsider = _peer_client(app, _OTHER_CONTAINER, "energy:8099")
+    for method in ("GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"):
+        assert outsider.request(method, path).status_code == 403
+    for peer in (_SUPERVISOR, f"::ffff:{_SUPERVISOR}"):
+        allowed = _peer_client(app, peer, "homeassistant.local:8123")
+        assert allowed.post(path).status_code == 404
+    # An unparsable peer is refused too.
+    assert _peer_client(app, "testclient").get(path).status_code == 403
+
+
+def test_forged_forwarded_and_ingress_headers_are_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _ingress_app()
+    outsider = _peer_client(app, _OTHER_CONTAINER)
+    forged = {
+        "X-Forwarded-For": _SUPERVISOR,
+        "X-Real-IP": "127.0.0.1",
+        "Forwarded": f"for={_SUPERVISOR}",
+        "X-Forwarded-Host": "localhost",
+        "X-Ingress-Path": "/api/hassio_ingress/abc123",
+    }
+    assert outsider.post("/api/proposals/x/approve", headers=forged).status_code == 403
+    # An ingress path moves where the router starts matching; the guard must follow.
+    shifted = {"X-Ingress-Path": "/shift"}
+    assert outsider.get("/shift/api/proposals/x", headers=shifted).status_code == 403
+
+    mounted = FastAPI()
+    mounted.mount("/mounted", create_app(_demo_settings()))
+    assert _peer_client(mounted, _OTHER_CONTAINER).get("/mounted/api/proposals").status_code == 403
+
+    started: dict[str, object] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: started.update(kwargs))
+    run_server(_demo_settings(), host="0.0.0.0", port=8099)
+    assert started["proxy_headers"] is False
+
+
+def test_loopback_requires_loopback_host() -> None:
+    app = create_app(_demo_settings())
+    path = "/api/proposals/x/approve"
+    for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        for host in ("127.0.0.1:8099", "localhost:8099", "LOCALHOST", "[::1]:8099"):
+            response = _peer_client(app, peer).post(path, headers={"Host": host})
+            assert response.status_code == 404, (peer, host)
+        for host in (
+            "evil.example",
+            "evil.example:8099",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "[::1].evil.example",
+            "localhost:8099@evil.example",
+            "172.30.32.2",
+            "",
+        ):
+            response = _peer_client(app, peer).post(path, headers={"Host": host})
+            assert response.status_code == 403, (peer, host)
+
+
+def test_health_stays_open() -> None:
+    outsider = _peer_client(_ingress_app(), _OTHER_CONTAINER, "energy:8099")
+    assert outsider.get("/api/health").status_code == 200
+    # Only the prefix itself is guarded, not every name that starts like it.
+    assert outsider.get("/api/proposalsx").status_code == 404
+
+
+def test_write_client_must_be_an_ip_address() -> None:
+    for bad in ("localhost", "172.30.32.0/24", ""):
+        with pytest.raises(ValueError, match="--write-client"):
+            create_app(_demo_settings(write_clients=frozenset({bad})))

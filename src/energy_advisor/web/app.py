@@ -12,6 +12,7 @@ again.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -108,6 +109,12 @@ _SECRET_ENV_VARS = SECRET_ENV_VARS
 _INDEX_PATH = Path(__file__).with_name("index.html")
 _MAX_QUESTION_CHARS = 4000
 _INGRESS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+# Searched anywhere in the path: the router strips ``root_path``, which any client
+# can choose with ``X-Ingress-Path``, so a prefix check could be walked around.
+_PROPOSAL_PATH = re.compile(r"/api/proposals(?:/|$)")
+# ``Host`` as ``name``, ``name:port`` or ``[v6]:port``.
+_HOST_HEADER = re.compile(r"^(?:\[(?P<v6>[^\]]*)\]|(?P<name>[^:\[\]]*))(?::\d*)?$")
+DEFAULT_WRITE_CLIENTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 _ASK_STREAM_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -213,6 +220,8 @@ class ServeSettings:
     events_db: Path | None = None
     related_factory: RelatedReader | None = None  # tests
     protected_entities: tuple[str, ...] = ()  # added to the packaged globs
+    # Socket peers that may call the /api/proposals routes.
+    write_clients: frozenset[str] = DEFAULT_WRITE_CLIENTS
 
 
 class RuntimeConfig(NamedTuple):
@@ -274,6 +283,67 @@ class IngressPathMiddleware:
         await self.app(scope, receive, send)
 
 
+class ProposalGuardMiddleware:
+    """Let only the allowed socket peers reach ``/api/proposals``.
+
+    Forwarding and ingress headers are ignored, because any client can send them.
+    A loopback peer must also name a loopback ``Host``, against DNS rebinding.
+    """
+
+    def __init__(self, app: ASGIApp, write_clients: frozenset[str]) -> None:
+        self.app = app
+        self.allowed = frozenset(_peer_address(client) for client in write_clients)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan" or not _PROPOSAL_PATH.search(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+        if self._allows(scope):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        response = JSONResponse({"error": "this client may not use proposals"}, status_code=403)
+        await response(scope, receive, send)
+
+    def _allows(self, scope: Scope) -> bool:
+        client = scope.get("client")
+        if not client:
+            return False
+        try:
+            peer = _peer_address(client[0])
+        except ValueError:
+            return False
+        if peer not in self.allowed:
+            return False
+        return not peer.is_loopback or _has_loopback_host(scope)
+
+
+def _peer_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an IP address, reading an IPv4-mapped IPv6 one as IPv4."""
+    address = ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _has_loopback_host(scope: Scope) -> bool:
+    hosts = [value for key, value in scope.get("headers", []) if key.lower() == b"host"]
+    if len(hosts) != 1:
+        return False
+    match = _HOST_HEADER.match(hosts[0].decode("latin-1"))
+    if match is None:
+        return False
+    name = match["v6"] if match["v6"] is not None else match["name"]
+    if name.lower() == "localhost":
+        return True
+    try:
+        return _peer_address(name).is_loopback
+    except ValueError:
+        return False
+
+
 class SafeErrorMiddleware:
     """Turn uncaught errors into a JSON body with secrets stripped."""
 
@@ -318,6 +388,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_middleware(ProposalGuardMiddleware, write_clients=resolved.write_clients)
     app.add_middleware(IngressPathMiddleware)
     app.add_middleware(SafeErrorMiddleware)
     state = SessionState(
@@ -627,7 +698,10 @@ def run_server(settings: ServeSettings, *, host: str, port: int) -> None:
     """Start uvicorn for ``energy-advisor serve``."""
     import uvicorn
 
-    uvicorn.run(create_app(settings), host=host, port=port, log_level="info")
+    # ``proxy_headers`` off: ``X-Forwarded-For`` must not replace the socket peer.
+    uvicorn.run(
+        create_app(settings), host=host, port=port, log_level="info", proxy_headers=False
+    )
 
 
 def source_mode(settings: ServeSettings) -> SourceMode:
@@ -1142,6 +1216,11 @@ def _validate_settings(settings: ServeSettings) -> None:
         raise ValueError("language must be 'en' or 'es'")
     if settings.days < 1:
         raise ValueError("days must be at least 1")
+    for client in settings.write_clients:
+        try:
+            _peer_address(client)
+        except ValueError:
+            raise ValueError(f"--write-client must be an IP address, got {client!r}") from None
     if settings.timezone is not None:
         from energy_advisor.agent.deps import resolve_timezone
 

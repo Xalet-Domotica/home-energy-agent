@@ -200,7 +200,7 @@ Tests: `test_reject_writes_nothing_to_ha`, `test_disable_and_remove_work_without
 
 **Done when** every state in the lifecycle table has a tested way out.
 
-### 7. [ ] Restrict who can call the proposal routes
+### 7. [x] Restrict who can call the proposal routes
 
 Files: `web/app.py`, `cli.py`, `addon.py`
 

@@ -332,3 +332,12 @@ def test_non_list_protected_entities_is_rejected(tmp_path: Path, value: object) 
         load_options(path)
     with pytest.raises(AddonOptionsError, match="list of strings"):
         serve_argv({"protected_entities": value})
+
+
+def test_addon_trusts_only_the_supervisor() -> None:
+    for options in ({}, {"demo": True}, {"allow_automation_apply": True}):
+        argv = serve_argv(options)
+        assert [item for item in argv if item.startswith("--write-client")] == [
+            "--write-client=172.30.32.2"
+        ]
+        assert build_parser().parse_args(argv).write_client == ["172.30.32.2"]

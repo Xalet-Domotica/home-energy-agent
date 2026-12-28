@@ -197,6 +197,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     serve.add_argument(
+        "--write-client",
+        action="append",
+        default=[],
+        metavar="IP",
+        help=(
+            "Address that may call the proposal routes, in addition to 127.0.0.1 and ::1. "
+            "Repeat for more than one."
+        ),
+    )
+    serve.add_argument(
         "--events-db",
         type=Path,
         metavar="PATH",
@@ -207,7 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_serve(args: argparse.Namespace) -> None:
     """Validate serve options and start the local web server."""
-    from energy_advisor.web.app import ServeSettings, run_server
+    from energy_advisor.web.app import DEFAULT_WRITE_CLIENTS, ServeSettings, run_server
 
     auto_discover = _validate_source_selection(args)
     if args.config is not None and not args.config.is_file():
@@ -240,6 +250,7 @@ def run_serve(args: argparse.Namespace) -> None:
         allow_automation_apply=bool(args.allow_automation_apply),
         events_db=args.events_db,
         protected_entities=tuple(args.protected_entity),
+        write_clients=DEFAULT_WRITE_CLIENTS | frozenset(args.write_client),
     )
     run_server(settings, host=args.host, port=args.port)
 

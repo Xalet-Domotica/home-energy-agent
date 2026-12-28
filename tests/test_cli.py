@@ -932,6 +932,9 @@ def test_serve_passes_apply_flag_and_events_db_to_settings(
                 "--allow-automation-apply",
                 "--protected-entity=switch.*pump*",
                 "--protected-entity=climate.nursery",
+                "--write-client=172.30.32.2",
+                "--write-client",
+                "192.0.2.10",
                 "--events-db",
                 str(events_db),
             ]
@@ -947,3 +950,6 @@ def test_serve_passes_apply_flag_and_events_db_to_settings(
     assert default.protected_entities == ()
     assert custom.protected_entities == ("switch.*pump*", "climate.nursery")
     assert custom.events_db == events_db
+    loopback = {"127.0.0.1", "::1"}
+    assert default.write_clients == loopback
+    assert custom.write_clients == loopback | {"172.30.32.2", "192.0.2.10"}

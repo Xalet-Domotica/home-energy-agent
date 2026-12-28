@@ -20,6 +20,8 @@ from energy_advisor.ha_env import redact_secrets
 DEFAULT_OPTIONS_PATH = Path("/data/options.json")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8099
+# The Supervisor's address on the add-on network. Ingress requests come from it.
+SUPERVISOR_INGRESS_IP = "172.30.32.2"
 # ``/data`` is the add-on's private storage and survives restarts and updates.
 DEFAULT_EVENTS_DB = Path("/data/events.db")
 _ENV_FROM_OPTIONS = {
@@ -108,6 +110,7 @@ def serve_argv(options: Mapping[str, Any]) -> list[str]:
     """Translate add-on options into ``energy-advisor serve`` arguments."""
     validate_options(options)
     argv = ["serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)]
+    argv.append(f"--write-client={SUPERVISOR_INGRESS_IP}")
 
     demo = _as_bool(options.get("demo"), default=False)
     auto_discover = _as_bool(options.get("auto_discover"), default=True)
