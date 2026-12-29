@@ -1,6 +1,6 @@
 # Xalet Energy
 
-Energy analyst for Home Assistant. It reads your Energy Dashboard meters and thermostat history, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
+Energy analyst for Home Assistant. It reads your Energy Dashboard meters (and, in the web panel, your thermostat history), computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
 
 The numbers always come from the engine. A language model never calculates them. The report only reads from Home Assistant. Automations are created, disabled or removed only when you press the button for it; see [What the add-on writes](home_energy_agent/DOCS.md#what-the-add-on-writes).
 
@@ -93,7 +93,7 @@ The add-on maps meters from the Energy Dashboard when `auto_discover` is on, the
 In the web panel, **Run / Refresh Analysis** also reads your thermostats' history for the last 7 complete days, in a read-only request to Home Assistant. It keeps only the changes in mode, `hvac_action` and setpoint, up to the newest 10,000 history rows per thermostat, within 10 seconds. If that read fails or times out, the panel shows a warning and still returns the rest of the report.
 
 - `overnight_heating`: at least 1.5 hours of heating on at least 3 nights (23:00–07:00). It can propose a night setback from 23:00 to 07:00, even if the heating is off when you run the analysis.
-- `high_daytime_setpoint`: a setpoint of at least 21.5 °C in `heat` mode for at least 2 hours on at least 3 days. It can propose lowering the setpoint by 1 °C at 09:00 and restoring it at 17:00.
+- `high_daytime_setpoint`: a setpoint of at least 21.5 °C in `heat` mode for at least 2 hours during the day (07:00–23:00) on at least 3 days. It can propose lowering the setpoint by 1 °C at 09:00 and restoring it at 17:00.
 - If the home has exactly one gas meter, heating cards also show its **total gas** use in m³ over the same days, which is not only heating.
 
 Heating findings give hours, counts and setpoints, with no kWh or euro figure. When an automation cannot be offered, the card gives manual steps instead. If a model writes heating hours, counts or setpoints that differ from the engine's, it is asked once more with the exact figures; if it is still wrong, the engine's sentence replaces them. See [Heating findings](home_energy_agent/DOCS.md#heating-findings) for the requirements and limits. The `energy-advisor analyze` command does not include heating findings.
