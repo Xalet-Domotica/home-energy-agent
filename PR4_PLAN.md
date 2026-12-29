@@ -34,7 +34,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 - [x] Privacy: injected names and attributes in history never reach findings, the summary or prompts. Client: GET only.
 - [x] Proposals: stable IDs and hashes, bounds, protected entities, approve path with a history-backed automation.
 - [x] Inspect eval: heating-history and injection scenarios; a scorer checking hours against the engine.
-- [ ] `ruff check .`, `pytest`, offline eval, `reviewer` subagent before the PR.
+- [x] `ruff check .`, `pytest`, offline eval, `reviewer` subagent before the PR.
 
 ## Deferred to `PR4B_PLAN.md`
 - Cooling: `overnight_cooling`, `low_cooling_setpoint` (≤23 °C).
