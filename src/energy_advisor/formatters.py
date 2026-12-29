@@ -15,6 +15,8 @@ from typing import Any, Literal
 
 from energy_advisor.agent.deps import FindingView, PeriodMetrics, SensorHealth
 from energy_advisor.agent.models import EnergyReport
+from energy_advisor.engine.proposal_text import heating_report_text
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 
 OutputFormat = Literal["markdown", "text", "json"]
 Language = Literal["en", "es"]
@@ -144,13 +146,15 @@ def format_energy_report(
         if output_format == "markdown":
             lines.append(f"- **{recommendation.title}** (`{recommendation.finding_type}`)")
             lines.append(f"  - {labels['action']}: {recommendation.action}")
-            lines.append(f"  - {euro_label}: {savings}")
+            if recommendation.finding_type not in THERMAL_FINDING_CODES:
+                lines.append(f"  - {euro_label}: {savings}")
             lines.append(f"  - {labels['confidence']}: {recommendation.confidence}")
             lines.append(f"  - {labels['evidence']}: {recommendation.evidence}")
         else:
             lines.append(f"- {recommendation.title} [{recommendation.finding_type}]")
             lines.append(f"  {labels['action']}: {recommendation.action}")
-            lines.append(f"  {euro_label}: {savings}")
+            if recommendation.finding_type not in THERMAL_FINDING_CODES:
+                lines.append(f"  {euro_label}: {savings}")
             lines.append(f"  {labels['confidence']}: {recommendation.confidence}")
             lines.append(f"  {labels['evidence']}: {recommendation.evidence}")
     lines.append("")
@@ -198,6 +202,9 @@ def format_deterministic(
     if not result.findings:
         lines.append(labels["none"])
     for finding in result.findings:
+        if finding.code in THERMAL_FINDING_CODES:
+            lines.extend(_heating_lines(finding, labels, language=language, markdown=markdown))
+            continue
         impact = _format_optional_eur(finding.estimated_impact_eur, labels)
         evidence = _format_evidence(finding.evidence)
         if markdown:
@@ -249,6 +256,27 @@ def format_deterministic(
             else:
                 lines.append(f"{labels['missing_price']}: {stamps}")
     return "\n".join(lines) + "\n"
+
+
+def _heating_lines(
+    finding: FindingView,
+    labels: dict[str, str],
+    *,
+    language: Language,
+    markdown: bool,
+) -> list[str]:
+    """A heating finding in the report language, with no euro line."""
+    title = heating_report_text(finding.code, "title", finding.evidence, language)
+    evidence = heating_report_text(finding.code, "evidence", finding.evidence, language)
+    if markdown:
+        return [
+            f"- **{title}** (`{finding.code}`, {finding.severity})",
+            f"  - {labels['evidence']}: {evidence}",
+        ]
+    return [
+        f"- {title} [{finding.code}, {finding.severity}]",
+        f"  {labels['evidence']}: {evidence}",
+    ]
 
 
 def format_eur(value: Decimal) -> str:

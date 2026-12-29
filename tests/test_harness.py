@@ -983,4 +983,5 @@ def test_advisor_deps_carry_no_inventory_or_proposals() -> None:
         "language",
         "end",
         "timezone",
+        "thermal_findings",  # climate entity ids and numbers only, checked on construction
     }

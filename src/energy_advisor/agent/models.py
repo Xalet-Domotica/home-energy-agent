@@ -8,9 +8,11 @@ report can be compared with the deterministic engine without binary float drift.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 
 
 class DataGap(BaseModel):
@@ -33,7 +35,8 @@ class Recommendation(BaseModel):
     The field name is historical. For ``high_overnight_baseload`` the amount
     is extra overnight electricity cost, never already-realized savings. For
     EV findings it is potential savings only if charging is shifted. Net
-    period cost is money paid, never savings.
+    period cost is money paid, never savings. Heating findings report hours,
+    counts and setpoints only, so their amount is always ``None``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -44,6 +47,12 @@ class Recommendation(BaseModel):
     estimated_savings_eur: Decimal | None = Field(default=None, ge=0)
     confidence: Literal["high", "medium", "low"]
     evidence: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _heating_has_no_euro_figure(self) -> Self:
+        if self.finding_type in THERMAL_FINDING_CODES and self.estimated_savings_eur is not None:
+            raise ValueError("a heating finding cannot carry a euro figure")
+        return self
 
 
 class EnergyReport(BaseModel):

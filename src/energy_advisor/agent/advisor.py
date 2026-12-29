@@ -29,6 +29,8 @@ from energy_advisor.constraints.prose_guards import (
     format_eur_2,
     round_euro_figures_in_prose,
 )
+from energy_advisor.engine.proposal_text import heating_report_text
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 from energy_advisor.ha_client import EnergyDataSource
 
 _OVERNIGHT_WORD = re.compile(r"overnight|nocturn", re.IGNORECASE)
@@ -56,14 +58,7 @@ def build_engine_report(
     """Build an ``EnergyReport`` from engine output. The model does not supply numbers."""
     spanish = language == "es"
     recommendations = [
-        Recommendation(
-            finding_type=finding.code,
-            title=f"Revisar {finding.title}" if spanish else finding.title,
-            action=_fallback_action(finding, spanish=spanish),
-            estimated_savings_eur=finding.estimated_impact_eur,
-            confidence="high",
-            evidence=_citation(finding),
-        )
+        _recommendation(finding, language=language)
         for finding in findings
         if finding.code not in INFORMATIONAL_FINDING_CODES
     ]
@@ -139,6 +134,27 @@ def build_engine_report(
         self_consumption_pct=metrics.self_consumption_pct,
         recommendations=recommendations,
         data_gaps=gaps,
+    )
+
+
+def _recommendation(finding: FindingView, *, language: Literal["en", "es"]) -> Recommendation:
+    spanish = language == "es"
+    if finding.code in THERMAL_FINDING_CODES:
+        title, evidence, action = (
+            heating_report_text(finding.code, part, finding.evidence, language)
+            for part in ("title", "evidence", "action")
+        )
+    else:
+        title = f"Revisar {finding.title}" if spanish else finding.title
+        evidence = _citation(finding)
+        action = _fallback_action(finding, spanish=spanish)
+    return Recommendation(
+        finding_type=finding.code,
+        title=title,
+        action=action,
+        estimated_savings_eur=finding.estimated_impact_eur,
+        confidence="high",
+        evidence=evidence,
     )
 
 

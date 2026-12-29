@@ -7,6 +7,7 @@ braces inside a device name stay plain text.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 Language = Literal["en", "es"]
@@ -282,6 +283,45 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Check the daytime schedule of {name} and lower its setpoint if that suits your home.",
         "Revisa el horario diurno de {name} y baja su consigna si conviene a tu casa.",
     ),
+    # Heating findings in the report. Hours, counts and setpoints only.
+    "overnight_heating.report_title": (
+        "{entity_id} heated on {heating_nights} of {known_nights} nights",
+        "{entity_id}: calefacción en {heating_nights} de {known_nights} noches",
+    ),
+    "overnight_heating.report_evidence": (
+        "{entity_id} heated on {heating_nights} of {known_nights} known nights in the last "
+        "7 complete days, {heating_hours} h of heating on those nights.",
+        "{entity_id} calentó {heating_nights} de {known_nights} noches conocidas en los "
+        "últimos 7 días completos, {heating_hours} h de calefacción en esas noches.",
+    ),
+    "overnight_heating.report_day_setpoint": (
+        "Median day setpoint: {median_day_setpoint_c} °C.",
+        "Consigna mediana de día: {median_day_setpoint_c} °C.",
+    ),
+    "overnight_heating.report_night_setpoint": (
+        "Median setpoint on those nights: {median_night_setpoint_c} °C.",
+        "Consigna mediana en esas noches: {median_night_setpoint_c} °C.",
+    ),
+    "overnight_heating.report_action": (
+        "Consider a night setback on {entity_id} if that suits your home.",
+        "Valora una reducción nocturna en {entity_id} si conviene a tu casa.",
+    ),
+    "high_daytime_setpoint.report_title": (
+        "{entity_id} was set to {median_setpoint_c} °C by day on {high_days} days",
+        "{entity_id}: consigna de {median_setpoint_c} °C de día en {high_days} días",
+    ),
+    "high_daytime_setpoint.report_evidence": (
+        "{entity_id} had a high daytime setpoint on {high_days} of {known_days} known days "
+        "in the last 7 complete days, {high_hours} h in total, with a median of "
+        "{median_setpoint_c} °C.",
+        "{entity_id} tuvo una consigna diurna alta {high_days} de {known_days} días "
+        "conocidos en los últimos 7 días completos, {high_hours} h en total, con una "
+        "mediana de {median_setpoint_c} °C.",
+    ),
+    "high_daytime_setpoint.report_action": (
+        "Consider a lower daytime setpoint on {entity_id} if that suits your home.",
+        "Valora una consigna diurna más baja en {entity_id} si conviene a tu casa.",
+    ),
     # Total gas
     "heating.total_gas": (
         "Total gas in the last 7 days, not only heating: {gas} m³.",
@@ -336,3 +376,24 @@ _TEXT: dict[str, tuple[str, str]] = {
 def text(key: str, language: Language, /, **values: object) -> str:
     """Return the wording for ``key`` in ``language`` with ``values`` filled in."""
     return _TEXT[key][_INDEX[language]].format(**values)
+
+
+def heating_report_text(
+    code: str,
+    part: Literal["title", "evidence", "action"],
+    evidence: Mapping[str, float | int | str],
+    language: Language,
+) -> str:
+    """Report wording for one heating finding, built only from its evidence."""
+    values = {
+        key: f"{value:g}" if isinstance(value, float) else str(value)
+        for key, value in evidence.items()
+    }
+    sentences = [text(f"{code}.report_{part}", language, **values)]
+    if part == "evidence" and code == "overnight_heating":
+        sentences += [
+            text(f"{code}.report_{half}_setpoint", language, **values)
+            for half in ("day", "night")
+            if f"median_{half}_setpoint_c" in evidence
+        ]
+    return " ".join(sentences)

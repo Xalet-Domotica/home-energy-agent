@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict
 from energy_advisor.engine.detectors import Finding
 from energy_advisor.ha_client import ClimateHistory, ClimateTransition, hour_key
 
+THERMAL_FINDING_CODES = frozenset({"overnight_heating", "high_daytime_setpoint"})
 WINDOW_DAYS = 7
 DAY_START = time(7)
 NIGHT_START = time(23)

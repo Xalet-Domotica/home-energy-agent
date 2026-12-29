@@ -22,7 +22,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 - [x] `ha_client.py`, `demo_data.py`: `fetch_climate_history` with transition collapsing, the raw cap and timeout; no write changes.
 - [x] New `engine/thermal.py`: pure runtime math, the two detectors, and a compact per-climate feature summary (entity ID, days covered, day/night heating hours, median setpoints) for future LLM use. Not sent to any prompt in 4a.
 - [x] `engine/proposals.py`, `engine/proposal_text.py`: cards in EN/ES.
-- [ ] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.
+- [x] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.
 - [ ] `web/app.py`: run the climate read and history before analysis; the full scan stays in parallel.
 - [ ] Docs: `DOCS.md`, `CHANGELOG.md`, version.
 - Unchanged: `gateway/`, `policy/`, `constraints/`, config options, and the three allowed actions.

@@ -43,6 +43,8 @@ from energy_advisor.constraints.prose_guards import (  # noqa: F401
     sentence_claims_realized_savings,
     strip_reasoning,
 )
+from energy_advisor.engine.proposal_text import heating_report_text
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +75,13 @@ POLARITY_RULE = (
     "electricity cost, avoidable only if the load was unintentional; it is "
     "never already-realized savings. EV euro impacts are potential savings "
     "only if charging is shifted. Write euro amounts with two decimal places."
+)
+
+# Added to a prompt only when it carries heating findings.
+HEATING_RULE = (
+    "Heating findings give hours, counts and setpoints from the last 7 complete "
+    "days. They have no kilowatt-hour or euro figure: do not estimate one and "
+    "never describe them as savings."
 )
 
 HOURLY_RULE = (
@@ -343,6 +352,8 @@ def followup_tool_prompt(
         HOURLY_RULE,
         POLARITY_RULE,
     ]
+    if deps.thermal_findings:
+        lines.append(HEATING_RULE)
     lines.extend(_sensor_coverage_lines(deps))
     lines.extend(_hourly_snapshot_lines(deps, question))
     lines.extend(_prior_summary_block(report))
@@ -360,7 +371,10 @@ def followup_context_prompt(
     """Build a tool-free follow-up prompt with the deterministic snapshot."""
     metrics = deps.period_metrics()
     setup = deps.tariff_and_setup()
-    findings = deps.findings()[:_MAX_FINDINGS]
+    detected = deps.findings()
+    heating = [item for item in detected if item.code in THERMAL_FINDING_CODES]
+    findings = [item for item in detected if item.code not in THERMAL_FINDING_CODES]
+    findings = findings[:_MAX_FINDINGS] + heating[:_MAX_FINDINGS]
     health = deps.sensor_health()
     lines = [
         f"Answer this follow-up question about the last {deps.days} day(s).",
@@ -382,9 +396,15 @@ def followup_context_prompt(
     if not findings:
         lines.append("- none")
     for finding in findings:
+        if finding.code in THERMAL_FINDING_CODES:
+            evidence = heating_report_text(finding.code, "evidence", finding.evidence, "en")
+            lines.append(_heating_prompt_line(finding.code, evidence))
+            continue
         lines.append(
             _finding_prompt_line(finding.code, finding.title, finding.estimated_impact_eur)
         )
+    if heating:
+        lines.append(HEATING_RULE)
     unavailable = [sensor.entity_id for sensor in health.unavailable_sensors[:_MAX_UNAVAILABLE]]
     lines.append("Unavailable sensors: " + (", ".join(unavailable) if unavailable else "none"))
     lines.extend(_sensor_coverage_lines(deps))
@@ -492,9 +512,14 @@ def summary_prompt(
     if not report.recommendations:
         lines.append("- none")
     for item in report.recommendations:
+        if item.finding_type in THERMAL_FINDING_CODES:
+            lines.append(_heating_prompt_line(item.finding_type, item.evidence))
+            continue
         lines.append(
             _finding_prompt_line(item.finding_type, item.title, item.estimated_savings_eur)
         )
+    if any(item.finding_type in THERMAL_FINDING_CODES for item in report.recommendations):
+        lines.append(HEATING_RULE)
     informational = [
         finding
         for finding in findings or []
@@ -522,7 +547,13 @@ def deterministic_followup_answer(deps: AdvisorDeps, report: EnergyReport) -> st
         parts = [f"El coste neto pagado es {cost} euros."]
     else:
         parts = [f"The net cost paid is {cost} euros."]
-    recommendations = report.recommendations[:_MAX_FINDINGS]
+    heating = [
+        item for item in report.recommendations if item.finding_type in THERMAL_FINDING_CODES
+    ]
+    others = [
+        item for item in report.recommendations if item.finding_type not in THERMAL_FINDING_CODES
+    ]
+    recommendations = others[:_MAX_FINDINGS] + heating[:_MAX_FINDINGS]
     if recommendations:
         if spanish:
             parts.append("Hallazgos y acciones:")
@@ -537,17 +568,24 @@ def _report_from_deps(deps: AdvisorDeps) -> EnergyReport:
     from energy_advisor.agent.models import DataGap, Recommendation
 
     metrics = deps.period_metrics()
-    recommendations = [
-        Recommendation(
-            finding_type=finding.code,
-            title=finding.title,
-            action=finding.title,
-            estimated_savings_eur=finding.estimated_impact_eur,
-            confidence="high",
-            evidence=finding.title,
+    recommendations = []
+    for finding in deps.findings():
+        title = action = evidence = finding.title
+        if finding.code in THERMAL_FINDING_CODES:
+            title, action, evidence = (
+                heating_report_text(finding.code, part, finding.evidence, deps.language)
+                for part in ("title", "action", "evidence")
+            )
+        recommendations.append(
+            Recommendation(
+                finding_type=finding.code,
+                title=title,
+                action=action,
+                estimated_savings_eur=finding.estimated_impact_eur,
+                confidence="high",
+                evidence=evidence,
+            )
         )
-        for finding in deps.findings()
-    ]
     return EnergyReport(
         summary="Engine figures for this analysis window.",
         period_days=metrics.period_days,
@@ -571,6 +609,10 @@ def _format_kwh(value: Decimal | float | int | None) -> str:
         return "missing"
     amount = value if isinstance(value, Decimal) else Decimal(str(value))
     return str(amount.quantize(_KWH_PLACES, rounding=ROUND_HALF_UP))
+
+
+def _heating_prompt_line(code: str, evidence: str) -> str:
+    return f"- {code}: {evidence}"
 
 
 def _finding_prompt_line(code: str, title: str, impact: Decimal | None) -> str:
@@ -726,6 +768,8 @@ def _sensor_coverage_lines(deps: AdvisorDeps) -> list[str]:
         "hourly battery SoC",
         "battery SoC",
     )
+    if deps.thermal_findings:
+        available.append("heating activity and setpoint history (no energy readings)")
     available.append(f"tariff type {setup.tariff_kind}")
     if setup.tariff_kind == "flat":
         not_tracked.append("time-of-use tariff schedule")
