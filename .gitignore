@@ -41,4 +41,4 @@ config.yaml
 .vscode/
 
 # Claude Code loop plan/checklist files (local working state, never committed)
-*_PLAN.md
+/*_PLAN.md

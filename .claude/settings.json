@@ -9,7 +9,6 @@
       "Bash(git diff*)",
       "Bash(git log*)",
       "Bash(git branch*)",
-      "Bash(OLLAMA_BASE_URL=*inspect eval*)",
       "Bash(curl -fsS *11434/api/tags*)"
     ],
     "deny": [
