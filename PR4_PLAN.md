@@ -31,7 +31,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 - [x] Fixtures: each threshold just below and at its limit, gaps, unavailable, missing `hvac_action`, DST, °F, heating off at Analyze time.
 - [x] Fixture with ~3600 rows of which only ~50 are transitions: all collapse correctly, nothing is truncated, and runtimes match the uncollapsed rows.
 - [x] Raw cap, and a history timeout that still returns a report.
-- [ ] Privacy: injected names and attributes in history never reach findings, the summary or prompts. Client: GET only.
+- [x] Privacy: injected names and attributes in history never reach findings, the summary or prompts. Client: GET only.
 - [x] Proposals: stable IDs and hashes, bounds, protected entities, approve path with a history-backed automation.
 - [ ] Inspect eval: heating-history and injection scenarios; a scorer checking hours against the engine.
 - [ ] `ruff check .`, `pytest`, offline eval, `reviewer` subagent before the PR.

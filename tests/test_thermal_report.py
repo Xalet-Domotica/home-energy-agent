@@ -31,13 +31,14 @@ from energy_advisor.engine.thermal import (
     THERMAL_FINDING_CODES,
     climate_window,
     detect_thermal_findings,
+    summarize_climate,
 )
 from energy_advisor.formatters import (
     DeterministicResult,
     format_deterministic,
     format_energy_report,
 )
-from energy_advisor.ha_client import HomeAssistantClient
+from energy_advisor.ha_client import ClimateHistory, HomeAssistantClient
 
 pydantic_models.ALLOW_MODEL_REQUESTS = False
 
@@ -47,37 +48,55 @@ _NOW = DEMO_END
 _CODES = ["overnight_heating", "high_daytime_setpoint"]
 
 
-def _injected_findings() -> list[Finding]:
-    """Findings from a week of history whose names and attributes carry injected text."""
+def _injected_rows() -> list[dict[str, object]]:
+    """A week of raw history rows with injected text in every field HA could put it."""
     start, _ = climate_window(_NOW)
-    rows = []
+    rows: list[dict[str, object]] = []
     for day in range(7):
-        for hour, action, state in (
-            (0, "heating", "heat"),
-            (3, "idle", "heat"),
-            (12, _INJECTION, "heat"),
-            (13, "idle", "heat"),
+        for hour, state, action, setpoint in (
+            (0, "heat", "heating", 22.0),
+            (3, "heat", "idle", 22.0),
+            (12, "heat", _INJECTION, 22.0),
+            (13, _INJECTION, "idle", 22.0),
+            (14, "heat", "idle", _INJECTION),
+            (15, "heat", "idle", 22.0),
         ):
+            at = (start + timedelta(days=day, hours=hour)).isoformat()
             rows.append(
                 {
                     "entity_id": _ENTITY,
                     "state": state,
-                    "last_updated": (start + timedelta(days=day, hours=hour)).isoformat(),
+                    "last_changed": at,
+                    "last_updated": at,
+                    "context": {"user_id": _INJECTION},
                     "attributes": {
                         "friendly_name": _INJECTION,
                         "preset_mode": _INJECTION,
+                        "preset_modes": [_INJECTION],
+                        "current_temperature": _INJECTION,
+                        _INJECTION: _INJECTION,
                         "hvac_action": action,
-                        "temperature": 22.0,
+                        "temperature": setpoint,
                     },
                 }
             )
-    client = HomeAssistantClient(
-        "http://ha.local:8123",
-        "test-token",
-        httpx.MockTransport(lambda request: httpx.Response(200, json=[rows])),
-    )
-    histories = client.fetch_climate_history(*climate_window(_NOW), [_ENTITY])
-    return detect_thermal_findings(histories, _NOW)
+    # A row for an entity nobody asked for, named with the injected text.
+    rows.append(rows[0] | {"entity_id": _INJECTION})
+    return rows
+
+
+def _injected_histories(seen: list[httpx.Request] | None = None) -> dict[str, ClimateHistory]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(200, json=[_injected_rows()])
+
+    client = HomeAssistantClient("http://ha.local:8123", "test-token", httpx.MockTransport(handler))
+    return client.fetch_climate_history(*climate_window(_NOW), [_ENTITY])
+
+
+def _injected_findings() -> list[Finding]:
+    return detect_thermal_findings(_injected_histories(), _NOW)
 
 
 def _deps(language: str = "en", findings: list[Finding] | None = None) -> AdvisorDeps:
@@ -207,24 +226,37 @@ def test_heating_survives_the_finding_cap() -> None:
     assert all(f"- {code}: " in prompt for code in _CODES)
 
 
-def test_injected_history_text_never_reaches_findings_or_prompts() -> None:
+@pytest.mark.parametrize("language", ["en", "es"])
+def test_injected_history_text_never_reaches_findings_or_prompts(language: str) -> None:
     seen: list[str] = []
+    requests: list[httpx.Request] = []
 
     def model(messages: list[object], info: AgentInfo) -> ModelResponse:
         seen.append(repr(messages))
         return ModelResponse(parts=[TextPart("A read-only summary.")])
 
-    deps = _deps()
+    histories = _injected_histories(requests)
+    features = summarize_climate(histories, _NOW)
+    deps = _deps(language, detect_thermal_findings(histories, _NOW))
     report = run_analysis_sync(deps.config, deps.data_source, deps=deps, model=FunctionModel(model))
     seen += [
+        repr(histories),
+        repr(features),
         repr(deps.findings()),
         report.model_dump_json(),
+        format_energy_report(report, language=language),
+        summary_prompt(report, caller_prompt=None, findings=deps.findings()),
         followup_context_prompt("why?", deps, report),
         followup_tool_prompt("why?", deps, report),
+        deterministic_followup_answer(deps, report),
     ]
 
+    # The week was really analyzed, and the model really saw the heating findings.
+    assert [item.finding_type for item in _heating(report)] == _CODES
+    assert [(item.entity_id, item.days_covered) for item in features] == [(_ENTITY, 7)]
     assert _ENTITY in seen[0] and HEATING_RULE in seen[0]
     assert all(_INJECTION not in item for item in seen)
+    assert [request.method for request in requests] == ["GET"]
 
 
 @pytest.mark.parametrize(
