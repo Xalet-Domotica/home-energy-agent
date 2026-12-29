@@ -14,13 +14,16 @@ import httpx
 import pytest
 
 import energy_advisor
+from energy_advisor.demo_data import DEMO_END, DEMO_TARIFF, DemoDataSource
 from energy_advisor.engine.proposals import (
     AutomationAction,
     AutomationProposal,
     AutomationSpec,
     AutomationTrigger,
+    build_proposals,
     payload_hash,
 )
+from energy_advisor.engine.thermal import climate_window, detect_thermal_findings
 from energy_advisor.events import EventStore, EventStoreError, ProposalEvent
 from energy_advisor.gateway.digest import approval_digest, config_ids, planned_writes
 from energy_advisor.gateway.executor import (
@@ -215,6 +218,31 @@ def _state(store: EventStore) -> str:
     return proposal_state(
         store.events(_PROPOSAL_ID), payload_hash=payload_hash(_proposal()), in_flight=False
     )
+
+
+def test_approve_applies_a_history_backed_setback_with_heating_off(
+    tmp_path: Path, home: FakeHome
+) -> None:
+    start, end = climate_window(DEMO_END)
+    histories = DemoDataSource().fetch_climate_history(start, end, [_CLIMATE])
+    inventory = _inventory("off")
+    (proposal,) = build_proposals(
+        inventory,
+        detect_thermal_findings(histories, DEMO_END),
+        DEMO_TARIFF,
+        language="en",
+        total_gas_m3=8.0,
+    )
+    assert isinstance(proposal, AutomationProposal)
+    assert proposal.id == _PROPOSAL_ID
+    assert proposal.evidence["heating_nights"]
+    store = EventStore(tmp_path / "events.db")
+    store.record_created([(proposal.id, payload_hash(proposal))])
+
+    result = _approve(_gateway(store, home), proposal=proposal, inventory=inventory)
+
+    assert result.state == "applied"
+    assert home.configs == {item.config_id: item.config for item in planned_writes(proposal)}
 
 
 def test_approve_applies_exact_digested_configs(store: EventStore, home: FakeHome) -> None:
