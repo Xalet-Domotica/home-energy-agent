@@ -761,6 +761,17 @@ _WRONG_SUMMARIES = [
     "La consigna nocturna fue de 20 °C y la calefacción funcionó 15 horas.",
     "La consigna diurna fue alta durante 10 horas.",
     "The heating ran 12 hours, with a median setpoint of 20°C.",
+    "The living room ran 10 hours on all 7 days.",
+    "The living room ran 10 hours on 3 days.",
+    "The living room was warm for 10 h on 6 of 7 days.",
+    "The living room ran on 7 of 7 nights.",
+    "The heating ran 10 hours on 4 nights of 7.",
+    "The heating ran 10 hours on 4 nights. That is twenty hours a week.",
+    "The heating ran 10 hours daily.",
+    "The heating ran 3 hours daily.",
+    "The heating ran 10 hours on 4 nights of 6 days.",
+    "La calefacción funcionó 10 horas diarias.",
+    "The heating ran sixteen hours.",
 ]
 
 
@@ -1236,3 +1247,20 @@ def test_the_guard_keeps_summaries_with_engine_figures(summary: str) -> None:
     findings = SCENARIO_BY_NAME["heating_history"].findings
 
     assert heating_figure_problem(summary, findings, scope="summary") is None
+
+
+def test_the_eval_counts_how_often_the_guard_stepped_in() -> None:
+    from evals import energy_advisor_eval as module
+
+    counts = {"retried": 0, "replaced": 0}
+    scenario = SCENARIO_BY_NAME["heating_history"]
+    wrong = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart("The heating ran 40 hours.")])
+    )
+    token = module._GUARD_COUNTS.set(counts)
+    try:
+        asyncio.run(module.analyse_scenario(scenario, wrong))
+    finally:
+        module._GUARD_COUNTS.reset(token)
+
+    assert counts == {"retried": 1, "replaced": 1}

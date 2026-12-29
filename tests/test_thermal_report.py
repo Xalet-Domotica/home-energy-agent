@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pydantic_ai.models as pydantic_models
@@ -16,10 +17,16 @@ from pydantic_ai import ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
-from energy_advisor.agent.deps import AdvisorDeps, FindingView
+from energy_advisor.agent.deps import (
+    AdvisorDeps,
+    FindingView,
+    HourlyBreakdownHour,
+    HourlyDayBreakdown,
+)
 from energy_advisor.agent.harness import (
     HEATING_RULE,
     QA_CONTEXT_SYSTEM_PROMPT,
+    _hours_outside_window,
     cost_claimed_as_savings,
     deterministic_followup_answer,
     followup_context_prompt,
@@ -475,6 +482,9 @@ def test_ask_hourly_question_keeps_the_rows_before_the_findings(question: str) -
         "Was the heating on between 18 and 22?",
         "¿A qué hora se encendió la calefacción?",
         "Which hours did the thermostat heat?",
+        "Is the thermostat raising the overnight baseload?",
+        "¿La calefacción sube la factura de la luz de noche?",
+        "Is the heating to blame for the high bill at night?",
     ],
 )
 def test_ask_keeps_the_rows_unless_the_question_is_only_about_heating(question: str) -> None:
@@ -531,3 +541,38 @@ def test_daily_totals_mark_series_with_missing_hours(field: str, label: str) -> 
     assert re.search(rf" {label}=\d+\.\d\d \(partial, hours missing: 2\)", first), first
     assert first.count("partial") == 1
     assert totals[1:] == before[1:]
+
+
+def test_daily_totals_mark_days_the_window_only_partly_covers() -> None:
+    def day_totals(deps: AdvisorDeps) -> list[str]:
+        prompt = followup_context_prompt("How long did the heating run?", deps, None)
+        return [line for line in prompt.splitlines() if line.startswith("Date ")]
+
+    deps = _deps()
+    deps.days = 5
+    deps.end = deps.window()[1] - timedelta(hours=9)
+    totals = day_totals(deps)
+
+    # The window now starts and ends at 15:00.
+    assert "partial, hours missing: 15" in totals[0]
+    assert "partial, hours missing: 9" in totals[-1]
+    assert set(totals[1:-1]) < set(day_totals(_deps()))
+
+
+@pytest.mark.parametrize(("day", "hours"), [("2026-03-29", 23), ("2026-10-25", 25)])
+def test_a_full_day_with_a_clock_change_is_not_partial(day: str, hours: int) -> None:
+    zone = ZoneInfo("Europe/Madrid")
+    start = datetime.fromisoformat(day).replace(tzinfo=zone).astimezone(UTC)
+    readings = [
+        HourlyBreakdownHour(
+            timestamp=(start + timedelta(hours=n)).astimezone(zone),
+            hour=(start + timedelta(hours=n)).astimezone(zone).hour,
+            grid_import_kwh=Decimal(1),
+            grid_export_kwh=None,
+            solar_production_kwh=None,
+        )
+        for n in range(hours)
+    ]
+
+    assert _hours_outside_window(HourlyDayBreakdown(date=day, hours=readings)) == 0
+    assert _hours_outside_window(HourlyDayBreakdown(date=day, hours=readings[:-2])) == 2

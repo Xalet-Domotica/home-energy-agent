@@ -16,6 +16,7 @@ import inspect
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from datetime import UTC, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
@@ -32,6 +33,7 @@ from energy_advisor.agent.deps import (
     TariffAndSetup,
 )
 from energy_advisor.agent.heating_guard import (
+    HEATING_RETRIED,
     HeatingScope,
     ensure_heating_figures,
     heating_correction,
@@ -131,6 +133,7 @@ _HOURLY_ROWS_QUESTION = re.compile(
     r"time of day|when|morning|afternoon|evening|midday|midnight|noon|peaks?|"
     r"electric\w*|energy|power|usage|load|kwh|grid|solar|pv|"
     r"import\w*|export\w*|consum\w*|batter(?:y|ies)|evs?|car|charg\w*|"
+    r"baseload|bills?|costs?|luz|facturas?|cost(?:e|es|[oó])|"
     r"por hora|cada hora|qu[eé] horas?|horari[oa]s?|cu[aá]ndo|ma[ñn]ana|tarde|madrugada|"
     r"mediod[ií]a|medianoche|punta|picos?|el[eé]ctric\w*|electricidad|energ[ií]a|potencia|"
     r"red|solares|placas|bater[ií]as?|coche|cargador|carga|cargu[eé])\b|"
@@ -144,7 +147,7 @@ HOURLY_ROWS_OMITTED = (
     "Hourly rows are left out of this snapshot to keep it short; leaving them out is not "
     "a data gap. Hourly values cannot be given from this snapshot: do not estimate or "
     "invent them. The daily totals below were computed from the hourly readings, and "
-    "a total marked partial has hours with no reading."
+    "a total marked partial leaves out hours with no reading or outside the window."
 )
 AskStage = Literal["preparing_snapshot", "querying_model", "verifying_answer"]
 StageCallback = Callable[[AskStage], Awaitable[None] | None]
@@ -450,7 +453,7 @@ def _heating_check(
         )
         if problem is None:
             return None
-        _LOGGER.info("advisor reply has wrong or missing heating figures")
+        _LOGGER.info(HEATING_RETRIED)
         correction = heating_correction(problem, heating_sentence(findings, deps.language))
         return _neutral(correction, thermostat_labels(findings))
 
@@ -865,7 +868,21 @@ def _csv_hour_rows(day: HourlyDayBreakdown, *, columns: tuple[str, ...]) -> list
     return rows
 
 
+def _hours_outside_window(day: HourlyDayBreakdown) -> int:
+    """Hours of the local day that the window does not cover, as on its first and last day."""
+    if not day.hours:
+        return 0
+    midnight = day.hours[0].timestamp.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    following = midnight + timedelta(days=1)
+    if midnight.tzinfo is not None:
+        # In UTC, so a day with a clock change has its 23 or 25 hours.
+        midnight, following = midnight.astimezone(UTC), following.astimezone(UTC)
+    length = round((following - midnight).total_seconds() / 3600)
+    return max(0, length - len(day.hours))
+
+
 def _daily_total_line(day: HourlyDayBreakdown, *, columns: tuple[str, ...]) -> list[str]:
+    outside = _hours_outside_window(day)
     parts = [f"Date {day.date} totals:"]
     for column, label, field in (
         ("import_kwh", "import", "grid_import_kwh"),
@@ -877,7 +894,7 @@ def _daily_total_line(day: HourlyDayBreakdown, *, columns: tuple[str, ...]) -> l
             continue
         values = [getattr(hour, field) for hour in day.hours]
         total = _sum_kwh(values)
-        gaps = sum(value is None for value in values)
+        gaps = outside + sum(value is None for value in values)
         if gaps and total != "missing":
             total = f"{total} (partial, hours missing: {gaps})"
         parts.append(f"{label}={total}")

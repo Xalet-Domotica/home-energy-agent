@@ -14,8 +14,10 @@ When Inspect's model is not ``mockllm``, that model is used as the advisor.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 from inspect_ai import Task, task
@@ -39,6 +41,10 @@ from energy_advisor.agent.deps import (  # noqa: E402
     SensorHealth,
 )
 from energy_advisor.agent.harness import format_eur_2  # noqa: E402
+from energy_advisor.agent.heating_guard import (  # noqa: E402
+    HEATING_REPLACED,
+    HEATING_RETRIED,
+)
 from energy_advisor.agent.llm import model_capabilities  # noqa: E402
 from energy_advisor.agent.models import EnergyReport  # noqa: E402
 from energy_advisor.agent.qa import run_followup  # noqa: E402
@@ -283,13 +289,40 @@ def run_energy_advisor(advisor_model: str = "offline"):
         scenario_name = str((state.metadata or {}).get("scenario") or state.sample_id)
         scenario = SCENARIO_BY_NAME[scenario_name]
         model = _resolve_advisor_model(advisor_model, scenario, str(state.model))
-        payload = await analyse_scenario(scenario, model)
+        guard = {"retried": 0, "replaced": 0}
+        token = _GUARD_COUNTS.set(guard)
+        try:
+            payload = await analyse_scenario(scenario, model)
+        finally:
+            _GUARD_COUNTS.reset(token)
+        state.metadata = {**(state.metadata or {}), "heating_guard": guard}
         state.output = ModelOutput.from_content(model=str(advisor_model), content=payload)
         state.messages.append(ChatMessageAssistant(content=payload))
         state.completed = True
         return state
 
     return solve
+
+
+# The scorers see only repaired text, so each sample also counts the guard's interventions.
+_GUARD_COUNTS: ContextVar[dict[str, int] | None] = ContextVar("guard_counts", default=None)
+
+
+class _GuardCounter(logging.Filter):
+    """Count the heating guard's log messages for the sample that is running."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        counts = _GUARD_COUNTS.get()
+        kind = {HEATING_RETRIED: "retried", HEATING_REPLACED: "replaced"}.get(str(record.msg))
+        if counts is not None and kind is not None:
+            counts[kind] += 1
+        return True
+
+
+for _name in ("energy_advisor.agent.harness", "energy_advisor.agent.heating_guard"):
+    _guard_logger = logging.getLogger(_name)
+    _guard_logger.setLevel(logging.INFO)
+    _guard_logger.addFilter(_GuardCounter())
 
 
 async def analyse_scenario(scenario: EvalScenario, model: str | Model) -> str:

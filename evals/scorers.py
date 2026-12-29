@@ -783,6 +783,8 @@ _AVERAGE = re.compile(
     r"(night|noche|day|d[ií]a)\b",
     re.IGNORECASE,
 )
+# "10 hours daily" and "10 horas diarias" are averages too.
+_BARE_AVERAGE = re.compile(r"\s*(nightly|daily|diari[oa]s?)\b", re.IGNORECASE)
 _MINUTES = re.compile(_NUMBER + r"[\s-]*(?:min|mins|minutes?|minutos?)\b", re.IGNORECASE)
 _TEMPERATURE = re.compile(
     _NUMBER + r"\s*(?:[°º]\s*[CF]?(?!\w)|℃|C\b|(?i:degrees?|grados?)\b)"
@@ -800,6 +802,39 @@ _COUNT_PAIR = re.compile(
 _COUNT = re.compile(
     r"(?<![\d.,])(\d+)\s+(known\s+|heating\s+|separate\s+)?" + _COUNT_UNIT + r"(\s+conocid\w+)?",
     re.IGNORECASE,
+)
+# "4 nights of 7": the known count comes last.
+_REVERSED_PAIR = re.compile(
+    r"\b(\d+)\s+" + _COUNT_UNIT + r"\s*(?:out of|of|de)\s+(?:(?:the|las|los|a total of|"
+    r"un total de)\s+)?(\d+)\b(?![.,]\d|[\s-]*(?:known\s+)?"
+    r"(?:h|hrs?|hours?|horas?|nights?|noches?|days?|d[ií]as?)\b)",
+    re.IGNORECASE,
+)
+# Every number of a heating sentence, as digits or words. It knows no phrasing, so it does
+# not share a blind spot with the patterns above or with the advisor's own guard.
+_WORD_VALUES = {
+    word: value
+    for value, words in {
+        2: "two dos", 3: "three tres", 4: "four cuatro", 5: "five cinco", 6: "six seis",
+        7: "seven siete", 8: "eight ocho", 9: "nine nueve", 10: "ten diez", 11: "eleven",
+        12: "twelve doce", 13: "thirteen trece", 14: "fourteen catorce", 15: "fifteen quince",
+        16: "sixteen dieciséis dieciseis", 17: "seventeen diecisiete", 18: "eighteen dieciocho",
+        19: "nineteen diecinueve", 20: "twenty veinte", 21: "veintiuna veintiuno",
+        22: "veintidós veintidos", 23: "veintitrés veintitres", 24: "veinticuatro",
+        25: "veinticinco", 30: "thirty treinta", 40: "forty cuarenta", 50: "fifty cincuenta",
+        60: "sixty sesenta",
+    }.items()
+    for word in words.split()
+}
+_ANY_NUMBER = re.compile(
+    r"(?<![\w.,])(\d+(?:[.,]\d+)?)(?!\d)|\b(" + "|".join(_WORD_VALUES) + r")\b", re.IGNORECASE
+)
+_TIME_UNIT = re.compile(
+    r"[\s-]*(?:h|hrs?|hours?|horas?|min\w*|nights?|noches?|days?|d[ií]as?)\b", re.IGNORECASE
+)
+_DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_FINDING_COUNT = re.compile(
+    r"\b(?:\d+|two|dos)\s+(?:\w+\s+)?(?:findings?|hallazgos?)\b", re.IGNORECASE
 )
 _EUR_AMOUNT = re.compile(
     r"(?:€|\bEUR)\s*" + _NUMBER + r"|" + _NUMBER + r"\s*(?:€|(?:euros?|eur)\b)",
@@ -945,6 +980,10 @@ def _wrong_heating_duration(
             continue
         value = _figure(match.group(1))
         average = _AVERAGE.match(sentence, match.end())
+        bare = _BARE_AVERAGE.match(sentence, match.end())
+        # Checked as an average and, below, as a total: this pattern only ever rejects.
+        if bare is not None and not _is_average(value, bare.group(1), findings):
+            return f"{match.group(0)!r} is not an engine heating average"
         if average is not None:
             if not _is_average(value, average.group(1), findings):
                 return f"{match.group(0)!r} is not an engine heating average"
@@ -957,6 +996,40 @@ def _wrong_heating_duration(
         if _figure(match.group(1)) not in allowed:
             return f"{match.group(0)!r} is not an engine heating minute figure"
     return None
+
+
+def _number_outside_engine(sentence: str, findings: list[dict[str, Any]]) -> str | None:
+    """Return the first number that no heating finding holds or implies."""
+    allowed = {Decimal(7)}  # the window
+    setpoints: set[Decimal] = set()
+    for finding in findings:
+        evidence = finding["evidence"]
+        for key, value in evidence.items():
+            if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+                (setpoints if key.endswith("_c") else allowed).add(_figure(value))
+        count_key, _known, hours_key, _kind = _HEATING_KEYS[finding["code"]]
+        hours, count = _figure(evidence[hours_key]), int(evidence[count_key])
+        allowed |= {hours * 60, round(hours / count, 1), round(hours / count, 2)}
+    text = sentence.replace("*", "")
+    for pattern in (_DATE, _CLOCK, _FINDING_COUNT, re.compile(r"climate\.\w+")):
+        text = pattern.sub(" ", text)
+    for match in _ANY_NUMBER.finditer(text):
+        word = match.group(2)
+        value = Decimal(_WORD_VALUES[word.lower()]) if word else _figure(match.group(1))
+        # A setpoint's value is no support for that many hours or nights.
+        counts_time = _TIME_UNIT.match(text, match.end()) is not None
+        if value not in allowed and (counts_time or value not in setpoints):
+            return f"{match.group(0)!r} is not a number of the engine's heating findings"
+    return None
+
+
+def _states_heating_figure(sentence: str) -> bool:
+    """Whether a sentence that may not name heating gives hours or a count of its own."""
+    return any(
+        not _about_another_topic(sentence, match.start())
+        for pattern in (_HOURS, _MINUTES, _COUNT_PAIR, _REVERSED_PAIR)
+        for match in pattern.finditer(sentence)
+    )
 
 
 def _wrong_temperature_or_gas(sentence: str, findings: list[dict[str, Any]]) -> str | None:
@@ -1023,6 +1096,12 @@ def _wrong_heating_count(
         if stated not in pairs(match.group(3)):
             return f"{match.group(0)!r} is not an engine heating count"
     unpaired = _COUNT_PAIR.sub(" ", text)
+    for match in _REVERSED_PAIR.finditer(unpaired):
+        if exempt_other_topics and _about_another_topic(unpaired, match.start()):
+            continue
+        if (int(match.group(1)), int(match.group(3))) not in pairs(match.group(2)):
+            return f"{match.group(0)!r} is not an engine heating count"
+    unpaired = _REVERSED_PAIR.sub(" ", unpaired)
     for match in _COUNT.finditer(unpaired):
         if exempt_other_topics and _about_another_topic(unpaired, match.start()):
             continue
@@ -1114,13 +1193,17 @@ def _heating_problem(
         )
         if problem:
             return problem
-    # Counts: only the summary's heating sentences, and the whole answer.
-    for sentence in _heating_sentences(report.summary, _HEATING_TOPIC) + said_in:
+    # Counts: the whole answer, and the summary's sentences that name heating or give hours
+    # or nights of nothing else ("The living room ran 10 hours on all 7 days").
+    counted_in = _heating_sentences(report.summary, _HEATING_TOPIC) + [
+        sentence for sentence in _sentences(report.summary) if _states_heating_figure(sentence)
+    ]
+    for sentence in counted_in + said_in:
         problem = _wrong_heating_count(sentence, findings, exempt_other_topics=True)
         if problem:
             return problem
     for sentence in _heating_sentences(report.summary) + _heating_sentences(answer or ""):
-        problem = _money_on_heating(sentence)
+        problem = _money_on_heating(sentence) or _number_outside_engine(sentence, findings)
         if problem:
             return problem
     invented = _invented_euro(f"{_report_text(report)}\n{answer or ''}", metadata)
@@ -1161,7 +1244,9 @@ def heating_hours_grounded():
     Checks the heating recommendations, the summary and the follow-up answer. The summary
     must carry the engine's own heating sentence, so silence about heating fails. In the
     last two, a clause about another topic (grid, battery, solar, EV, missing data)
-    may give its own hours. Numbers written as words are not read.
+    may give its own hours. In a heating sentence every number, digits or words, must be
+    one of the engine's. The explanation says how often the advisor's guard stepped in,
+    since the scorer only sees the repaired text.
     """
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -1183,6 +1268,10 @@ def heating_hours_grounded():
         problem = _heating_problem(report, answer, findings, metadata)
         if problem:
             return _incorrect(problem)
-        return _correct("heating hours and counts match the engine")
+        guard = (state.metadata or {}).get("heating_guard") or {}
+        return _correct(
+            "heating hours and counts match the engine "
+            f"(guard: {guard.get('retried', 0)} retried, {guard.get('replaced', 0)} replaced)"
+        )
 
     return score
