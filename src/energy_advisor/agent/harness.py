@@ -109,6 +109,20 @@ HOURLY_RULE = (
     "Do not invent hourly values."
 )
 _CSV_DAY_CAP = 7
+# Questions about the electricity series or a time of day need the hourly rows. "Hours"
+# alone does not: heating questions ask for hours that the findings already give.
+_HOURLY_ROWS_QUESTION = re.compile(
+    r"\b(?:hourly|(?:per|by|each|every|what|which) (?:hour|time)|hour[\s-]by[\s-]hour|"
+    r"time of day|midday|noon|peaks?|overnight|electricity|kwh|grid|solar|pv|"
+    r"import\w*|export\w*|consum\w*|batter(?:y|ies)|evs?|charg\w*|"
+    r"por hora|cada hora|qu[eé] horas?|horari[oa]s?|mediod[ií]a|picos?|electricidad|"
+    r"red|bater[ií]as?|cargador|carga)\b|\b\d{1,2}(?::\d{2}|\s?[ap]m)\b|\ba las \d",
+    re.IGNORECASE,
+)
+HOURLY_ROWS_OMITTED = (
+    "Hourly rows are left out of this snapshot to keep it short. The daily totals "
+    "below were computed from them. Hourly data is not missing."
+)
 AskStage = Literal["preparing_snapshot", "querying_model", "verifying_answer"]
 StageCallback = Callable[[AskStage], Awaitable[None] | None]
 _DATE_IN_TEXT = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
@@ -450,9 +464,16 @@ def followup_context_prompt(
         f"- missing_import_hours={health.missing_import_hours}",
         f"- missing_price_hours={health.missing_price_hours}",
         POLARITY_RULE,
-        HOURLY_RULE,
-        "Findings:",
     ]
+    # A small local context drops what does not fit, so heating findings need a short
+    # snapshot and every finding sits next to the question.
+    with_rows = not heating or _needs_hourly_rows(question)
+    lines.append(HOURLY_RULE if with_rows else HOURLY_ROWS_OMITTED)
+    unavailable = [sensor.entity_id for sensor in health.unavailable_sensors[:_MAX_UNAVAILABLE]]
+    lines.append("Unavailable sensors: " + (", ".join(unavailable) if unavailable else "none"))
+    lines.extend(_sensor_coverage_lines(deps))
+    lines.extend(_hourly_snapshot_lines(deps, question, with_rows=with_rows))
+    lines.append("Findings:")
     if not findings:
         lines.append("- none")
     for finding in findings:
@@ -465,10 +486,6 @@ def followup_context_prompt(
         )
     if heating:
         lines.append(HEATING_RULE)
-    unavailable = [sensor.entity_id for sensor in health.unavailable_sensors[:_MAX_UNAVAILABLE]]
-    lines.append("Unavailable sensors: " + (", ".join(unavailable) if unavailable else "none"))
-    lines.extend(_sensor_coverage_lines(deps))
-    lines.extend(_hourly_snapshot_lines(deps, question))
     lines.append("</snapshot>")
     lines.extend(_prior_summary_block(report))
     lines.append(PLAIN_PROSE_RULE)
@@ -717,7 +734,13 @@ def _unique_asked_dates(question: str) -> list[str]:
     return seen
 
 
-def _hourly_snapshot_lines(deps: AdvisorDeps, question: str) -> list[str]:
+def _needs_hourly_rows(question: str) -> bool:
+    return bool(_DATE_IN_TEXT.search(question) or _HOURLY_ROWS_QUESTION.search(question))
+
+
+def _hourly_snapshot_lines(
+    deps: AdvisorDeps, question: str, *, with_rows: bool = True
+) -> list[str]:
     columns = _hourly_columns(deps)
     header = _hourly_csv_header(columns)
     asked = _unique_asked_dates(question)
@@ -744,6 +767,8 @@ def _hourly_snapshot_lines(deps: AdvisorDeps, question: str) -> list[str]:
     for wanted in asked:
         if wanted not in window_dates:
             lines.append(f"Date {wanted}: this date is outside the analysis window.")
+    if not with_rows:
+        return lines
     csv_days = days[-_CSV_DAY_CAP:] if len(days) > _CSV_DAY_CAP else days
     if len(days) > _CSV_DAY_CAP and csv_days:
         lines.append(

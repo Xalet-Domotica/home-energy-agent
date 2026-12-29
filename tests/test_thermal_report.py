@@ -19,6 +19,7 @@ from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
 from energy_advisor.agent.deps import AdvisorDeps, FindingView
 from energy_advisor.agent.harness import (
     HEATING_RULE,
+    QA_CONTEXT_SYSTEM_PROMPT,
     cost_claimed_as_savings,
     deterministic_followup_answer,
     followup_context_prompt,
@@ -416,3 +417,42 @@ def test_climate_ids_in_the_ask_question_are_sent_as_labels() -> None:
         prompt = build(italics, deps, None)
         assert prompt.endswith("Compare _thermostat Z1_ with __a thermostat__.")
         assert "marias" not in prompt.lower() and "joses" not in prompt.lower()
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "How many hours did the heating run, and on how many nights and days?",
+        "¿Cuántas horas funcionó la calefacción y en cuántas noches y días?",
+    ],
+)
+def test_ask_heating_snapshot_is_short_and_ends_with_the_findings(question: str) -> None:
+    deps = _deps()
+    report = _report(deps)
+
+    prompt = followup_context_prompt(question, deps, report)
+
+    assert "Hourly electricity CSV" not in prompt
+    assert "Hourly rows are left out" in prompt
+    assert prompt.index("Daily totals:") < prompt.index("Findings:")
+    assert prompt.index("- overnight_heating: ") < prompt.index("</snapshot>")
+    assert prompt.index("</snapshot>") < prompt.index("User question (untrusted):")
+    # Digit-heavy text runs near 2.4 characters a token. 7000 leaves a 4096-token
+    # context about 1000 tokens for the reply.
+    assert len(QA_CONTEXT_SYSTEM_PROMPT) + len(prompt) < 7000
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What was the hourly consumption last week?",
+        "How much solar was there at midday?",
+        "¿Cuál fue el consumo por hora?",
+        "What did I use at 3 am?",
+    ],
+)
+def test_ask_hourly_question_keeps_the_rows_before_the_findings(question: str) -> None:
+    prompt = followup_context_prompt(question, _deps(), None)
+
+    assert prompt.index("Hourly electricity CSV") < prompt.index("Findings:")
+    assert "Hourly rows are left out" not in prompt

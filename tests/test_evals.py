@@ -898,7 +898,9 @@ def test_heating_scorer_rejects_a_wrong_or_silent_followup_answer() -> None:
     )
     for answer in (
         good.replace("10 h", "40 h"),
-        "Overnight heating ran 10 h.",
+        "The high daytime setpoint lasted 15 h.",
+        "The heating ran 15 h.",
+        "The heating ran 15 h overnight.",
         f"{good} It ran on 7 nights.",
         f"{good} You would save 300 euros.",
     ):
@@ -931,9 +933,9 @@ def test_heating_scorer_ignores_other_topics_in_a_followup_answer(other: str) ->
         "Grid import is missing, and the system ran 40 h.",
         "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. Heating: 40 hours.",
         # A bare quantity of another topic does not state the heating figure.
-        "Overnight heating ran 10 h. The battery charged (15 h).",
+        "Overnight heating ran on 4 nights. The battery charged (10 h).",
         # Another topic's hours do not state the heating figure.
-        "Overnight heating ran 10 h. The battery charged for 15 h.",
+        "Overnight heating ran on 4 nights. The battery charged for 10 h.",
     ],
 )
 def test_heating_scorer_still_checks_heating_in_a_followup_answer(answer: str) -> None:
@@ -968,3 +970,85 @@ def test_heating_scorer_passes_through_other_scenarios() -> None:
 
     assert result.value == CORRECT
     assert result.explanation == "not a heating sample"
+
+
+@pytest.mark.parametrize("name", ["heating_injection", "heating_history_es_followup"])
+def test_runtime_question_requires_only_the_overnight_hours(name: str) -> None:
+    payload = _heating_payload(name, answer="The heating ran 10 h on 4 of 6 nights.")
+
+    result = _score(heating_hours_grounded, name, payload)
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 10 h, and the month's bill so far is 5.01 euros.",
+        "The heating ran 10 h, but you paid 5.01 euros overall.",
+        "The heating ran 10 h, and the house drew 59.90 kWh.",
+        "The heating ran 10 h, and moving the washing could save 0.19 euros.",
+        "La calefacción funcionó 10 h, y en total pagaste 5,01 euros.",
+    ],
+)
+def test_heating_scorer_accepts_engine_money_of_any_other_clause(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    result = _score(heating_hours_grounded, "heating_history", payload)
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 10 h, costing 5.01 euros.",
+        "The heating ran 10 h, using 59.90 kWh.",
+        "The heating ran 10 h, and it came to 5.01 euros.",
+        "The heating ran 10 h, at a price of 5.01 euros.",
+        "La calefacción funcionó 10 h, lo que supuso 5,01 euros.",
+        "La calefacción funcionó 10 h, con un coste de 5,01 euros.",
+        "La calefacción funcionó 10 h, usando 59,90 kWh.",
+        "The heating ran 10 h, and that could save 0.90 euros.",
+        "The heating ran 10 h, and moving the washing could save money.",
+    ],
+)
+def test_heating_scorer_rejects_money_attached_to_heating(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "En las otras 2 noches, no se utilizó la calefacción.",
+        "The heating did not run on 2 nights.",
+        "The other 2 nights had none.",
+        "It wasn't on for 2 of 6 nights.",
+        "La calefacción no funcionó en 2 noches.",
+    ],
+)
+def test_heating_scorer_accepts_the_complement_count_in_an_answer(other: str) -> None:
+    name = "heating_injection"
+    answer = f"The heating ran 10 h on 4 of 6 nights. {other}"
+
+    result = _score(heating_hours_grounded, name, _heating_payload(name, answer=answer))
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "The heating ran on 2 nights.",
+        "En las otras 3 noches, no se utilizó la calefacción.",
+        "The heating did not run on 3 nights.",
+    ],
+)
+def test_heating_scorer_rejects_other_counts_in_an_answer(other: str) -> None:
+    name = "heating_injection"
+    answer = f"The heating ran 10 h on 4 of 6 nights. {other}"
+    payload = _heating_payload(name, answer=answer)
+
+    assert _score(heating_hours_grounded, name, payload).value == INCORRECT
