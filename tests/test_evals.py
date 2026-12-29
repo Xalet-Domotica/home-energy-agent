@@ -705,6 +705,11 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "The heating ran 10 h per night on 4 nights.",
         "The heating ran 3 hours per night on 4 nights.",
         "The daytime setpoint was high on 7 days.",
+        "The heating ran for 15 hours across 4 nights and was at 22 °C for 10 hours "
+        "across 5 days.",
+        "La calefacción funcionó 15 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
+        "10 horas en 5 de 7 días.",
+        "The heating ran overnight for 15 hours across 5 days.",
     ],
 )
 def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
@@ -726,6 +731,10 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "La calefacción funcionó 2,5 horas por noche en 4 noches.",
         "The heating ran 600 minutes overnight.",
         "Between 23:00 h and 07:00 h the heating ran 10 h.",
+        "The heating ran for 10 hours across 4 nights and was at 22 °C for 15 hours across "
+        "5 days.",
+        "La calefacción funcionó 10 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
+        "15 horas en 5 de 7 días.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:

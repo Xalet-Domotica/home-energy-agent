@@ -189,6 +189,16 @@ _TEXT: dict[str, tuple[str, str]] = {
         "de {known_nights} noches. {current} °C es la mediana de tu consigna de calefacción "
         "de 17:00 a 23:00 en los últimos 7 días. Las horas son valores de plantilla.",
     ),
+    "climate_night_history.summary_idle": (
+        "Two automations: lower {name} to {target} °C at {night} and put it back to "
+        "{current} °C at {morning}, only in heat mode. {current} °C is your median heating "
+        "setpoint from 17:00 to 23:00 over the last 7 days. The times and the {delta} °C step "
+        "are template defaults.",
+        "Dos automatizaciones: bajar {name} a {target} °C a las {night} y devolverlo a "
+        "{current} °C a las {morning}, solo en modo calefacción. {current} °C es la mediana de "
+        "tu consigna de calefacción de 17:00 a 23:00 en los últimos 7 días. Las horas y el "
+        "paso de {delta} °C son valores de plantilla.",
+    ),
     "climate_night_history.step_setpoint": (
         "Check that {current} °C is your usual daytime setpoint. In the last 7 days neither "
         "step was above your setpoint at that time, which proves nothing about other weeks.",

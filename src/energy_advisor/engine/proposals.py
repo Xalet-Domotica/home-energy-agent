@@ -499,16 +499,44 @@ def _history_setback(
     ):
         return _manual_heating(entity_id, finding, name, language)
 
+    values = {
+        "heating_nights": str(finding.evidence.get("heating_nights", "?")),
+        "known_nights": str(finding.evidence.get("known_nights", "?")),
+    }
+    return _history_night_card(
+        entity_id,
+        name,
+        (day, target),
+        "climate_night_history.summary",
+        values,
+        dict(finding.evidence),
+        language,
+    )
+
+
+def _history_night_card(
+    entity_id: str,
+    name: str,
+    setpoints: tuple[float, float],
+    summary_key: str,
+    extra: Mapping[str, str],
+    evidence: dict[str, float | int | str],
+    language: Language,
+) -> AutomationProposal:
+    """The card restoring the evening median of ``setpoints`` ``(day, target)``.
+
+    Both history paths use it, so the same setpoints give the same payload.
+    """
+    day, target = setpoints
     code = "climate_night_setback"
     values = {
         "name": name,
         "current": f"{day:g}",
         "target": f"{target:g}",
+        "delta": f"{SETBACK_DEGREES:g}",
         "night": SETBACK_AT[:5],
         "morning": RESTORE_AT[:5],
-        "heating_nights": str(finding.evidence.get("heating_nights", "?")),
-        "known_nights": str(finding.evidence.get("known_nights", "?")),
-    }
+    } | dict(extra)
     specs = _setpoint_specs(
         entity_id,
         "climate_night_history",
@@ -521,7 +549,7 @@ def _history_setback(
         source="inventory",
         code=code,
         title=text(f"{code}.title", language, **values),
-        summary=text("climate_night_history.summary", language, **values),
+        summary=text(summary_key, language, **values),
         steps=tuple(
             text(key, language, **values)
             for key in (
@@ -532,7 +560,7 @@ def _history_setback(
             )
         ),
         affected_entities=(entity_id,),
-        evidence=dict(finding.evidence),
+        evidence=evidence,
         automations=specs,
     )
 
@@ -611,23 +639,23 @@ def _night_setback(
     language: Language,
     limits: Mapping[str, float] | None,
 ) -> AutomationProposal | None:
-    """Lower a heating climate overnight and restore its scanned setpoint."""
+    """Lower a heating climate overnight and restore its usual setpoint.
+
+    With history that is the evening median, whatever the time of the scan. Only a
+    climate without history gets the scanned setpoint restored.
+    """
     if entity is None:
         return None
-    current = entity.temperature
     if entity.domain != "climate" or not entity.available or entity.state != "heat":
         return None
+    if limits is not None:
+        return _usual_setback(entity, language, limits)
+    current = entity.temperature
     if current is None or not math.isfinite(current):
         return None
     target = float(Decimal(str(current)) - Decimal(str(SETBACK_DEGREES)))
     if not all(SAFE_SETPOINT_MIN <= value <= SAFE_SETPOINT_MAX for value in (current, target)):
         return None
-    # ``None``: no history to check against, so the scanned setpoint is all there is.
-    if limits is not None and not _never_raises(
-        limits, (target, "min_setpoint_23_07_c"), (current, "min_setpoint_07_c")
-    ):
-        return None
-
     code = "climate_night_setback"
     values = {
         "name": _label(entity),
@@ -656,6 +684,29 @@ def _night_setback(
         ),
         affected_entities=(entity.entity_id,),
         automations=specs,
+    )
+
+
+def _usual_setback(
+    entity: InventoryEntity, language: Language, limits: Mapping[str, float]
+) -> AutomationProposal | None:
+    """The night setback of a climate with history but no ``overnight_heating``."""
+    day = _half_degrees(limits.get("median_evening_setpoint_c"))
+    if day is None or not _can_automate(entity):
+        return None
+    target = day - SETBACK_DEGREES
+    if not _safe(day, target) or not _never_raises(
+        limits, (target, "min_setpoint_23_07_c"), (day, "min_setpoint_07_c")
+    ):
+        return None
+    return _history_night_card(
+        entity.entity_id,
+        _label(entity),
+        (day, target),
+        "climate_night_history.summary_idle",
+        {},
+        {},
+        language,
     )
 
 

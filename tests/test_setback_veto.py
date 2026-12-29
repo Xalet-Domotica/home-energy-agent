@@ -171,7 +171,7 @@ def _scanned(temperature: float) -> HomeInventory:
     ("changes", "current", "offered"),
     [
         (((0, 20.0),), 20.0, True),
-        (_MORNING_BOOST, 22.0, False),  # 23:00 -> 21 would raise an 18 °C night
+        (_MORNING_BOOST, 22.0, True),  # evening 18 °C, so 17 / 18 whatever the scan says
         (_EVENING_BOOST, 22.0, False),
         (_LATE_START, 21.0, False),  # 07:00 -> 21 would raise a 17 °C morning
     ],
@@ -219,3 +219,33 @@ def test_analysing_again_after_applying_gives_the_same_cards(
     assert {key: payload_hash(card) for key, card in after.items()} == {
         key: payload_hash(card) for key, card in before.items()
     }
+
+
+# A flat 22 °C home with idle nights, as it is after applying one history card.
+_AFTER_APPLYING = [((9, 21.0), (17, 22.0)), ((23, 21.0), (7, 22.0))]
+
+
+@pytest.mark.parametrize("changes", _AFTER_APPLYING, ids=["day", "night"])
+def test_the_time_of_the_scan_does_not_change_the_snapshot_setback(changes: Changes) -> None:
+    history = _history(changes, initial=22.0, heating=False)
+
+    by_day = _cards(history, _scanned(21.0))[_NIGHT]
+    by_evening = _cards(history, _scanned(22.0))[_NIGHT]
+
+    assert _automations({_NIGHT: by_day}) == {_NIGHT: [("23:00:00", 21.0), ("07:00:00", 22.0)]}
+    assert payload_hash(by_day) == payload_hash(by_evening)
+    assert "median heating setpoint" in by_day.summary
+    assert "scan time" not in by_day.summary
+
+
+def test_the_snapshot_setback_matches_the_history_card() -> None:
+    idle = _cards(_history((), initial=22.0, heating=False), _scanned(21.0))[_NIGHT]
+    heated = _cards(_history((), initial=22.0))[_NIGHT]
+
+    assert payload_hash(idle) == payload_hash(heated)
+
+
+def test_history_without_an_evening_setpoint_gets_no_snapshot_setback() -> None:
+    off = ClimateHistory((ClimateTransition(_START, "off", "off", None),))
+
+    assert _NIGHT not in _cards(off, _scanned(22.0))

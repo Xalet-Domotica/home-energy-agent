@@ -16,7 +16,7 @@ from pydantic_ai import ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from energy_advisor.agent.advisor import build_engine_report, run_analysis_sync
-from energy_advisor.agent.deps import AdvisorDeps
+from energy_advisor.agent.deps import AdvisorDeps, FindingView
 from energy_advisor.agent.harness import (
     HEATING_RULE,
     cost_claimed_as_savings,
@@ -25,6 +25,8 @@ from energy_advisor.agent.harness import (
     followup_tool_prompt,
     get_detected_findings,
     summary_prompt,
+    thermostat_labels,
+    with_entity_ids,
 )
 from energy_advisor.agent.models import EnergyReport, Recommendation
 from energy_advisor.agent.qa import deps_for_language, run_followup
@@ -210,7 +212,7 @@ def test_heating_reaches_the_ask_snapshot_and_its_fallback(language: str) -> Non
     prompt = followup_context_prompt("why?", deps, report)
 
     for code in _CODES:
-        assert f"- {code}: thermostat 1 " in prompt
+        assert f"- {code}: thermostat Z1 " in prompt
     assert _ENTITY not in prompt
     assert HEATING_RULE in prompt
     assert HEATING_RULE in followup_tool_prompt("why?", deps, report)
@@ -258,7 +260,7 @@ def test_injected_history_text_never_reaches_findings_or_prompts(language: str) 
     # The week was really analyzed, and the model really saw the heating findings.
     assert [item.finding_type for item in _heating(report)] == _CODES
     assert [(item.entity_id, item.days_covered) for item in features] == [(_ENTITY, 7)]
-    assert "thermostat 1" in seen[0] and HEATING_RULE in seen[0]
+    assert "thermostat Z1" in seen[0] and HEATING_RULE in seen[0]
     assert _ENTITY not in seen[0]
     assert all(_INJECTION not in item for item in seen)
     assert [request.method for request in requests] == ["GET"]
@@ -318,7 +320,7 @@ def test_a_model_sees_thermostats_by_number_and_the_user_by_entity_id() -> None:
 
     def model(messages: list[object], info: AgentInfo) -> ModelResponse:
         seen.append(repr(messages))
-        return ModelResponse(parts=[TextPart("Thermostat 1 and thermostat 2 ran at night.")])
+        return ModelResponse(parts=[TextPart("Thermostat Z1 and thermostat Z2 ran at night.")])
 
     report = run_analysis_sync(deps.config, deps.data_source, deps=deps, model=FunctionModel(model))
 
@@ -331,13 +333,75 @@ def test_a_model_sees_thermostats_by_number_and_the_user_by_entity_id() -> None:
     answer = asyncio.run(run_followup("why?", deps=deps, report=report, model=FunctionModel(model)))
     for text in (*seen, *prompts, repr(tool)):
         assert "marias" not in text and "climate.attic" not in text
-    assert "thermostat 2 " in prompts[0]
+    assert "thermostat Z2 " in prompts[0]
     assert [item.evidence["entity_id"] for item in tool if item.code in _CODES] == [
-        "thermostat 2",
-        "thermostat 2",
-        "thermostat 1",
-        "thermostat 1",
+        "thermostat Z2",
+        "thermostat Z2",
+        "thermostat Z1",
+        "thermostat Z1",
     ]
     assert "climate.marias_bedroom" in answer
     # The findings the user sees are untouched.
     assert deps.findings()[-1].evidence["entity_id"] in ids
+
+
+def _two_thermostats() -> list[FindingView]:
+    return [
+        FindingView(
+            code="overnight_heating",
+            severity="info",
+            title="t",
+            estimated_impact_eur=None,
+            evidence={"entity_id": entity_id},
+        )
+        for entity_id in ("climate.attic", "climate.living_room")
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lower the thermostat 1 °C at night.",
+        "Baja el termostato 1 °C por la noche.",
+        "Lower the thermostat 1.5 degrees.",
+        "Start the thermostat 1 hour earlier.",
+        "The sensor.z1 reading and the Z9 label are unknown.",
+    ],
+)
+def test_a_quantity_is_never_read_as_a_thermostat_label(text: str) -> None:
+    assert with_entity_ids(text, _two_thermostats()) == text
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("Thermostat Z1 ran.", "climate.attic ran."),
+        ("El termostato Z2 calentó.", "El climate.living_room calentó."),
+        ("Thermostats Z1 and Z2 ran.", "climate.attic and climate.living_room ran."),
+        ("Los termostatos Z1 y Z2.", "Los climate.attic y climate.living_room."),
+        ("Thermostat #Z1 and #Z2.", "climate.attic and climate.living_room."),
+        ("Lower thermostat Z2 1 °C.", "Lower climate.living_room 1 °C."),
+    ],
+)
+def test_every_form_of_a_label_gets_its_entity_id_back(reply: str, expected: str) -> None:
+    assert thermostat_labels(_two_thermostats()) == {
+        "climate.attic": "thermostat Z1",
+        "climate.living_room": "thermostat Z2",
+    }
+    assert with_entity_ids(reply, _two_thermostats()) == expected
+
+
+def test_climate_ids_in_the_ask_question_are_sent_as_labels() -> None:
+    findings = [
+        finding.model_copy(
+            update={"evidence": finding.evidence | {"entity_id": "climate.marias_bedroom"}}
+        )
+        for finding in _injected_findings()
+    ]
+    deps = _deps(findings=findings)
+    question = "Why did Climate.Marias_Bedroom heat, unlike climate.joses_office?"
+
+    for build in (followup_context_prompt, followup_tool_prompt):
+        prompt = build(question, deps, None)
+        assert prompt.endswith("Why did thermostat Z1 heat, unlike a thermostat?")
+        assert "marias" not in prompt.lower() and "joses" not in prompt.lower()

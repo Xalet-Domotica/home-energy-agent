@@ -271,7 +271,7 @@ def test_a_good_climate_read_adds_no_warning() -> None:
     assert not any("Climate history" in item for item in payload["warnings"])
 
 
-def test_the_snapshot_setback_is_vetoed_by_the_history_that_was_read() -> None:
+def test_the_snapshot_setback_takes_the_history_that_was_read() -> None:
     class Cold(Source):
         """18 °C all week, never heating, so no overnight finding."""
 
@@ -279,10 +279,12 @@ def test_the_snapshot_setback_is_vetoed_by_the_history_that_was_read() -> None:
             row = ClimateTransition(start, "heat", "idle", 18.0)
             return {_CLIMATE: ClimateHistory((row,))}
 
-    # The scan reads 21 °C: lowering to 20 at night would raise this home.
+    # The scan reads 21 °C: lowering to 20 and restoring 21 would raise this home.
     payload = _analyze(_settings(Cold()))
 
-    assert _SETBACK not in {item["id"] for item in payload["proposals"]}
+    card = next(item for item in payload["proposals"] if item["id"] == _SETBACK)
+    temperatures = [spec["actions"][0]["temperature"] for spec in card["automations"]]
+    assert temperatures == [17.0, 18.0]
 
 
 def test_heating_cards_stay_visible_beside_a_model_report() -> None:

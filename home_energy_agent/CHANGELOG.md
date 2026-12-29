@@ -4,13 +4,13 @@
 
 - Add two heating findings from the last 7 complete days of climate history: `overnight_heating` (at least 1.5 h on 3 nights) and `high_daytime_setpoint` (at least 21.5 °C for 2 h on 3 days). They have no kWh or euro figure.
 - Add a daytime setpoint reduction automation (09:00 to 17:00).
-- Automations built from history take their restore temperature from 17:00–23:00, round down to 0.5 °C, and are offered only if no step is above the lowest setpoint of the past week for its time. The same veto applies to the scan-based night setback when there is climate history. This proves only the past week.
+- Automations built from history take their restore temperature from 17:00–23:00, round down to 0.5 °C, and are offered only if no step is above the lowest setpoint of the past week for its time. When there is climate history, the scan-based night setback uses the same evening median and veto, so the time of the run does not change its values. This proves only the past week.
 - A manual heating card says that a setback applied earlier keeps running. These cards stay visible beside the model's recommendations.
 - With an `overnight_heating` finding, the night setback (23:00 to 07:00) is now built from history, so it also appears when the heating is off at analysis time.
 - Heating cards show total gas use in m³ (not only heating) when there is one gas meter. It is left out if the meter reading goes down.
 - A failed or timed-out climate read shows a warning in the panel.
 - Heating detection needs `hvac_action`. Fahrenheit and `heat_cool` setpoints are not used.
-- **Privacy:** when there is a heating finding and a model is configured, its numbers are sent to the model. The climate entity id is not: the model sees `thermostat 1`, `thermostat 2` and so on.
+- **Privacy:** when there is a heating finding and a model is configured, its numbers are sent to the model. The climate entity id is not: the model sees `thermostat Z1`, `thermostat Z2` and so on, also in place of ids typed in an Ask question.
 - Analyze can take longer. The `energy-advisor analyze` command does not include heating findings.
 
 ## 0.6.0

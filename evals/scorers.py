@@ -723,6 +723,13 @@ _BACK_REFERENCE = re.compile(
 _NET_COST = re.compile(r"net cost|coste neto", re.IGNORECASE)
 _NIGHT_TOPIC = re.compile(r"night|setback|noche|nocturn", re.IGNORECASE)
 _DAY_TOPIC = re.compile(r"daytime|by day|set-?point|de día|diurn|consigna", re.IGNORECASE)
+_DAY_COUNT = re.compile(
+    r"\d\s+(?:known\s+|heating\s+|separate\s+)?(?:days?|d[ií]as?)\b", re.IGNORECASE
+)
+# A comma followed by a space, so a decimal comma does not split.
+_CLAUSE_BREAK = re.compile(
+    r"[;:,]\s|\s(?:and|but|while|whereas|y|pero|mientras)\s", re.IGNORECASE
+)
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _HOURS = re.compile(_NUMBER + r"[\s-]*(?:h|hrs?|hours?|horas?)\b", re.IGNORECASE)
 _WINDOW_PHRASE = re.compile(
@@ -799,41 +806,74 @@ def _wrong_heating_figure(sentence: str, findings: list[dict[str, Any]]) -> str 
     return _wrong_heating_quantity(sentence, findings) or _wrong_heating_count(sentence, findings)
 
 
+def _clause_at(sentence: str, position: int) -> str:
+    """The clause of ``sentence`` that holds ``position``."""
+    start, end = 0, len(sentence)
+    for match in _CLAUSE_BREAK.finditer(sentence):
+        if match.end() <= position:
+            start = match.end()
+        elif match.start() >= position:
+            end = match.start()
+            break
+    return sentence[start:end]
+
+
+def _topics(sentence: str, position: int) -> tuple[bool, bool, bool]:
+    """``(night, day, day_setpoint)`` for the figure at ``position``.
+
+    Its own clause decides if it names only nights or only days, by word or by count.
+    Otherwise the whole sentence does.
+    """
+    clause = _WINDOW_PHRASE.sub(" ", _clause_at(sentence, position))
+    night = _NIGHT_TOPIC.search(clause) is not None
+    day = _DAY_TOPIC.search(clause) is not None or _DAY_COUNT.search(clause) is not None
+    if night != day:
+        return night, day, day
+    return (
+        _NIGHT_TOPIC.search(sentence) is not None,
+        _DAY_TOPIC.search(sentence) is not None,
+        _DAY_SETPOINT_TOPIC.search(sentence) is not None,
+    )
+
+
 def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> str | None:
     """Return the first hour, minute, temperature or gas figure without engine support."""
     sentence = _CLOCK.sub(" ", sentence)
-    night = _NIGHT_TOPIC.search(sentence) is not None
-    day = _DAY_TOPIC.search(sentence) is not None
-    topic = [
-        finding
-        for finding in findings
-        if night == day or _HEATING_KEYS[finding["code"]][3] == ("night" if night else "day")
-    ] or findings
-    allowed_hours = {_figure(f["evidence"][_HEATING_KEYS[f["code"]][2]]) for f in topic}
+
+    def allowed_hours(position: int) -> set[Decimal]:
+        night, day, _ = _topics(sentence, position)
+        topic = [
+            finding
+            for finding in findings
+            if night == day or _HEATING_KEYS[finding["code"]][3] == ("night" if night else "day")
+        ] or findings
+        return {_figure(f["evidence"][_HEATING_KEYS[f["code"]][2]]) for f in topic}
+
     for match in _HOURS.finditer(sentence):
         value = _figure(match.group(1))
         average = _AVERAGE.match(sentence, match.end())
         if average is not None:
             if not _is_average(value, average.group(1), findings):
                 return f"{match.group(0)!r} is not an engine heating average"
-        elif value not in allowed_hours:
+        elif value not in allowed_hours(match.start()):
             return f"{match.group(0)!r} is not an engine heating hour figure"
     for match in _MINUTES.finditer(sentence):
-        if _figure(match.group(1)) not in {hours * 60 for hours in allowed_hours}:
+        allowed = {hours * 60 for hours in allowed_hours(match.start())}
+        if _figure(match.group(1)) not in allowed:
             return f"{match.group(0)!r} is not an engine heating minute figure"
 
-    day_setpoint = _DAY_SETPOINT_TOPIC.search(sentence) is not None
-    setpoints = {
-        _figure(value)
-        for finding in findings
-        for key, value in finding["evidence"].items()
-        if key.endswith("_c")
-        and (
-            night == day_setpoint
-            or ("night" in key or "23_07" in key if night else "night" not in key)
-        )
-    }
     for match in _TEMPERATURE.finditer(sentence):
+        night, _, day_setpoint = _topics(sentence, match.start())
+        setpoints = {
+            _figure(value)
+            for finding in findings
+            for key, value in finding["evidence"].items()
+            if key.endswith("_c")
+            and (
+                night == day_setpoint
+                or ("night" in key or "23_07" in key if night else "night" not in key)
+            )
+        }
         if _figure(match.group(1)) not in setpoints:
             return f"{match.group(0)!r} is not an engine heating setpoint"
     gas = _GAS_VOLUME.search(sentence)
