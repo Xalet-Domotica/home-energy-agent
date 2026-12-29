@@ -1029,6 +1029,42 @@ def test_heating_scorer_rejects_money_attached_to_heating(summary: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 10 h and cost 5.01 euros.",
+        "The heating ran 10 h and used 59.90 kWh.",
+        "The heating ran 10 h (5.01 euros).",
+        "The heating ran 10 h, for 5.01 euros.",
+        "The heating ran 10 h, totalling 5.01 euros.",
+        "The heating ran 10 h, mostly at night, and cost 5.01 euros.",
+        "La calefacción funcionó 10 h y costó 5,01 euros.",
+        "La calefacción funcionó 10 h y consumió 59,90 kWh.",
+        "Lower the heating setpoint, and you could save 0.90 euros.",
+    ],
+)
+def test_heating_scorer_rejects_money_in_a_clause_without_a_subject(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 10 h, and the net cost paid: 5.01 euros.",
+        "The heating ran 10 h, and the household paid a total (5.01 euros).",
+        "The heating ran 10 h, and the house drew power for 5.01 euros.",
+    ],
+)
+def test_heating_scorer_accepts_a_bare_amount_of_another_subject(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    result = _score(heating_hours_grounded, "heating_history", payload)
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
     "other",
     [
         "En las otras 2 noches, no se utilizó la calefacción.",

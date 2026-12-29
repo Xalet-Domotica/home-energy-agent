@@ -828,6 +828,33 @@ _ATTACHED = re.compile(
     r"con un coste|a un coste|por un coste)\b",
     re.IGNORECASE,
 )
+# These openers leave the subject out, so they hang on a heating clause before them.
+_SUBJECTLESS = re.compile(
+    r"^\W*(?:(?:and|but|so|y|pero)\s+)?(?:costs?|used|consumed|cost[oó]|consumi[oó]|gast[oó]|"
+    r"supuso|for|por|a (?:total )?cost of|total(?:l?ing)?)\b",
+    re.IGNORECASE,
+)
+_BARE_AMOUNT = re.compile(
+    r"\W*(?:(?:about|around|approximately|roughly|some|a total of|unos|aproximadamente|"
+    r"un total de)\s+)*(?:EUR\s*)?\d+(?:[.,]\d+)?\s*"
+    r"(?:€|euros?|eur|kwh|kilowatt[\s-]?hours?|kilovatios?[\s-]?hora)?"
+    r"(?:\s+(?:in total|total|overall|en total))?\W*",
+    re.IGNORECASE,
+)
+# A saving offered to the reader follows from the action in the clause before it.
+_YOU_SAVE = re.compile(
+    r"^\W*(?:(?:and|but|so|y)\s+)?(?:you (?:could|can|would|might|will|may) save|"
+    r"(?:podr[ií]as?|puedes?) ahorrar)\b",
+    re.IGNORECASE,
+)
+# A clause with one of these has its own subject, so later clauses do not reach past it.
+_OWN_SUBJECT = re.compile(
+    _NET_COST.pattern
+    + r"|\b(?:total cost|coste total|bill|factura|paid|pagaste|you|"
+    r"house(?:hold)?|home|hogar|casa)\b|"
+    + _OTHER_TOPIC.pattern,
+    re.IGNORECASE,
+)
 # The other nights or days, those without heating, may be counted when a clause says so.
 _COMPLEMENT = re.compile(
     r"n['’]t\b|\b(?:others?|otr[ao]s|remaining|restantes|none|ning[uú]n[ao]?)\b",
@@ -1061,11 +1088,22 @@ def _known_euros(metadata: dict[str, Any]) -> list[Decimal]:
     ]
 
 
+def _hangs_on_heating(sentence: str, start: int) -> bool:
+    """Whether the subjectless clause at ``start`` takes a heating clause before it."""
+    for clause in reversed(_TOPIC_BREAK.split(sentence[:start])):
+        if _HEATING_SENTENCE.search(clause):
+            return True
+        if _OWN_SUBJECT.search(clause):
+            return False
+    return False
+
+
 def _exempt_figures(sentence: str, metadata: dict[str, Any]) -> set[int]:
     """End positions of the euro and kWh figures that are not heating figures.
 
     The figure must be one the engine computed, and its clause must neither name heating
-    nor hang on the clause before it.
+    nor hang on the clause before it. A clause without a subject of its own hangs on a
+    heating clause before it.
     """
     metrics = metadata["metrics"]
     kwh = [_decimal(metrics[key]) for key in ("total_import_kwh", "total_export_kwh")]
@@ -1076,8 +1114,16 @@ def _exempt_figures(sentence: str, metadata: dict[str, Any]) -> set[int]:
             # "1,059.90" must not be read as 59.90.
             if re.search(r"\d[.,]?$", sentence[: match.start(group)]):
                 continue
-            clause = _clause_at(sentence, match.start(), _TOPIC_BREAK)
+            start, end = _clause_span(sentence, match.start(), _TOPIC_BREAK)
+            clause = sentence[start:end]
             if _HEATING_SENTENCE.search(clause) or _ATTACHED.search(clause):
+                continue
+            subjectless = (
+                _SUBJECTLESS.search(clause)
+                or _BARE_AMOUNT.fullmatch(clause)
+                or (_YOU_SAVE.search(clause) and not _OTHER_TOPIC.search(clause))
+            )
+            if subjectless and _hangs_on_heating(sentence, start):
                 continue
             if any(_close(_figure(match.group(group)), value) for value in known):
                 ends.add(match.end())

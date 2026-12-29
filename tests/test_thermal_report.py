@@ -456,3 +456,76 @@ def test_ask_hourly_question_keeps_the_rows_before_the_findings(question: str) -
 
     assert prompt.index("Hourly electricity CSV") < prompt.index("Findings:")
     assert "Hourly rows are left out" not in prompt
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "When did I use the most energy?",
+        "Which hours are the most expensive?",
+        "How much did I use yesterday evening?",
+        "How much energy did I use between 18 and 22?",
+        "¿Cuánto gasté por la noche?",
+        "¿Cuál es la hora punta?",
+        "¿Cuánto produjeron las placas solares por la tarde?",
+        "¿Cuándo cargué el coche?",
+        "Did the heating run in the evening?",
+        "Was the heating on between 18 and 22?",
+        "¿A qué hora se encendió la calefacción?",
+        "Which hours did the thermostat heat?",
+    ],
+)
+def test_ask_keeps_the_rows_unless_the_question_is_only_about_heating(question: str) -> None:
+    prompt = followup_context_prompt(question, _deps(), None)
+
+    assert "Hourly electricity CSV" in prompt
+    assert "Hourly rows are left out" not in prompt
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "How long did the heating run overnight?",
+        "Why is my thermostat setpoint between 21 and 22 °C?",
+        "¿Cuántas noches funcionó la calefacción?",
+        "¿Está alta la consigna del termostato?",
+    ],
+)
+def test_ask_heating_question_leaves_the_rows_out(question: str) -> None:
+    prompt = followup_context_prompt(question, _deps(), None)
+
+    assert "Hourly electricity CSV" not in prompt
+    assert "leaving them out is not a data gap" in prompt
+    assert "do not estimate or invent them" in prompt
+    assert "Hourly data is not missing" not in prompt
+
+
+def test_ask_context_rules_do_not_promise_hourly_rows() -> None:
+    rule = QA_CONTEXT_SYSTEM_PROMPT.index("Full hourly electricity rows")
+
+    assert "When the snapshot has the hourly electricity CSV table: " in (
+        QA_CONTEXT_SYSTEM_PROMPT[:rule]
+    )
+    assert "When it has\n  no CSV table" in QA_CONTEXT_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [("grid_import_kwh", "import"), ("solar_production_kwh", "solar")],
+)
+def test_daily_totals_mark_series_with_missing_hours(field: str, label: str) -> None:
+    def day_totals(deps: AdvisorDeps) -> list[str]:
+        prompt = followup_context_prompt("How long did the heating run?", deps, None)
+        return [line for line in prompt.splitlines() if line.startswith("Date ")]
+
+    before = day_totals(_deps())
+    deps = _deps()
+    points = deps.hourly_points()
+    for index in (0, 1):
+        points[index] = points[index].model_copy(update={field: None})
+
+    totals = day_totals(deps)
+    first = totals[0]
+    assert re.search(rf" {label}=\d+\.\d\d \(partial, hours missing: 2\)", first), first
+    assert first.count("partial") == 1
+    assert totals[1:] == before[1:]
