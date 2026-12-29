@@ -779,6 +779,17 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "A water heater or heat pump may explain the extra overnight cost of 5.01 euros.",
         "Extra overnight electricity cost 5.01 euros, possibly from a water heater.",
         "El coste nocturno extra de 5,01 euros puede deberse a una bomba de calor.",
+        "The net cost paid is 5.01 euros, and the heating ran 10 h on 4 of 6 nights.",
+        "Over the last 7 days, the net cost was 5.01 euros, with overnight heating on 4 of 6 "
+        "nights and a high daytime setpoint on 5 of 7 days.",
+        "Key findings include extra overnight electricity cost of 0.19 euros, overnight "
+        "heating on 4 of 6 nights and 4 hours of missing grid import data.",
+        "Over the last 7 days, the household imported 59.90 kWh and heating ran for 10 hours "
+        "on 4 of 6 nights.",
+        "En los últimos 7 días el coste neto fue de 5,01 euros y la calefacción funcionó "
+        "10 h en 4 de 6 noches.",
+        "The heating ran 10 h, and the household exported 63 kWh.",
+        "The heating ran 10 h, and EV charging in expensive hours cost 0.90 euros.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
@@ -830,6 +841,27 @@ def test_heating_scorer_ignores_durations_outside_heating_sentences(other: str) 
     ],
 )
 def test_heating_scorer_still_rejects_wrong_figures_beside_other_topics(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 10 h, about 25 kWh.",
+        "The heating ran 10 h. That is 3.50 euros.",
+        "The heating ran 10 h, which cost 5.01 euros.",
+        "The heating ran 10 h at a net cost of 5.01 euros.",
+        "The heating ran 10 h, and the net cost of heating was 5.01 euros.",
+        "The heating ran 10 h, and the net cost was 3.50 euros.",
+        "The heating ran 10 h, and the household imported 25 kWh.",
+        "The heating ran 10 h, and the household imported 1,059.90 kWh.",
+        "The heating ran 10 h, and the net cost was 1,005.01 euros.",
+        "The net cost was 5.01 euros, and a night setback on the heating would save money.",
+    ],
+)
+def test_heating_scorer_rejects_money_or_energy_on_heating(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
 
     assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT

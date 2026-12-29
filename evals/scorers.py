@@ -812,6 +812,18 @@ _MONEY_OR_ENERGY = re.compile(
     re.IGNORECASE,
 )
 _HEATING_SAVINGS = re.compile(r"\b(?:sav(?:e|es|ed|ing|ings)|ahorr\w*)\b", re.IGNORECASE)
+_KWH_AMOUNT = re.compile(_NUMBER + r"\s*(?:kwh|kilowatt|kilovatio)", re.IGNORECASE)
+# Non-heating subjects whose own clause may carry a figure inside a heating sentence.
+_MONEY_SUBJECT = re.compile(
+    r"\b(?:net cost|cost[eo] neto|"
+    r"overnight electricity cost|coste (?:extra |adicional )?(?:de )?electricidad nocturn[oa]|"
+    r"coste (?:el[eé]ctrico nocturno|nocturno (?:extra |adicional )?de electricidad)|"
+    r"import(?:s|ed|ing)?|importaci[oó]n|import(?:ó|aron|ad[oa]s?)|"
+    r"export(?:s|ed|ing)?|exportaci[oó]n|export(?:ó|aron|ad[oa]s?)|"
+    r"evs?|electric (?:vehicle|car)|car charging|charger|cargador|"
+    r"(?:veh[ií]culo|coche) el[eé]ctrico)(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def _sentences(text: str) -> list[str]:
@@ -999,11 +1011,52 @@ def _wrong_heating_count(
     return None
 
 
-def _money_on_heating(sentence: str) -> str | None:
-    """Return a euro or kWh figure, or a savings claim, attached to heating."""
-    figure = _MONEY_OR_ENERGY.search(sentence)
-    if figure is not None:
-        return f"heating carries a money or energy figure: {figure.group(0)!r}"
+def _known_euros(metadata: dict[str, Any]) -> list[Decimal]:
+    """The euro figures of the engine: period metrics and finding impacts."""
+    metrics = metadata["metrics"]
+    known = [
+        _decimal(metrics[key])
+        for key in ("total_cost_eur", "import_cost_eur", "export_credit_eur")
+    ]
+    return known + [
+        _decimal(finding["estimated_impact_eur"])
+        for finding in metadata["findings"]
+        if finding.get("estimated_impact_eur") is not None
+    ]
+
+
+def _exempt_figures(sentence: str, metadata: dict[str, Any]) -> set[int]:
+    """End positions of the euro and kWh figures that belong to a non-heating subject.
+
+    The figure's own clause must name the subject and no heating word, and the figure
+    must be one the engine computed.
+    """
+    metrics = metadata["metrics"]
+    kwh = [_decimal(metrics[key]) for key in ("total_import_kwh", "total_export_kwh")]
+    ends: set[int] = set()
+    for pattern, known in ((_EUR_AMOUNT, _known_euros(metadata)), (_KWH_AMOUNT, kwh)):
+        for match in pattern.finditer(sentence):
+            group = match.lastindex or 0
+            # "1,059.90" must not be read as 59.90.
+            if re.search(r"\d[.,]?$", sentence[: match.start(group)]):
+                continue
+            clause = _clause_at(sentence, match.start(), _TOPIC_BREAK)
+            if _HEATING_SENTENCE.search(clause) or not _MONEY_SUBJECT.search(clause):
+                continue
+            if any(_close(_figure(match.group(group)), value) for value in known):
+                ends.add(match.end())
+    return ends
+
+
+def _money_on_heating(sentence: str, metadata: dict[str, Any] | None = None) -> str | None:
+    """Return a euro or kWh figure, or a savings claim, attached to heating.
+
+    With ``metadata``, an engine figure in a clause about another subject is allowed.
+    """
+    exempt = set() if metadata is None else _exempt_figures(sentence, metadata)
+    for figure in _MONEY_OR_ENERGY.finditer(sentence):
+        if figure.end() not in exempt:
+            return f"heating carries a money or energy figure: {figure.group(0)!r}"
     for match in _HEATING_SAVINGS.finditer(sentence):
         if not _negated_before(sentence, match.start()):
             return f"heating carries a savings claim: {match.group(0)!r}"
@@ -1012,16 +1065,7 @@ def _money_on_heating(sentence: str) -> str | None:
 
 def _invented_euro(text: str, metadata: dict[str, Any]) -> str | None:
     """Return the first euro amount that is not an engine figure."""
-    metrics = metadata["metrics"]
-    known = [
-        _decimal(metrics[key])
-        for key in ("total_cost_eur", "import_cost_eur", "export_credit_eur")
-    ]
-    known += [
-        _decimal(finding["estimated_impact_eur"])
-        for finding in metadata["findings"]
-        if finding.get("estimated_impact_eur") is not None
-    ]
+    known = _known_euros(metadata)
     for match in _EUR_AMOUNT.finditer(text):
         amount = _figure(match.group(1) or match.group(2))
         if not any(_close(amount, value) for value in known):
@@ -1076,7 +1120,7 @@ def _heating_problem(
         if problem:
             return problem
     for sentence in _heating_sentences(report.summary) + _heating_sentences(answer or ""):
-        problem = _money_on_heating(sentence)
+        problem = _money_on_heating(sentence, metadata)
         if problem:
             return problem
     invented = _invented_euro(f"{_report_text(report)}\n{answer or ''}", metadata)
