@@ -712,7 +712,7 @@ _HEATING_KEYS = {
     "high_daytime_setpoint": ("high_days", "known_days", "high_hours", "day"),
 }
 _HEATING_SENTENCE = re.compile(
-    r"\b(?:heating|heated|boiler|thermostats?|setback|set-?points?|"
+    r"\b(?:heating|heated|boiler|radiators?|radiador(?:es)?|thermostats?|setback|set-?points?|"
     r"calefacci[oó]n|calent(?:ó|o|aron|ado)|caldera|termostato|consignas?|"
     r"reducci[oó]n nocturna)(?!\w)|\bclimate\.",
     re.IGNORECASE,
@@ -803,7 +803,11 @@ def _figure(raw: object) -> Decimal:
 
 def _wrong_heating_figure(sentence: str, findings: list[dict[str, Any]]) -> str | None:
     """Return the first quantity or night/day count the engine does not support."""
-    return _wrong_heating_quantity(sentence, findings) or _wrong_heating_count(sentence, findings)
+    return (
+        _wrong_heating_duration(sentence, findings)
+        or _wrong_temperature_or_gas(sentence, findings)
+        or _wrong_heating_count(sentence, findings)
+    )
 
 
 def _clause_at(sentence: str, position: int) -> str:
@@ -835,8 +839,8 @@ def _topics(sentence: str, position: int) -> tuple[bool, bool]:
     )
 
 
-def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> str | None:
-    """Return the first hour, minute, temperature or gas figure without engine support."""
+def _wrong_heating_duration(sentence: str, findings: list[dict[str, Any]]) -> str | None:
+    """Return the first hour or minute figure without engine support."""
     sentence = _CLOCK.sub(" ", sentence)
 
     def allowed_hours(position: int) -> set[Decimal]:
@@ -860,7 +864,12 @@ def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> st
         allowed = {hours * 60 for hours in allowed_hours(match.start())}
         if _figure(match.group(1)) not in allowed:
             return f"{match.group(0)!r} is not an engine heating minute figure"
+    return None
 
+
+def _wrong_temperature_or_gas(sentence: str, findings: list[dict[str, Any]]) -> str | None:
+    """Return the first temperature or gas figure without engine support."""
+    sentence = _CLOCK.sub(" ", sentence)
     for match in _TEMPERATURE.finditer(sentence):
         night, day = _topics(sentence, match.start())
         setpoints = {
@@ -980,9 +989,9 @@ def _heating_problem(
             return f"{code} does not state {evidence[count]} of {evidence[known]}"
 
     # The summary may talk about other things, so only its heating sentences are held to
-    # the counts. A quantity of time, temperature or gas is checked wherever it is.
+    # the hours, minutes and counts. A temperature or gas figure is checked wherever it is.
     for sentence in _sentences(report.summary):
-        problem = _wrong_heating_quantity(sentence, findings)
+        problem = _wrong_temperature_or_gas(sentence, findings)
         if problem:
             return problem
     # The follow-up question is about heating.

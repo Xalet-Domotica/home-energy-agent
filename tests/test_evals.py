@@ -695,8 +695,8 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "Bajar la calefacción de noche supone un ahorro.",
         "A night setback is worth 42 EUR a month.",
         "The radiators ran for 40 hours last week.",
-        "Heating was high. The unit was active for 40 h.",
-        "It ran for 2400 minutes overnight.",
+        "Heating was high. It was active for 40 h.",
+        "The heating came on. It ran for 2400 minutes overnight.",
         "The boiler used 90 m3 of gas.",
         "The house used 90 m³ of gas.",
         "The setpoint was 25 C by day.",
@@ -754,6 +754,40 @@ def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
     result = _score(heating_hours_grounded, "heating_history", payload)
 
     assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "Grid import is missing for 4 hours.",
+        "The battery charged for 3 hours at midday.",
+        "The EV charged for 90 minutes.",
+    ],
+)
+def test_heating_scorer_ignores_durations_outside_heating_sentences(other: str) -> None:
+    summary = f"The heating ran 10 h. {other}"
+    payload = _heating_payload("heating_history", summary=summary)
+    result = _score(heating_hours_grounded, "heating_history", payload)
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The heating ran 4 hours.",
+        "The boiler ran for 90 minutes.",
+        "The heating ran overnight. That was 12 h in total.",
+        "The heating ran overnight. It lasted 90 minutes.",
+        "Grid import is missing for 4 hours. The heating ran 3 h.",
+        "Grid import is missing for 4 hours. The room was at 35 °C.",
+        "Grid import is missing for 4 hours. The meter read 12 m³.",
+    ],
+)
+def test_heating_scorer_still_rejects_wrong_figures_beside_other_topics(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary)
+
+    assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
 
 
 def test_heating_scorer_rejects_a_wrong_or_silent_followup_answer() -> None:
