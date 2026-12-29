@@ -23,14 +23,14 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 - [x] New `engine/thermal.py`: pure runtime math, the two detectors, and a compact per-climate feature summary (entity ID, days covered, day/night heating hours, median setpoints) for future LLM use. Not sent to any prompt in 4a.
 - [x] `engine/proposals.py`, `engine/proposal_text.py`: cards in EN/ES.
 - [x] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.
-- [ ] `web/app.py`: run the climate read and history before analysis; the full scan stays in parallel.
+- [x] `web/app.py`: run the climate read and history before analysis; the full scan stays in parallel.
 - [ ] Docs: `DOCS.md`, `CHANGELOG.md`, version.
 - Unchanged: `gateway/`, `policy/`, `constraints/`, config options, and the three allowed actions.
 
 ## Test plan
 - [x] Fixtures: each threshold just below and at its limit, gaps, unavailable, missing `hvac_action`, DST, °F, heating off at Analyze time.
 - [x] Fixture with ~3600 rows of which only ~50 are transitions: all collapse correctly, nothing is truncated, and runtimes match the uncollapsed rows.
-- [ ] Raw cap, and a history timeout that still returns a report.
+- [x] Raw cap, and a history timeout that still returns a report.
 - [ ] Privacy: injected names and attributes in history never reach findings, the summary or prompts. Client: GET only.
 - [x] Proposals: stable IDs and hashes, bounds, protected entities, approve path with a history-backed automation.
 - [ ] Inspect eval: heating-history and injection scenarios; a scorer checking hours against the engine.

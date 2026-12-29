@@ -67,6 +67,7 @@ _UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
 
 CLIMATE_HISTORY_ROW_CAP = 10_000  # raw rows per entity, counted before collapsing
 CLIMATE_HISTORY_TIMEOUT_S = 10.0  # for the whole read, not per socket operation
+METER_HISTORY_TIMEOUT_S = 10.0  # likewise
 
 _T = TypeVar("_T")
 
@@ -197,6 +198,29 @@ class ClimateHistorySource(Protocol):
         entity_ids: Sequence[str],
     ) -> dict[str, ClimateHistory]:
         """Return the history in ``[start, end)`` for each requested entity id."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class MeterReading:
+    """One state of a cumulative meter. ``value`` is ``None`` when it had no number."""
+
+    at: datetime
+    value: Decimal | None
+    unit: str | None
+
+
+@runtime_checkable
+class MeterHistorySource(Protocol):
+    """Optional port for the raw history of one meter."""
+
+    def fetch_meter_history(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_id: str,
+    ) -> list[MeterReading]:
+        """Return the readings of ``entity_id`` in ``[start, end)``."""
         ...
 
 
@@ -386,6 +410,34 @@ class HomeAssistantClient:
             except httpx.HTTPError:
                 raise HomeAssistantError("climate history read failed") from None
             return _climate_histories(payload, start, unique_ids)
+
+        return _within_budget(read, budget)
+
+    def fetch_meter_history(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_id: str,
+    ) -> list[MeterReading]:
+        """GET the history of one cumulative meter, under a total time budget.
+
+        Raises ``HistoryTimeoutError`` over ``METER_HISTORY_TIMEOUT_S`` and
+        ``HomeAssistantError`` for any other failure.
+        """
+        budget = METER_HISTORY_TIMEOUT_S
+
+        def read() -> list[MeterReading]:
+            try:
+                payload = self._get(
+                    _history_path(start),
+                    {"filter_entity_id": entity_id, "end_time": end.isoformat()},
+                    timeout=budget,
+                )
+            except httpx.TimeoutException:
+                raise HistoryTimeoutError("meter history read timed out") from None
+            except httpx.HTTPError:
+                raise HomeAssistantError("meter history read failed") from None
+            return _meter_readings(payload, start, entity_id)
 
         return _within_budget(read, budget)
 
@@ -691,8 +743,27 @@ def _within_budget(work: Callable[[], _T], seconds: float) -> _T:
 
     threading.Thread(target=run, name="ha-history", daemon=True).start()
     if not wait([future], timeout=seconds).done:
-        raise HistoryTimeoutError(f"climate history read exceeded {seconds:g} s")
+        raise HistoryTimeoutError(f"history read exceeded {seconds:g} s")
     return future.result()
+
+
+def _meter_readings(payload: object, start: datetime, entity_id: str) -> list[MeterReading]:
+    if not isinstance(payload, list):
+        raise HomeAssistantError("history response must be a list")
+    readings: list[MeterReading] = []
+    for item in payload:
+        for row in item if isinstance(item, list) else [item]:
+            if not isinstance(row, dict):
+                raise HomeAssistantError("history state must be an object")
+            if row.get("entity_id") == entity_id:
+                readings.append(
+                    MeterReading(
+                        _state_timestamp(row, start),
+                        _parse_decimal(row.get("state")),
+                        _unit_of(row.get("attributes")),
+                    )
+                )
+    return readings
 
 
 def _climate_histories(
@@ -914,15 +985,19 @@ def _counter_delta(samples: Sequence[_Sample], hour: datetime) -> float | None:
     open_index = bisect.bisect_right(times, hour_key(hour)) - 1
     if open_index < 0:
         first_inside = bisect.bisect_right(times, hour_key(hour))
-        return _sum_steps(samples[first_inside : close_index + 1])
+        return sum_counter_steps(samples[first_inside : close_index + 1])
     if open_index == close_index:
         if samples[open_index].value is None:
             return None
         return 0.0
-    return _sum_steps(samples[open_index : close_index + 1])
+    return sum_counter_steps(samples[open_index : close_index + 1])
 
 
-def _sum_steps(chain: Sequence[_Sample]) -> float | None:
+def sum_counter_steps(chain: Sequence[_Sample | MeterReading]) -> float | None:
+    """Sum the upward steps of a cumulative meter. Resets are skipped.
+
+    A missing value breaks the chain. ``None`` means there was no usable step.
+    """
     total = Decimal("0")
     saw_step = False
     previous: Decimal | None = None
