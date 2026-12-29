@@ -39,3 +39,6 @@ config.yaml
 # Editors
 .idea/
 .vscode/
+
+# Claude Code loop plan/checklist files (local working state, never committed)
+*_PLAN.md
