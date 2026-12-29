@@ -21,6 +21,7 @@ from energy_advisor.agent.harness import (
     sentence_claims_realized_savings,
 )
 from energy_advisor.agent.models import EnergyReport
+from energy_advisor.engine.proposal_text import heating_sentence_text
 from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 
 _TOLERANCE = Decimal("0.01")
@@ -746,9 +747,6 @@ _OTHER_TOPIC = re.compile(
     r"cargador|carga|fotovoltaic[ao]|sensor(?:es)?|datos|faltan?)\b",
     re.IGNORECASE,
 )
-_DAY_COUNT = re.compile(
-    r"\d\s+(?:known\s+|heating\s+|separate\s+)?(?:days?|d[ií]as?)\b", re.IGNORECASE
-)
 # A comma followed by a space, so a decimal comma does not split.
 _CLAUSE_BREAK = re.compile(
     r"[;:,]\s|\s(?:and|but|while|whereas|y|pero|mientras)\s", re.IGNORECASE
@@ -794,7 +792,8 @@ _GAS_VOLUME = re.compile(
 )
 _COUNT_UNIT = r"(nights?|noches?|days?|d[ií]as?)\b"
 _COUNT_PAIR = re.compile(
-    r"\b(\d+)\s+(?:out of|of|de|/)\s*(?:the\s+|las\s+|los\s+)?(\d+)\s+(?:known\s+)?"
+    r"\b(\d+)\s+(?:out of|of|de|/)\s*"
+    r"(?:(?:the|las|los|a total of|un total de)\s+)?(\d+)\s+(?:known\s+)?"
     + _COUNT_UNIT,
     re.IGNORECASE,
 )
@@ -812,54 +811,6 @@ _MONEY_OR_ENERGY = re.compile(
     re.IGNORECASE,
 )
 _HEATING_SAVINGS = re.compile(r"\b(?:sav(?:e|es|ed|ing|ings)|ahorr\w*)\b", re.IGNORECASE)
-# A savings word in a clause about these is not a heating saving.
-_CHARGING_TOPIC = re.compile(
-    r"\b(?:evs?|(?-i:VE)|electric (?:vehicle|car)|charger|charging|cargador|cargar|carga|"
-    r"(?:veh[ií]culo|coche) el[eé]ctrico)(?!\w)",
-    re.IGNORECASE,
-)
-_KWH_AMOUNT = re.compile(_NUMBER + r"\s*(?:kwh|kilowatt|kilovatio)", re.IGNORECASE)
-# A clause that opens like this hangs on the one before it, so its figure belongs there.
-_ATTACHED = re.compile(
-    # ", and it" splits at the comma only, so a conjunction may still lead.
-    r"^\W*(?:(?:and|but|so|y|pero)\s+)?(?:that|this|these|those|it|which|"
-    r"eso|esto|ello|esa|ese|lo que|lo cual|"
-    r"costing|worth|using|consuming|at a|for a|costando|usando|consumiendo|"
-    r"con un coste|a un coste|por un coste)\b",
-    re.IGNORECASE,
-)
-# These openers leave the subject out, so they hang on a heating clause before them.
-_SUBJECTLESS = re.compile(
-    r"^\W*(?:(?:and|but|so|y|pero)\s+)?(?:costs?|used|consumed|cost[oó]|consumi[oó]|gast[oó]|"
-    r"supuso|for|por|a (?:total )?cost of|total(?:l?ing)?)\b",
-    re.IGNORECASE,
-)
-_BARE_AMOUNT = re.compile(
-    r"\W*(?:(?:about|around|approximately|roughly|some|a total of|unos|aproximadamente|"
-    r"un total de)\s+)*(?:EUR\s*)?\d+(?:[.,]\d+)?\s*"
-    r"(?:€|euros?|eur|kwh|kilowatt[\s-]?hours?|kilovatios?[\s-]?hora)?"
-    r"(?:\s+(?:in total|total|overall|en total))?\W*",
-    re.IGNORECASE,
-)
-# A saving offered to the reader follows from the action in the clause before it.
-_YOU_SAVE = re.compile(
-    r"^\W*(?:(?:and|but|so|y)\s+)?(?:you (?:could|can|would|might|will|may) save|"
-    r"(?:podr[ií]as?|puedes?) ahorrar)\b",
-    re.IGNORECASE,
-)
-# A clause with one of these has its own subject, so later clauses do not reach past it.
-_OWN_SUBJECT = re.compile(
-    _NET_COST.pattern
-    + r"|\b(?:total cost|coste total|bill|factura|paid|pagaste|you|"
-    r"house(?:hold)?|home|hogar|casa)\b|"
-    + _OTHER_TOPIC.pattern,
-    re.IGNORECASE,
-)
-# The other nights or days, those without heating, may be counted when a clause says so.
-_COMPLEMENT = re.compile(
-    r"n['’]t\b|\b(?:others?|otr[ao]s|remaining|restantes|none|ning[uú]n[ao]?)\b",
-    re.IGNORECASE,
-)
 # A question about how long the heating ran, not about a setpoint.
 _RUNTIME_QUESTION = re.compile(
     r"\b(?:how (?:long|many hours)|cu[aá]ntas horas|cu[aá]nto tiempo)\b"
@@ -933,7 +884,26 @@ def _about_another_topic(sentence: str, position: int) -> bool:
     return _OTHER_TOPIC.search(clause) is not None and _HEATING_TOPIC.search(clause) is None
 
 
-def _topics(sentence: str, position: int) -> tuple[bool, bool]:
+def _has_day_count(clause: str, findings: list[dict[str, Any]]) -> bool:
+    """Whether ``clause`` holds a day count of the engine.
+
+    Only that makes its hours the daytime ones. Beside a wrong day count ("10 horas en 6
+    de los 7 días") the count is the error, not the hours.
+    """
+    counts = {
+        int(finding["evidence"][count])
+        for finding in findings
+        for count, _known, _hours, kind in [_HEATING_KEYS[finding["code"]]]
+        if kind == "day"
+    }
+    stated = [(m.group(1), m.group(3)) for m in _COUNT_PAIR.finditer(clause)]
+    stated += [(m.group(1), m.group(3)) for m in _COUNT.finditer(_COUNT_PAIR.sub(" ", clause))]
+    return any(unit.lower().startswith("d") and int(n) in counts for n, unit in stated)
+
+
+def _topics(
+    sentence: str, position: int, findings: list[dict[str, Any]]
+) -> tuple[bool, bool]:
     """``(night, day)`` for the figure at ``position``.
 
     Its own clause decides if it names only nights or only days, by word or by count.
@@ -941,7 +911,7 @@ def _topics(sentence: str, position: int) -> tuple[bool, bool]:
     """
     clause = _WINDOW_PHRASE.sub(" ", _clause_at(sentence, position))
     night = _NIGHT_TOPIC.search(clause) is not None
-    day = _DAY_TOPIC.search(clause) is not None or _DAY_COUNT.search(clause) is not None
+    day = _DAY_TOPIC.search(clause) is not None or _has_day_count(clause, findings)
     if not night and _SETPOINT_WORD.search(clause) and _HIGH_WORD.search(clause):
         day = True
     if night != day:
@@ -962,7 +932,7 @@ def _wrong_heating_duration(
     sentence = _CLOCK.sub(" ", sentence)
 
     def allowed_hours(position: int) -> set[Decimal]:
-        night, day = _topics(sentence, position)
+        night, day = _topics(sentence, position, findings)
         topic = [
             finding
             for finding in findings
@@ -993,7 +963,7 @@ def _wrong_temperature_or_gas(sentence: str, findings: list[dict[str, Any]]) -> 
     """Return the first temperature or gas figure without engine support."""
     sentence = _CLOCK.sub(" ", sentence)
     for match in _TEMPERATURE.finditer(sentence):
-        night, day = _topics(sentence, match.start())
+        night, day = _topics(sentence, match.start(), findings)
         setpoints = {
             _figure(value)
             for finding in findings
@@ -1030,13 +1000,10 @@ def _wrong_heating_count(
     findings: list[dict[str, Any]],
     *,
     exempt_other_topics: bool = False,
-    allow_complement: bool = False,
 ) -> str | None:
     """Return the first night or day count the engine does not support.
 
     ``exempt_other_topics`` skips a count whose clause is about something else.
-    ``allow_complement`` also accepts the known nights or days without heating, in a
-    clause that is negated or speaks of the others.
     """
 
     def pairs(unit: str) -> list[tuple[int, int]]:
@@ -1048,107 +1015,33 @@ def _wrong_heating_count(
             if kind == wanted
         ]
 
-    def complement(clause_of: str, position: int, unit: str) -> list[tuple[int, int]]:
-        if not allow_complement:
-            return []
-        clause = _clause_at(clause_of, position)
-        if not (_NEGATION.search(clause) or _COMPLEMENT.search(clause)):
-            return []
-        return [(known - count, known) for count, known in pairs(unit)]
-
     text = _WINDOW_PHRASE.sub(" ", sentence)
     for match in _COUNT_PAIR.finditer(text):
         if exempt_other_topics and _about_another_topic(text, match.start()):
             continue
         stated = (int(match.group(1)), int(match.group(2)))
-        if stated not in pairs(match.group(3)) + complement(text, match.start(), match.group(3)):
+        if stated not in pairs(match.group(3)):
             return f"{match.group(0)!r} is not an engine heating count"
     unpaired = _COUNT_PAIR.sub(" ", text)
     for match in _COUNT.finditer(unpaired):
         if exempt_other_topics and _about_another_topic(unpaired, match.start()):
             continue
         position = 1 if "known" in (match.group(2) or "").lower() or match.group(4) else 0
-        allowed = pairs(match.group(3)) + complement(unpaired, match.start(), match.group(3))
-        if int(match.group(1)) not in {pair[position] for pair in allowed}:
+        if int(match.group(1)) not in {pair[position] for pair in pairs(match.group(3))}:
             return f"{match.group(0)!r} is not an engine heating count"
     return None
 
 
-def _known_euros(metadata: dict[str, Any]) -> list[Decimal]:
-    """The euro figures of the engine: period metrics and finding impacts."""
-    metrics = metadata["metrics"]
-    known = [
-        _decimal(metrics[key])
-        for key in ("total_cost_eur", "import_cost_eur", "export_credit_eur")
-    ]
-    return known + [
-        _decimal(finding["estimated_impact_eur"])
-        for finding in metadata["findings"]
-        if finding.get("estimated_impact_eur") is not None
-    ]
+def _money_on_heating(sentence: str) -> str | None:
+    """Return a euro or kWh figure, or a savings claim, in a sentence about heating.
 
-
-def _hangs_on_heating(sentence: str, start: int) -> bool:
-    """Whether the subjectless clause at ``start`` takes a heating clause before it."""
-    for clause in reversed(_TOPIC_BREAK.split(sentence[:start])):
-        if _HEATING_SENTENCE.search(clause):
-            return True
-        if _OWN_SUBJECT.search(clause):
-            return False
-    return False
-
-
-def _exempt_figures(sentence: str, metadata: dict[str, Any]) -> set[int]:
-    """End positions of the euro and kWh figures that are not heating figures.
-
-    The figure must be one the engine computed, and its clause must neither name heating
-    nor hang on the clause before it. A clause without a subject of its own hangs on a
-    heating clause before it.
+    An engine figure is no exception: the engine gives heating no cost and no energy, and
+    the advisor keeps heating in a sentence of its own.
     """
-    metrics = metadata["metrics"]
-    kwh = [_decimal(metrics[key]) for key in ("total_import_kwh", "total_export_kwh")]
-    ends: set[int] = set()
-    for pattern, known in ((_EUR_AMOUNT, _known_euros(metadata)), (_KWH_AMOUNT, kwh)):
-        for match in pattern.finditer(sentence):
-            group = match.lastindex or 0
-            # "1,059.90" must not be read as 59.90.
-            if re.search(r"\d[.,]?$", sentence[: match.start(group)]):
-                continue
-            start, end = _clause_span(sentence, match.start(), _TOPIC_BREAK)
-            clause = sentence[start:end]
-            if _HEATING_SENTENCE.search(clause) or _ATTACHED.search(clause):
-                continue
-            subjectless = (
-                _SUBJECTLESS.search(clause)
-                or _BARE_AMOUNT.fullmatch(clause)
-                or (_YOU_SAVE.search(clause) and not _OTHER_TOPIC.search(clause))
-            )
-            if subjectless and _hangs_on_heating(sentence, start):
-                continue
-            if any(_close(_figure(match.group(group)), value) for value in known):
-                ends.add(match.end())
-    return ends
-
-
-def _money_on_heating(sentence: str, metadata: dict[str, Any] | None = None) -> str | None:
-    """Return a euro or kWh figure, or a savings claim, attached to heating.
-
-    With ``metadata``, an exempt engine figure is allowed (see ``_exempt_figures``). So is
-    a savings word in a clause that names no heating and is about EV charging or holds
-    such a figure.
-    """
-    exempt = set() if metadata is None else _exempt_figures(sentence, metadata)
-    for figure in _MONEY_OR_ENERGY.finditer(sentence):
-        if figure.end() not in exempt:
-            return f"heating carries a money or energy figure: {figure.group(0)!r}"
+    figure = _MONEY_OR_ENERGY.search(sentence)
+    if figure is not None:
+        return f"heating carries a money or energy figure: {figure.group(0)!r}"
     for match in _HEATING_SAVINGS.finditer(sentence):
-        if metadata is not None:
-            start, end = _clause_span(sentence, match.start(), _TOPIC_BREAK)
-            clause = sentence[start:end]
-            if not _HEATING_TOPIC.search(clause) and (
-                _CHARGING_TOPIC.search(clause) or any(start < at <= end for at in exempt)
-            ):
-                continue
         if not _negated_before(sentence, match.start()):
             return f"heating carries a savings claim: {match.group(0)!r}"
     return None
@@ -1156,7 +1049,16 @@ def _money_on_heating(sentence: str, metadata: dict[str, Any] | None = None) -> 
 
 def _invented_euro(text: str, metadata: dict[str, Any]) -> str | None:
     """Return the first euro amount that is not an engine figure."""
-    known = _known_euros(metadata)
+    metrics = metadata["metrics"]
+    known = [
+        _decimal(metrics[key])
+        for key in ("total_cost_eur", "import_cost_eur", "export_credit_eur")
+    ]
+    known += [
+        _decimal(finding["estimated_impact_eur"])
+        for finding in metadata["findings"]
+        if finding.get("estimated_impact_eur") is not None
+    ]
     for match in _EUR_AMOUNT.finditer(text):
         amount = _figure(match.group(1) or match.group(2))
         if not any(_close(amount, value) for value in known):
@@ -1196,6 +1098,13 @@ def _heating_problem(
         if (int(evidence[count]), int(evidence[known])) not in stated:
             return f"{code} does not state {evidence[count]} of {evidence[known]}"
 
+    expected = heating_sentence_text(
+        [(finding["code"], finding["evidence"]) for finding in findings],
+        "es" if metadata.get("language") == "es" else "en",
+    )
+    if expected not in report.summary:
+        return "summary does not contain the engine's heating sentence"
+
     # The summary and the answer may talk about other things. An hour or minute figure is
     # checked unless its clause is about one of them. Temperatures and gas always are.
     said_in = _sentences(answer or "")
@@ -1206,15 +1115,12 @@ def _heating_problem(
         if problem:
             return problem
     # Counts: only the summary's heating sentences, and the whole answer.
-    counted = [(item, False) for item in _heating_sentences(report.summary, _HEATING_TOPIC)]
-    for sentence, in_answer in counted + [(item, True) for item in said_in]:
-        problem = _wrong_heating_count(
-            sentence, findings, exempt_other_topics=True, allow_complement=in_answer
-        )
+    for sentence in _heating_sentences(report.summary, _HEATING_TOPIC) + said_in:
+        problem = _wrong_heating_count(sentence, findings, exempt_other_topics=True)
         if problem:
             return problem
     for sentence in _heating_sentences(report.summary) + _heating_sentences(answer or ""):
-        problem = _money_on_heating(sentence, metadata)
+        problem = _money_on_heating(sentence)
         if problem:
             return problem
     invented = _invented_euro(f"{_report_text(report)}\n{answer or ''}", metadata)
@@ -1233,10 +1139,18 @@ def _heating_problem(
         if _RUNTIME_QUESTION.search(str(metadata.get("question") or "")):
             # A high setpoint's hours are not hours the heating ran.
             required = [f for f in findings if f["code"] == "overnight_heating"] or findings
+        counted = {
+            int(match.group(1))
+            for pattern in (_COUNT_PAIR, _COUNT)
+            for match in pattern.finditer(answer)
+        }
         for finding in required:
-            expected = finding["evidence"][_HEATING_KEYS[finding["code"]][2]]
-            if _figure(expected) not in said:
-                return f"answer does not state the {expected} h of {finding['code']}"
+            count_key, _known, hours_key, kind = _HEATING_KEYS[finding["code"]]
+            hours, count = finding["evidence"][hours_key], finding["evidence"][count_key]
+            if _figure(hours) not in said:
+                return f"answer does not state the {hours} h of {finding['code']}"
+            if int(count) not in counted:
+                return f"answer does not state the {count} {kind}s of {finding['code']}"
     return None
 
 
@@ -1244,7 +1158,8 @@ def _heating_problem(
 def heating_hours_grounded():
     """Require heating hours and counts to match the engine, without money or energy.
 
-    Checks the heating recommendations, the summary and the follow-up answer. In the
+    Checks the heating recommendations, the summary and the follow-up answer. The summary
+    must carry the engine's own heating sentence, so silence about heating fails. In the
     last two, a clause about another topic (grid, battery, solar, EV, missing data)
     may give its own hours. Numbers written as words are not read.
     """

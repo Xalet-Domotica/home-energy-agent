@@ -7,7 +7,7 @@ braces inside a device name stay plain text.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Literal
 
 Language = Literal["en", "es"]
@@ -353,6 +353,22 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Consider a lower daytime setpoint on {entity_id} if that suits your home.",
         "Valora una consigna diurna más baja en {entity_id} si conviene a tu casa.",
     ),
+    # The one heating sentence every summary carries, one part per finding.
+    "heating.sentence": (
+        "Heating in the last 7 complete days: {parts}.",
+        "Calefacción en los últimos 7 días completos: {parts}.",
+    ),
+    "overnight_heating.sentence_part": (
+        "{entity_id} ran {heating_hours} h on {heating_nights} of {known_nights} known nights",
+        "{entity_id} funcionó {heating_hours} h en {heating_nights} de {known_nights} noches "
+        "conocidas",
+    ),
+    "high_daytime_setpoint.sentence_part": (
+        "{entity_id} had a high daytime setpoint for {high_hours} h on {high_days} of "
+        "{known_days} known days",
+        "{entity_id} tuvo una consigna diurna alta durante {high_hours} h en {high_days} de "
+        "{known_days} días conocidos",
+    ),
     # Total gas
     "heating.total_gas": (
         "Total gas in the last 7 days, not only heating: {gas} m³.",
@@ -416,10 +432,7 @@ def heating_report_text(
     language: Language,
 ) -> str:
     """Report wording for one heating finding, built only from its evidence."""
-    values = {
-        key: f"{value:g}" if isinstance(value, float) else str(value)
-        for key, value in evidence.items()
-    }
+    values = _evidence_values(evidence)
     sentences = [text(f"{code}.report_{part}", language, **values)]
     if part == "evidence" and code == "overnight_heating":
         sentences += [
@@ -428,3 +441,21 @@ def heating_report_text(
             if f"median_{half}_setpoint_c" in evidence
         ]
     return " ".join(sentences)
+
+
+def heating_sentence_text(
+    findings: Iterable[tuple[str, Mapping[str, float | int | str]]], language: Language
+) -> str:
+    """One sentence with the hours and counts of every ``(code, evidence)`` heating finding."""
+    parts = [
+        text(f"{code}.sentence_part", language, **_evidence_values(evidence))
+        for code, evidence in findings
+    ]
+    return text("heating.sentence", language, parts="; ".join(parts))
+
+
+def _evidence_values(evidence: Mapping[str, float | int | str]) -> dict[str, str]:
+    return {
+        key: f"{value:g}" if isinstance(value, float) else str(value)
+        for key, value in evidence.items()
+    }

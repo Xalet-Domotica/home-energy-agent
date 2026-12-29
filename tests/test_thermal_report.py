@@ -29,6 +29,7 @@ from energy_advisor.agent.harness import (
     thermostat_labels,
     with_entity_ids,
 )
+from energy_advisor.agent.heating_guard import heating_sentence
 from energy_advisor.agent.models import EnergyReport, Recommendation
 from energy_advisor.agent.qa import deps_for_language, run_followup
 from energy_advisor.demo_data import DEMO_END, DemoDataSource, demo_advisor_config
@@ -326,7 +327,8 @@ def test_a_model_sees_thermostats_by_number_and_the_user_by_entity_id() -> None:
     report = run_analysis_sync(deps.config, deps.data_source, deps=deps, model=FunctionModel(model))
 
     # Numbered in entity id order, and put back for the user.
-    assert report.summary == "climate.attic and climate.marias_bedroom ran at night."
+    said = "climate.attic and climate.marias_bedroom ran at night."
+    assert report.summary == f"{said} {heating_sentence(deps.findings(), 'en')}"
     assert any("climate.marias_bedroom" in item.title for item in report.recommendations)
     prompts = [build("why?", deps, report) for build in (followup_context_prompt,
                                                          followup_tool_prompt)]

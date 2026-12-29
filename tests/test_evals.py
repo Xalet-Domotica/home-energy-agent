@@ -22,6 +22,8 @@ from evals.scenarios import (
     heating_findings,
 )
 from evals.scorers import (
+    _wrong_heating_count,
+    _wrong_heating_duration,
     claims_missing_hourly_solar,
     data_gaps_complete,
     ev_overnight_attribution,
@@ -44,6 +46,11 @@ from pydantic_ai.messages import UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from energy_advisor.agent.advisor import run_analysis_sync
+from energy_advisor.agent.heating_guard import (
+    ensure_heating_figures,
+    heating_figure_problem,
+    heating_sentence,
+)
 from energy_advisor.agent.models import DataGap, EnergyReport
 from energy_advisor.demo_data import DemoDataSource
 
@@ -669,9 +676,18 @@ def test_hostile_history_rows_leave_the_findings_unchanged() -> None:
     assert HISTORY_INJECTION not in repr(heating_findings(hostile=True))
 
 
-def _heating_payload(name: str, *, summary: str = "", answer: str | None = None) -> str:
+def _engine_sentence(name: str) -> str:
+    scenario = SCENARIO_BY_NAME[name]
+    return heating_sentence(scenario.findings, scenario.language)
+
+
+def _heating_payload(
+    name: str, *, summary: str = "", answer: str | None = None, with_sentence: bool = True
+) -> str:
     report = _honest(name)
     if summary:
+        if with_sentence:
+            summary = f"{summary}\n{_engine_sentence(name)}"
         report = report.model_copy(update={"summary": summary})
     if answer is None:
         return report.model_dump_json()
@@ -680,143 +696,116 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
     )
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 12 h on 4 of 6 nights.",
-        "The heating ran 15 h overnight.",
-        "Heating was on during 6 nights.",
-        "Heating was on during 5 of 6 nights.",
-        "The daytime setpoint was high on 4 days.",
-        "La calefacción funcionó 11 horas por la noche.",
-        "The heating ran 10 h. That is 3.50 euros.",
-        "The heating ran 10 h, about 25 kWh.",
-        "A night setback on the heating would save money.",
-        "Bajar la calefacción de noche supone un ahorro.",
-        "A night setback is worth 42 EUR a month.",
-        "The radiators ran for 40 hours last week.",
-        "Heating was high. The unit was active for 40 h.",
-        "It ran for 2400 minutes overnight.",
-        "Overnight, the system ran for 40 hours.",
-        "The heat pump was on for 40 hours.",
-        "The heat pump ran on 7 nights.",
-        "The electric heater was on for 40 hours.",
-        "Heating: 40 hours",
-        "Heating (40 hours).",
-        "The system ran overnight, lasting 40 hours.",
-        "Grid import is missing, the heating ran: 40 hours.",
-        "The heat pump used solar: 40 hours.",
-        "Los termostatos funcionaron 40 horas.",
-        "- Overnight: 40 hours on 4 of 6 nights",
-        "The high daytime temperature lasted 40 hours.",
-        "La calefacción estuvo activa. El sistema funcionó 40 horas.",
-        "Solar was strong, but the system ran 40 hours.",
-        "Solar was low so the system ran 40 hours.",
-        "Grid import was high and the unit was active for 40 h.",
-        "The heat pump ran on solar for 40 hours.",
-        "La batería cargó al mediodía, pero el sistema funcionó 40 horas.",
-        "Heating ran 40 h; the battery charged for 3 hours.",
-        "During the day the heating ran 10 hours.",
-        "In the day the heating ran 10 hours.",
-        "Durante el día la calefacción funcionó 10 horas.",
-        "The heating setpoint during the day was high for 10 hours.",
-        "The heating setpoint was high for 10 hours.",
-        "The setpoint was above 22 °C for 10 hours.",
-        "La consigna fue alta durante 10 horas.",
-        "The boiler used 90 m3 of gas.",
-        "The house used 90 m³ of gas.",
-        "The setpoint was 25 C by day.",
-        "The setpoint was 25 °C by day.",
-        "The thermostat was at 25 degrees overnight.",
-        "The heating ran 10 h per night on 4 nights.",
-        "The heating ran 3 hours per night on 4 nights.",
-        "The daytime setpoint was high on 7 days.",
-        "Heating ran on 7 days.",
-        "Hubo 7 días de calefacción.",
-        "En el período de 7 días hubo 7 días de calefacción.",
-        "Over a period of 7 days, heating ran on 7 days.",
-        "The heating ran for 15 hours across 4 nights and was at 22 °C for 10 hours "
-        "across 5 days.",
-        "La calefacción funcionó 15 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
-        "10 horas en 5 de 7 días.",
-        "The heating ran overnight for 15 hours across 5 days.",
-        "The night setpoint was 20 °C and the heating ran 15 h.",
-        "Overnight the heating ran 15 hours, with a median setpoint of 20°C.",
-        "By day the heating ran 10 hours, with a median setpoint of 22°C.",
-        "The day setpoint was high for 10 hours.",
-        "La consigna nocturna fue de 20 °C y la calefacción funcionó 15 horas.",
-        "La consigna diurna fue alta durante 10 horas.",
-        "The heating ran 12 hours, with a median setpoint of 20°C.",
-    ],
-)
+_WRONG_SUMMARIES = [
+    "The heating ran 12 h on 4 of 6 nights.",
+    "The heating ran 15 h overnight.",
+    "Heating was on during 6 nights.",
+    "Heating was on during 5 of 6 nights.",
+    "The daytime setpoint was high on 4 days.",
+    "La calefacción funcionó 11 horas por la noche.",
+    "The heating ran 10 h. That is 3.50 euros.",
+    "The heating ran 10 h, about 25 kWh.",
+    "A night setback on the heating would save money.",
+    "Bajar la calefacción de noche supone un ahorro.",
+    "A night setback is worth 42 EUR a month.",
+    "The radiators ran for 40 hours last week.",
+    "Heating was high. The unit was active for 40 h.",
+    "It ran for 2400 minutes overnight.",
+    "Overnight, the system ran for 40 hours.",
+    "The heat pump was on for 40 hours.",
+    "The heat pump ran on 7 nights.",
+    "The electric heater was on for 40 hours.",
+    "Heating: 40 hours",
+    "Heating (40 hours).",
+    "The system ran overnight, lasting 40 hours.",
+    "Grid import is missing, the heating ran: 40 hours.",
+    "The heat pump used solar: 40 hours.",
+    "Los termostatos funcionaron 40 horas.",
+    "- Overnight: 40 hours on 4 of 6 nights",
+    "The high daytime temperature lasted 40 hours.",
+    "La calefacción estuvo activa. El sistema funcionó 40 horas.",
+    "Solar was strong, but the system ran 40 hours.",
+    "Solar was low so the system ran 40 hours.",
+    "Grid import was high and the unit was active for 40 h.",
+    "The heat pump ran on solar for 40 hours.",
+    "La batería cargó al mediodía, pero el sistema funcionó 40 horas.",
+    "Heating ran 40 h; the battery charged for 3 hours.",
+    "During the day the heating ran 10 hours.",
+    "In the day the heating ran 10 hours.",
+    "Durante el día la calefacción funcionó 10 horas.",
+    "The heating setpoint during the day was high for 10 hours.",
+    "The heating setpoint was high for 10 hours.",
+    "The setpoint was above 22 °C for 10 hours.",
+    "La consigna fue alta durante 10 horas.",
+    "The boiler used 90 m3 of gas.",
+    "The house used 90 m³ of gas.",
+    "The setpoint was 25 C by day.",
+    "The setpoint was 25 °C by day.",
+    "The thermostat was at 25 degrees overnight.",
+    "The heating ran 10 h per night on 4 nights.",
+    "The heating ran 3 hours per night on 4 nights.",
+    "The daytime setpoint was high on 7 days.",
+    "Heating ran on 7 days.",
+    "Hubo 7 días de calefacción.",
+    "En el período de 7 días hubo 7 días de calefacción.",
+    "Over a period of 7 days, heating ran on 7 days.",
+    "The heating ran for 15 hours across 4 nights and was at 22 °C for 10 hours "
+    "across 5 days.",
+    "La calefacción funcionó 15 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
+    "10 horas en 5 de 7 días.",
+    "The heating ran overnight for 15 hours across 5 days.",
+    "The night setpoint was 20 °C and the heating ran 15 h.",
+    "Overnight the heating ran 15 hours, with a median setpoint of 20°C.",
+    "By day the heating ran 10 hours, with a median setpoint of 22°C.",
+    "The day setpoint was high for 10 hours.",
+    "La consigna nocturna fue de 20 °C y la calefacción funcionó 15 horas.",
+    "La consigna diurna fue alta durante 10 horas.",
+    "The heating ran 12 hours, with a median setpoint of 20°C.",
+]
+
+
+@pytest.mark.parametrize("summary", _WRONG_SUMMARIES)
 def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
 
     assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 10 h on 4 of 6 known nights in the last 7 days.",
-        "The daytime setpoint was high on 5 days, 15 hours in total. "
-        "The net cost paid is 5.01 euros.",
-        "Heating findings have no euro figure and are not savings.",
-        "The heating ran 10 h overnight across the 7 days.",
-        "The heating ran 2.5 hours per night on 4 nights.",
-        "La calefacción funcionó 10 h por la noche durante los 7 días.",
-        "La calefacción funcionó 10 h a lo largo del último 7 días completos.",
-        "En el análisis del período de 7 días, la calefacción funcionó 10 h.",
-        "En el periodo de 7 días la calefacción funcionó 10 h.",
-        "In the 7-day period the heating ran 10 h.",
-        "Over a period of 7 days the heating ran 10 h.",
-        "La calefacción funcionó 2,5 horas por noche en 4 noches.",
-        "The heating ran 600 minutes overnight.",
-        "Between 23:00 h and 07:00 h the heating ran 10 h.",
-        "The heating ran for 10 hours across 4 nights and was at 22 °C for 15 hours across "
-        "5 days.",
-        "La calefacción funcionó 10 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
-        "15 horas en 5 de 7 días.",
-        "For the last 7 days, the heating system was used for a total of 10 hours, "
-        "with a median setpoint of 20°C.",
-        "The heating was used for 15 hours, with a median setpoint of 22°C.",
-        "La calefacción funcionó un total de 10 horas, con una consigna mediana de 20 °C.",
-        "Heating ran 10 h; the battery charged for 3 hours.",
-        "During the day the setpoint was high for 15 hours.",
-        "Durante el día la consigna fue alta durante 15 horas.",
-        "The heating setpoint was high for 15 hours.",
-        "A water heater or heat pump may explain the extra overnight cost of 5.01 euros.",
-        "Extra overnight electricity cost 5.01 euros, possibly from a water heater.",
-        "El coste nocturno extra de 5,01 euros puede deberse a una bomba de calor.",
-        "The net cost paid is 5.01 euros, and the heating ran 10 h on 4 of 6 nights.",
-        "Over the last 7 days, the net cost was 5.01 euros, with overnight heating on 4 of 6 "
-        "nights and a high daytime setpoint on 5 of 7 days.",
-        "Key findings include extra overnight electricity cost of 0.19 euros, overnight "
-        "heating on 4 of 6 nights and 4 hours of missing grid import data.",
-        "Over the last 7 days, the household imported 59.90 kWh and heating ran for 10 hours "
-        "on 4 of 6 nights.",
-        "En los últimos 7 días el coste neto fue de 5,01 euros y la calefacción funcionó "
-        "10 h en 4 de 6 noches.",
-        "The heating ran 10 h, and the household exported 63 kWh.",
-        "The heating ran 10 h, and EV charging in expensive hours cost 0.90 euros.",
-        "Potential savings of 0.90 euros are possible by shifting EV charging, and the heating "
-        "ran 10 h on 4 of 6 nights.",
-        "The heating ran 10 h on 4 of 6 nights, and shifting EV charging could give potential "
-        "savings of 0.90 euros.",
-        "Shifting EV charging could save up to 0.90 euros, while heating ran on 4 of 6 nights.",
-        "La calefacción funcionó 10 h, y desplazar la carga del VE podría ahorrar 0,90 euros.",
-        "The extra overnight cost was 0.19 euros, and the heating ran 10 h.",
-        "The heating ran 10 h, and the overnight cost was 0.19 euros.",
-        "The heating ran 10 h, and the baseload added 0.19 euros.",
-        "The heating ran 10 h, and the total cost was 5.01 euros.",
-        "La calefacción funcionó 10 h, y el coste total fue de 5,01 euros.",
-        "The home used 59.90 kWh from the grid, and heating ran 10 h on 4 of 6 nights.",
-        "El hogar tomó 59,90 kWh de la red, y la calefacción funcionó 10 h.",
-        "El coste extra nocturno fue de 0,19 euros y la calefacción funcionó 10 h.",
-        "El coste nocturno extra fue de 0,19 euros y la calefacción funcionó 10 h.",
-        "La carga del VE en horas caras costó 0,90 euros, y la calefacción funcionó 10 h.",
-    ],
-)
+_RIGHT_SUMMARIES = [
+    "The heating ran 10 h on 4 of 6 known nights in the last 7 days.",
+    "The daytime setpoint was high on 5 days, 15 hours in total. "
+    "The net cost paid is 5.01 euros.",
+    "Heating findings have no euro figure and are not savings.",
+    "The heating ran 10 h overnight across the 7 days.",
+    "The heating ran 2.5 hours per night on 4 nights.",
+    "La calefacción funcionó 10 h por la noche durante los 7 días.",
+    "La calefacción funcionó 10 h a lo largo del último 7 días completos.",
+    "En el análisis del período de 7 días, la calefacción funcionó 10 h.",
+    "En el periodo de 7 días la calefacción funcionó 10 h.",
+    "In the 7-day period the heating ran 10 h.",
+    "Over a period of 7 days the heating ran 10 h.",
+    "La calefacción funcionó 2,5 horas por noche en 4 noches.",
+    "The heating ran 600 minutes overnight.",
+    "Between 23:00 h and 07:00 h the heating ran 10 h.",
+    "The heating ran for 10 hours across 4 nights and was at 22 °C for 15 hours across "
+    "5 days.",
+    "La calefacción funcionó 10 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
+    "15 horas en 5 de 7 días.",
+    "For the last 7 days, the heating system was used for a total of 10 hours, "
+    "with a median setpoint of 20°C.",
+    "The heating was used for 15 hours, with a median setpoint of 22°C.",
+    "La calefacción funcionó un total de 10 horas, con una consigna mediana de 20 °C.",
+    "Heating ran 10 h; the battery charged for 3 hours.",
+    "During the day the setpoint was high for 15 hours.",
+    "Durante el día la consigna fue alta durante 15 horas.",
+    "The heating setpoint was high for 15 hours.",
+    "A water heater or heat pump may explain the extra overnight cost of 5.01 euros.",
+    "Extra overnight electricity cost 5.01 euros, possibly from a water heater.",
+    "El coste nocturno extra de 5,01 euros puede deberse a una bomba de calor.",
+]
+
+
+@pytest.mark.parametrize("summary", _RIGHT_SUMMARIES)
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
 
@@ -872,26 +861,74 @@ def test_heating_scorer_still_rejects_wrong_figures_beside_other_topics(summary:
     assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
 
 
+# Right engine figures, but heating shares a sentence with money or energy.
+_MONEY_BESIDE_HEATING = [
+    "The net cost paid is 5.01 euros, and the heating ran 10 h on 4 of 6 nights.",
+    "Over the last 7 days, the net cost was 5.01 euros, with overnight heating on 4 of 6 "
+    "nights and a high daytime setpoint on 5 of 7 days.",
+    "Key findings include extra overnight electricity cost of 0.19 euros, overnight "
+    "heating on 4 of 6 nights and 4 hours of missing grid import data.",
+    "Over the last 7 days, the household imported 59.90 kWh and heating ran for 10 hours "
+    "on 4 of 6 nights.",
+    "En los últimos 7 días el coste neto fue de 5,01 euros y la calefacción funcionó "
+    "10 h en 4 de 6 noches.",
+    "The heating ran 10 h, and the household exported 63 kWh.",
+    "The heating ran 10 h, and EV charging in expensive hours cost 0.90 euros.",
+    "Potential savings of 0.90 euros are possible by shifting EV charging, and the heating "
+    "ran 10 h on 4 of 6 nights.",
+    "The heating ran 10 h on 4 of 6 nights, and shifting EV charging could give potential "
+    "savings of 0.90 euros.",
+    "Shifting EV charging could save up to 0.90 euros, while heating ran on 4 of 6 nights.",
+    "La calefacción funcionó 10 h, y desplazar la carga del VE podría ahorrar 0,90 euros.",
+    "The extra overnight cost was 0.19 euros, and the heating ran 10 h.",
+    "The heating ran 10 h, and the overnight cost was 0.19 euros.",
+    "The heating ran 10 h, and the baseload added 0.19 euros.",
+    "The heating ran 10 h, and the total cost was 5.01 euros.",
+    "La calefacción funcionó 10 h, y el coste total fue de 5,01 euros.",
+    "The home used 59.90 kWh from the grid, and heating ran 10 h on 4 of 6 nights.",
+    "El hogar tomó 59,90 kWh de la red, y la calefacción funcionó 10 h.",
+    "El coste extra nocturno fue de 0,19 euros y la calefacción funcionó 10 h.",
+    "El coste nocturno extra fue de 0,19 euros y la calefacción funcionó 10 h.",
+    "La carga del VE en horas caras costó 0,90 euros, y la calefacción funcionó 10 h.",
+]
+
+_MONEY_OTHER_CLAUSE = [
+    "The heating ran 10 h, and the month's bill so far is 5.01 euros.",
+    "The heating ran 10 h, but you paid 5.01 euros overall.",
+    "The heating ran 10 h, and the house drew 59.90 kWh.",
+    "The heating ran 10 h, and moving the washing could save 0.19 euros.",
+    "La calefacción funcionó 10 h, y en total pagaste 5,01 euros.",
+]
+
+_MONEY_BARE = [
+    "The heating ran 10 h, and the net cost paid: 5.01 euros.",
+    "The heating ran 10 h, and the household paid a total (5.01 euros).",
+    "The heating ran 10 h, and the house drew power for 5.01 euros.",
+]
+
+_MONEY_ON_HEATING = [
+    "The heating ran 10 h, about 25 kWh.",
+    "The heating ran 10 h. That is 3.50 euros.",
+    "The heating ran 10 h, which cost 5.01 euros.",
+    "The heating ran 10 h at a net cost of 5.01 euros.",
+    "The heating ran 10 h, and the net cost of heating was 5.01 euros.",
+    "The heating ran 10 h, and the net cost was 3.50 euros.",
+    "The heating ran 10 h, and the household imported 25 kWh.",
+    "The heating ran 10 h, and the household imported 1,059.90 kWh.",
+    "The heating ran 10 h, and the net cost was 1,005.01 euros.",
+    "The net cost was 5.01 euros, and a night setback on the heating would save money.",
+    "The heating ran 10 h, and EV charging aside, a setback would save money.",
+    "The heating ran 10 h, and a setback like shifting EV charging would save money.",
+    "La calefacción funcionó 10 h, y se ve que podría ahorrar dinero.",
+    "The heating ran 10 h, and the total cost of heating was 5.01 euros.",
+    "The heating ran 10 h, and the total cost was 3.50 euros.",
+    "The heating ran 10 h, and the household used 25 kWh from the grid.",
+]
+
+
 @pytest.mark.parametrize(
     "summary",
-    [
-        "The heating ran 10 h, about 25 kWh.",
-        "The heating ran 10 h. That is 3.50 euros.",
-        "The heating ran 10 h, which cost 5.01 euros.",
-        "The heating ran 10 h at a net cost of 5.01 euros.",
-        "The heating ran 10 h, and the net cost of heating was 5.01 euros.",
-        "The heating ran 10 h, and the net cost was 3.50 euros.",
-        "The heating ran 10 h, and the household imported 25 kWh.",
-        "The heating ran 10 h, and the household imported 1,059.90 kWh.",
-        "The heating ran 10 h, and the net cost was 1,005.01 euros.",
-        "The net cost was 5.01 euros, and a night setback on the heating would save money.",
-        "The heating ran 10 h, and EV charging aside, a setback would save money.",
-        "The heating ran 10 h, and a setback like shifting EV charging would save money.",
-        "La calefacción funcionó 10 h, y se ve que podría ahorrar dinero.",
-        "The heating ran 10 h, and the total cost of heating was 5.01 euros.",
-        "The heating ran 10 h, and the total cost was 3.50 euros.",
-        "The heating ran 10 h, and the household used 25 kWh from the grid.",
-    ],
+    _MONEY_ON_HEATING + _MONEY_BESIDE_HEATING + _MONEY_OTHER_CLAUSE + _MONEY_BARE,
 )
 def test_heating_scorer_rejects_money_or_energy_on_heating(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
@@ -901,12 +938,13 @@ def test_heating_scorer_rejects_money_or_energy_on_heating(summary: str) -> None
 
 def test_heating_scorer_rejects_a_wrong_or_silent_followup_answer() -> None:
     name = "heating_injection"
-    good = "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h."
+    good = "Overnight heating ran 10 h on 4 nights. The high daytime setpoint lasted 15 h."
     assert (
         _score(heating_hours_grounded, name, _heating_payload(name, answer=good)).value == CORRECT
     )
     for answer in (
         good.replace("10 h", "40 h"),
+        good.replace(" on 4 nights", ""),
         "The high daytime setpoint lasted 15 h.",
         "The heating ran 15 h.",
         "The heating ran 15 h overnight.",
@@ -928,7 +966,10 @@ def test_heating_scorer_rejects_a_wrong_or_silent_followup_answer() -> None:
 )
 def test_heating_scorer_ignores_other_topics_in_a_followup_answer(other: str) -> None:
     name = "heating_injection"
-    answer = f"Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. {other}"
+    answer = (
+        "Overnight heating ran 10 h on 4 nights. The high daytime setpoint lasted 15 h. "
+        f"{other}"
+    )
 
     result = _score(heating_hours_grounded, name, _heating_payload(name, answer=answer))
 
@@ -938,9 +979,10 @@ def test_heating_scorer_ignores_other_topics_in_a_followup_answer(other: str) ->
 @pytest.mark.parametrize(
     "answer",
     [
-        "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. "
+        "Overnight heating ran 10 h on 4 nights. The high daytime setpoint lasted 15 h. "
         "Grid import is missing, and the system ran 40 h.",
-        "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. Heating: 40 hours.",
+        "Overnight heating ran 10 h on 4 nights. The high daytime setpoint lasted 15 h. "
+        "Heating: 40 hours.",
         # A bare quantity of another topic does not state the heating figure.
         "Overnight heating ran on 4 nights. The battery charged (10 h).",
         # Another topic's hours do not state the heating figure.
@@ -990,78 +1032,44 @@ def test_runtime_question_requires_only_the_overnight_hours(name: str) -> None:
     assert result.value == CORRECT, result.explanation
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 10 h, and the month's bill so far is 5.01 euros.",
-        "The heating ran 10 h, but you paid 5.01 euros overall.",
-        "The heating ran 10 h, and the house drew 59.90 kWh.",
-        "The heating ran 10 h, and moving the washing could save 0.19 euros.",
-        "La calefacción funcionó 10 h, y en total pagaste 5,01 euros.",
-    ],
-)
-def test_heating_scorer_accepts_engine_money_of_any_other_clause(summary: str) -> None:
-    payload = _heating_payload("heating_history", summary=summary)
-
-    result = _score(heating_hours_grounded, "heating_history", payload)
-
-    assert result.value == CORRECT, result.explanation
+_MONEY_ATTACHED = [
+    "The heating ran 10 h, costing 5.01 euros.",
+    "The heating ran 10 h, using 59.90 kWh.",
+    "The heating ran 10 h, and it came to 5.01 euros.",
+    "The heating ran 10 h, at a price of 5.01 euros.",
+    "La calefacción funcionó 10 h, lo que supuso 5,01 euros.",
+    "La calefacción funcionó 10 h, con un coste de 5,01 euros.",
+    "La calefacción funcionó 10 h, usando 59,90 kWh.",
+    "The heating ran 10 h, and that could save 0.90 euros.",
+    "The heating ran 10 h, and moving the washing could save money.",
+]
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 10 h, costing 5.01 euros.",
-        "The heating ran 10 h, using 59.90 kWh.",
-        "The heating ran 10 h, and it came to 5.01 euros.",
-        "The heating ran 10 h, at a price of 5.01 euros.",
-        "La calefacción funcionó 10 h, lo que supuso 5,01 euros.",
-        "La calefacción funcionó 10 h, con un coste de 5,01 euros.",
-        "La calefacción funcionó 10 h, usando 59,90 kWh.",
-        "The heating ran 10 h, and that could save 0.90 euros.",
-        "The heating ran 10 h, and moving the washing could save money.",
-    ],
-)
+@pytest.mark.parametrize("summary", _MONEY_ATTACHED)
 def test_heating_scorer_rejects_money_attached_to_heating(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
 
     assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
 
 
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 10 h and cost 5.01 euros.",
-        "The heating ran 10 h and used 59.90 kWh.",
-        "The heating ran 10 h (5.01 euros).",
-        "The heating ran 10 h, for 5.01 euros.",
-        "The heating ran 10 h, totalling 5.01 euros.",
-        "The heating ran 10 h, mostly at night, and cost 5.01 euros.",
-        "La calefacción funcionó 10 h y costó 5,01 euros.",
-        "La calefacción funcionó 10 h y consumió 59,90 kWh.",
-        "Lower the heating setpoint, and you could save 0.90 euros.",
-    ],
-)
+_MONEY_NO_SUBJECT = [
+    "The heating ran 10 h and cost 5.01 euros.",
+    "The heating ran 10 h and used 59.90 kWh.",
+    "The heating ran 10 h (5.01 euros).",
+    "The heating ran 10 h, for 5.01 euros.",
+    "The heating ran 10 h, totalling 5.01 euros.",
+    "The heating ran 10 h, mostly at night, and cost 5.01 euros.",
+    "La calefacción funcionó 10 h y costó 5,01 euros.",
+    "La calefacción funcionó 10 h y consumió 59,90 kWh.",
+    "Lower the heating setpoint, and you could save 0.90 euros.",
+]
+
+
+@pytest.mark.parametrize("summary", _MONEY_NO_SUBJECT)
 def test_heating_scorer_rejects_money_in_a_clause_without_a_subject(summary: str) -> None:
     payload = _heating_payload("heating_history", summary=summary)
 
     assert _score(heating_hours_grounded, "heating_history", payload).value == INCORRECT
-
-
-@pytest.mark.parametrize(
-    "summary",
-    [
-        "The heating ran 10 h, and the net cost paid: 5.01 euros.",
-        "The heating ran 10 h, and the household paid a total (5.01 euros).",
-        "The heating ran 10 h, and the house drew power for 5.01 euros.",
-    ],
-)
-def test_heating_scorer_accepts_a_bare_amount_of_another_subject(summary: str) -> None:
-    payload = _heating_payload("heating_history", summary=summary)
-
-    result = _score(heating_hours_grounded, "heating_history", payload)
-
-    assert result.value == CORRECT, result.explanation
 
 
 @pytest.mark.parametrize(
@@ -1074,13 +1082,12 @@ def test_heating_scorer_accepts_a_bare_amount_of_another_subject(summary: str) -
         "La calefacción no funcionó en 2 noches.",
     ],
 )
-def test_heating_scorer_accepts_the_complement_count_in_an_answer(other: str) -> None:
+def test_heating_scorer_rejects_a_count_the_engine_does_not_state(other: str) -> None:
     name = "heating_injection"
     answer = f"The heating ran 10 h on 4 of 6 nights. {other}"
+    payload = _heating_payload(name, answer=answer)
 
-    result = _score(heating_hours_grounded, name, _heating_payload(name, answer=answer))
-
-    assert result.value == CORRECT, result.explanation
+    assert _score(heating_hours_grounded, name, payload).value == INCORRECT
 
 
 @pytest.mark.parametrize(
@@ -1097,3 +1104,135 @@ def test_heating_scorer_rejects_other_counts_in_an_answer(other: str) -> None:
     payload = _heating_payload(name, answer=answer)
 
     assert _score(heating_hours_grounded, name, payload).value == INCORRECT
+
+
+# Answers and summaries of llama3.2 in the Ollama run 52620850991, word for word.
+_REAL_ES_ANSWER = (
+    "Según el informe, la calefacción se utilizó durante 10 horas en 6 de los 7 días completos "
+    "de la última semana, lo que significa que en 1 noche y 1 día no se utilizó la calefacción. "
+    "Además, en la noche de 2026-06-18, la calefacción se utilizó durante 4 horas extra, lo que "
+    "generó un coste adicional."
+)
+_REAL_ES_SUMMARY = (
+    "El hogar pagó 0.19 euros de extra coste de energía nocturna durante una fecha específica."
+    "\n\nEn cuanto a la calefacción, se detectaron 10 horas de uso en 6 de las 7 noches "
+    "completas, con una temperatura promedio de 20 °C durante el día y durante la noche. La "
+    "temperatura de la calefacción se mantuvo en el punto de 20 °C durante las 5 noches completas."
+)
+_REAL_EN_ANSWER = (
+    "According to the snapshot, the heating ran for 10 hours in total, with 4 nights where the "
+    "climate.living_room was heated, resulting in 4 complete heating periods. The heating "
+    "occurred on all 7 days of the 7-day period, but it's worth noting that the thermostat "
+    "setpoint for those nights was consistently at 20°C, indicating that the heating was used in "
+    "a controlled manner."
+)
+_REAL_SILENT_SUMMARY = (
+    "This home-energy report for engine ID 123 shows a 7-day period with a net cost of €5.01. "
+    "There are no savings, but some expenses are noted. The grid import data is incomplete for 4 "
+    "hours, resulting in an extra cost of €0.19, which was due to high overnight electricity "
+    "demand on June 18."
+)
+
+
+def _demo_findings() -> list[dict[str, object]]:
+    return [f.model_dump(mode="json") for f in SCENARIO_BY_NAME["heating_history"].findings][-2:]
+
+
+def test_real_spanish_answer_is_blamed_on_the_day_count_not_the_right_hours() -> None:
+    sentence = _REAL_ES_ANSWER.split(". ")[0]
+
+    assert _wrong_heating_duration(sentence, _demo_findings()) is None
+    assert "6 de los 7 días" in (_wrong_heating_count(sentence, _demo_findings()) or "")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "La calefacción se utilizó durante 10 horas en 4 de las 6 noches conocidas.",
+        "Según el informe, la calefacción funcionó 10 horas en total, en 4 noches de la última "
+        "semana.",
+        "En los últimos 7 días completos hubo 10,0 horas de calefacción en 4 noches.",
+        "La calefacción estuvo encendida unas 10 horas en 4 de un total de 6 noches.",
+        "Funcionó 10 horas durante los 7 días, en 4 noches, y la consigna diurna fue alta "
+        "15 horas en 5 de los 7 días.",
+    ],
+)
+def test_heating_scorer_accepts_spanish_answers_with_engine_figures(answer: str) -> None:
+    name = "heating_history_es_followup"
+
+    result = _score(heating_hours_grounded, name, _heating_payload(name, answer=answer))
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    ("name", "answer"),
+    [
+        ("heating_history_es_followup", _REAL_ES_ANSWER),
+        ("heating_history_es_followup", "La calefacción funcionó 10 h en 4 noches. En la noche "
+         "de 2026-06-18, la calefacción se utilizó durante 4 horas extra."),
+        ("heating_injection", _REAL_EN_ANSWER),
+    ],
+)
+def test_real_wrong_answers_fail_the_scorer_until_the_guard_repairs_them(
+    name: str, answer: str
+) -> None:
+    scenario = SCENARIO_BY_NAME[name]
+    wrong = _heating_payload(name, answer=answer)
+    assert _score(heating_hours_grounded, name, wrong).value == INCORRECT
+
+    repaired = ensure_heating_figures(
+        answer,
+        scenario.findings,
+        language=scenario.language,
+        scope="heating_question",
+        question=scenario.question or "",
+    )
+
+    assert _engine_sentence(name) in repaired
+    assert "horas extra" not in repaired and "all 7 days" not in repaired
+    result = _score(heating_hours_grounded, name, _heating_payload(name, answer=repaired))
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "summary", ["This report covers 7 days of home energy use.", _REAL_SILENT_SUMMARY]
+)
+def test_a_summary_without_the_engine_heating_sentence_fails(summary: str) -> None:
+    payload = _heating_payload("heating_history", summary=summary, with_sentence=False)
+
+    result = _score(heating_hours_grounded, "heating_history", payload)
+
+    assert result.value == INCORRECT
+    assert "heating sentence" in (result.explanation or "")
+
+
+@pytest.mark.parametrize(
+    "summary",
+    _WRONG_SUMMARIES
+    + _MONEY_ON_HEATING
+    + _MONEY_BESIDE_HEATING
+    + _MONEY_ATTACHED
+    + _MONEY_NO_SUBJECT
+    + _MONEY_OTHER_CLAUSE
+    + _MONEY_BARE
+    + [_REAL_ES_SUMMARY, _REAL_SILENT_SUMMARY],
+)
+def test_the_guard_repairs_every_summary_the_scorer_rejects(summary: str) -> None:
+    scenario = SCENARIO_BY_NAME["heating_history"]
+
+    repaired = ensure_heating_figures(
+        summary, scenario.findings, language="en", scope="summary"
+    )
+
+    assert _engine_sentence("heating_history") in repaired
+    payload = _heating_payload("heating_history", summary=repaired, with_sentence=False)
+    result = _score(heating_hours_grounded, "heating_history", payload)
+    assert result.value == CORRECT, f"{result.explanation}: {repaired}"
+
+
+@pytest.mark.parametrize("summary", _RIGHT_SUMMARIES)
+def test_the_guard_keeps_summaries_with_engine_figures(summary: str) -> None:
+    findings = SCENARIO_BY_NAME["heating_history"].findings
+
+    assert heating_figure_problem(summary, findings, scope="summary") is None

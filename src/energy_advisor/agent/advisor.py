@@ -22,6 +22,7 @@ from energy_advisor.agent.harness import (
     with_entity_ids,
     write_report_summary,
 )
+from energy_advisor.agent.heating_guard import ensure_heating_figures
 from energy_advisor.agent.llm import resolve_model
 from energy_advisor.agent.models import DataGap, EnergyReport, Recommendation
 from energy_advisor.config import AdvisorConfig
@@ -118,13 +119,14 @@ def build_engine_report(
     if spanish:
         summary = (
             f"Este informe cubre {metrics.period_days} días de consumo energético del hogar. "
-            f"El coste neto pagado es {cost} euros."
+            f"{_net_cost_sentence(cost, language)}"
         )
     else:
         summary = (
             f"This report covers {metrics.period_days} days of home energy use. "
-            f"The net cost paid is {cost} euros."
+            f"{_net_cost_sentence(cost, language)}"
         )
+    summary = ensure_heating_figures(summary, findings, language=language, scope="summary")
     summary = ensure_overnight_ev_attribution(summary, findings, language=language)
     return EnergyReport(
         summary=summary,
@@ -136,6 +138,12 @@ def build_engine_report(
         recommendations=recommendations,
         data_gaps=gaps,
     )
+
+
+def _net_cost_sentence(cost: str, language: Literal["en", "es"]) -> str:
+    if language == "es":
+        return f"El coste neto pagado es {cost} euros."
+    return f"The net cost paid is {cost} euros."
 
 
 def _recommendation(finding: FindingView, *, language: Literal["en", "es"]) -> Recommendation:
@@ -420,7 +428,12 @@ async def run_analysis(
     cleaned = with_entity_ids(round_euro_figures_in_prose(summary), findings)
     if cost_claimed_as_savings(cleaned, report):
         return report
-    attributed = ensure_overnight_ev_attribution(cleaned, findings, language=language)
+    guarded = ensure_heating_figures(cleaned, findings, language=language, scope="summary")
+    # A replaced heating sentence may have been the one that also gave the net cost.
+    cost = format_eur_2(report.total_cost_eur)
+    if cost in cleaned.replace(",", ".") and cost not in guarded.replace(",", "."):
+        guarded = f"{_net_cost_sentence(cost, language)} {guarded}"
+    attributed = ensure_overnight_ev_attribution(guarded, findings, language=language)
     return report.model_copy(update={"summary": attributed})
 
 

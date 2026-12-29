@@ -12,6 +12,7 @@
 - Heating detection needs `hvac_action`. Fahrenheit and `heat_cool` setpoints are not used.
 - **Privacy:** when there is a heating finding and a model is configured, its numbers are sent to the model. The climate entity id is not: the model sees `thermostat Z1`, `thermostat Z2` and so on, also in place of ids typed in an Ask question.
 - To fit small local models, Ask may leave out the hourly electricity rows for a question that is only about heating. It then has daily totals and cannot give hourly values. Days with missing hours are marked partial.
+- Heating hours, night and day counts and setpoints written by a model are checked against the engine. A wrong one gets one retry with the exact figures, then the heating sentences are replaced by the engine's. The summary always includes the engine's heating sentence.
 - Analyze can take longer. The `energy-advisor analyze` command does not include heating findings.
 
 ## 0.6.0

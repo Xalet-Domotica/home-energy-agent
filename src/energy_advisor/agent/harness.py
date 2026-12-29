@@ -4,7 +4,9 @@ The engine builds every kilowatt-hour and euro figure. This module asks a
 resolved model only for plain-prose wording, then sanitizes that wording
 before it can reach a caller. Report summaries and follow-up answers share
 the same retry-once path. Raw JSON, fenced JSON, tool-call blobs, blank
-text, and ``<think>`` reasoning never leave this layer.
+text, and ``<think>`` reasoning never leave this layer. A reply whose heating
+figures differ from the engine's uses the same single retry; if it is still
+wrong, engine text replaces its heating sentences.
 """
 
 from __future__ import annotations
@@ -28,6 +30,14 @@ from energy_advisor.agent.deps import (
     PeriodMetrics,
     SensorHealth,
     TariffAndSetup,
+)
+from energy_advisor.agent.heating_guard import (
+    HeatingScope,
+    ensure_heating_figures,
+    heating_correction,
+    heating_figure_problem,
+    heating_scope,
+    heating_sentence,
 )
 from energy_advisor.agent.llm import ModelCapabilities, resolve_timeout
 from energy_advisor.agent.models import EnergyReport
@@ -361,6 +371,7 @@ async def write_report_summary(
             deps=deps,
             model=model,
             timeout=timeout,
+            correct=_heating_check(deps, "summary"),
         )
     except Exception as exc:
         _LOGGER.warning(
@@ -399,6 +410,7 @@ async def answer_followup(
         agent = energy_qa_context_agent
         prompt = followup_context_prompt(bounded, deps, report)
     await notify_stage(on_stage, "querying_model")
+    scope = heating_scope(bounded)
     try:
         answer = await _run_plain_prose(
             agent,
@@ -406,6 +418,7 @@ async def answer_followup(
             deps=deps,
             model=model,
             timeout=timeout,
+            correct=_heating_check(deps, scope, bounded),
         )
     except Exception as exc:
         _LOGGER.warning(
@@ -419,8 +432,29 @@ async def answer_followup(
     cleaned = with_entity_ids(round_euro_figures_in_prose(answer), deps.findings())
     polarity_report = report or _report_from_deps(deps)
     if cost_claimed_as_savings(cleaned, polarity_report):
-        return deterministic_followup_answer(deps, polarity_report)
-    return cleaned
+        cleaned = deterministic_followup_answer(deps, polarity_report)
+    return ensure_heating_figures(
+        cleaned, deps.findings(), language=deps.language, scope=scope, question=bounded
+    )
+
+
+def _heating_check(
+    deps: AdvisorDeps, scope: HeatingScope, question: str = ""
+) -> Callable[[str], str | None]:
+    """A check that returns the corrective prompt for a reply with wrong heating figures."""
+    findings = deps.findings()
+
+    def correct(reply: str) -> str | None:
+        problem = heating_figure_problem(
+            with_entity_ids(reply, findings), findings, scope=scope, question=question
+        )
+        if problem is None:
+            return None
+        _LOGGER.info("advisor reply has wrong or missing heating figures")
+        correction = heating_correction(problem, heating_sentence(findings, deps.language))
+        return _neutral(correction, thermostat_labels(findings))
+
+    return correct
 
 
 def followup_tool_prompt(
@@ -526,12 +560,19 @@ async def _run_plain_prose(
     deps: AdvisorDeps,
     model: Model,
     timeout: float | None = None,
+    correct: Callable[[str], str | None] | None = None,
 ) -> str | None:
-    """Run ``agent`` and retry once when the reply is blank or structured."""
+    """Run ``agent`` and retry once when the reply is blank, structured or corrected.
+
+    ``correct`` returns a corrective prompt for a usable reply with a wrong figure, or
+    ``None``. If the retry gives nothing usable, the first usable reply is returned: the
+    caller replaces its wrong figures.
+    """
     attempt_timeout = resolve_timeout(timeout)
     budget = attempt_timeout * 2
     current = prompt
     history: list[ModelMessage] | None = None
+    usable: str | None = None
     try:
         async with asyncio.timeout(budget):
             for attempt in range(2):
@@ -544,18 +585,28 @@ async def _run_plain_prose(
                 )
                 raw = _output_text(result.output)
                 cleaned = sanitize_plain_prose(raw)
-                if cleaned is not None:
-                    return cleaned
-                _LOGGER.info(
-                    "advisor reply failed output guards on attempt %s",
-                    attempt + 1,
-                )
                 history = list(result.all_messages())
-                current = _corrective_prompt(raw)
+                if cleaned is None:
+                    _LOGGER.info(
+                        "advisor reply failed output guards on attempt %s",
+                        attempt + 1,
+                    )
+                    current = _corrective_prompt(raw)
+                    continue
+                correction = correct(cleaned) if correct and attempt == 0 else None
+                if correction is None:
+                    return cleaned
+                usable = cleaned
+                current = correction
     except TimeoutError:
         _LOGGER.warning("advisor reply exceeded the %.1fs time budget", budget)
-        raise
-    return None
+        if usable is None:
+            raise
+    except Exception as exc:
+        if usable is None:
+            raise
+        _LOGGER.warning("advisor correction failed (%s)", type(exc).__name__)
+    return usable
 
 
 def _corrective_prompt(rejected: str) -> str:
