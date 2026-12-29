@@ -1,6 +1,6 @@
 # Xalet Energy
 
-Energy analyst for Home Assistant. It reads your Energy Dashboard meters, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
+Energy analyst for Home Assistant. It reads your Energy Dashboard meters and thermostat history, computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
 
 The numbers always come from the engine. A language model never calculates them. The report only reads from Home Assistant. Automations are created, disabled or removed only when you press the button for it; see [What the add-on writes](home_energy_agent/DOCS.md#what-the-add-on-writes).
 
@@ -21,7 +21,7 @@ The add-on is the fastest way to use the advisor. It opens as an Ingress panel, 
 
 [![Add the Xalet Energy repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FXalet-Domotica%2Fhome-energy-agent)
 
-![Xalet Energy live demo in Home Assistant Ingress](docs/images/xalet-energy-demo.gif)
+![Xalet Energy 0.7.0 on a phone in Home Assistant Ingress: choosing a model, then viewing the energy summary, an overnight heating finding and a heating proposal](docs/images/xalet-energy-demo.gif)
 
 Manual install:
 
@@ -82,14 +82,25 @@ Keys are never shown back in the page, logs, or error messages. To persist a clo
 
 - A 7-day summary of grid import, export, solar, self-consumption, and net cost.
 - Deterministic findings such as overnight baseload, EV charging opportunities, and sensor gaps.
+- [Heating findings](#heating) and setback proposals from the last 7 complete days of thermostat history (web panel only).
 - Optional plain-language explanation and follow-up questions once a model is applied.
 - English or Spanish in the UI and reports.
 
 The add-on maps meters from the Energy Dashboard when `auto_discover` is on, then looks up a battery percent sensor and a single high-confidence EV charger meter. Turn on `demo` to try the panel without live sensors. Set `ev_charger_entity` or `battery_soc_entity` in Add-on Options to override those sensors, or when more than one EV charger is found.
 
+## Heating
+
+In the web panel, **Run / Refresh Analysis** also reads your thermostats' history for the last 7 complete days, in a read-only request to Home Assistant. It keeps only the changes in mode, `hvac_action` and setpoint, up to the newest 10,000 history rows per thermostat, within 10 seconds. If that read fails or times out, the panel shows a warning and still returns the rest of the report.
+
+- `overnight_heating`: at least 1.5 hours of heating on at least 3 nights (23:00–07:00). It can propose a night setback from 23:00 to 07:00, even if the heating is off when you run the analysis.
+- `high_daytime_setpoint`: a setpoint of at least 21.5 °C in `heat` mode for at least 2 hours on at least 3 days. It can propose lowering the setpoint by 1 °C at 09:00 and restoring it at 17:00.
+- If the home has exactly one gas meter, heating cards also show its **total gas** use in m³ over the same days, which is not only heating.
+
+Heating findings give hours, counts and setpoints, with no kWh or euro figure. When an automation cannot be offered, the card gives manual steps instead. If a model writes heating hours, counts or setpoints that differ from the engine's, it is asked once more with the exact figures; if it is still wrong, the engine's sentence replaces them. See [Heating findings](home_energy_agent/DOCS.md#heating-findings) for the requirements and limits. The `energy-advisor analyze` command does not include heating findings.
+
 ## Roadmap
 
-`v0.3` covers electricity, solar, battery `%`, and EV charging in `EUR`. Next up: **Multi-currency**, a **Gas + Hybrid Gas-vs-AC Heat-Pump advisor**, and **Tomorrow's Savings Plan**. Open a [GitHub issue](https://github.com/Xalet-Domotica/home-energy-agent/issues) for the tariffs, inverters, and EV chargers you want supported.
+`v0.7.0` covers electricity, solar, battery `%`, and EV charging in `EUR`, plus heating analysis in the web panel. See the [changelog](home_energy_agent/CHANGELOG.md). Next up: **Multi-currency**, a **Gas + Hybrid Gas-vs-AC Heat-Pump advisor**, and **Tomorrow's Savings Plan**. Open a [GitHub issue](https://github.com/Xalet-Domotica/home-energy-agent/issues) for the tariffs, inverters, and EV chargers you want supported.
 
 ## Standalone Docker
 
