@@ -20,6 +20,7 @@ from energy_advisor.engine.gas import total_gas_m3
 from energy_advisor.engine.thermal import climate_window
 from energy_advisor.ha_client import (
     ClimateHistory,
+    ClimateTransition,
     HistoryTimeoutError,
     HomeAssistantClient,
     HomeAssistantError,
@@ -239,6 +240,57 @@ def test_a_failed_climate_read_keeps_the_report(
     assert "raw-state-data" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("language", "warning"),
+    [
+        ("en", "Climate history could not be read"),
+        ("es", "No se pudo leer el historial de climatización"),
+    ],
+)
+@pytest.mark.parametrize("failing", ["list", "history", "scan"])
+def test_a_failed_climate_read_is_shown_without_the_error(
+    language: str, warning: str, failing: str
+) -> None:
+    def broken() -> HomeInventory | None:
+        if failing == "scan":  # the scanner logs its own reason and returns nothing
+            return None
+        raise HistoryTimeoutError("raw-state-data")
+
+    source = Source(fail=HistoryTimeoutError("raw-state-data") if failing == "history" else None)
+    overrides = {} if failing == "history" else {"climate_factory": broken}
+    client = TestClient(create_app(_settings(source, **overrides)))
+    payload = client.post("/api/analyze", json={"language": language}).json()
+
+    assert [item for item in payload["warnings"] if item.startswith(warning)]
+    assert "raw-state-data" not in str(payload)
+
+
+def test_a_good_climate_read_adds_no_warning() -> None:
+    payload = _analyze(_settings(Source()))
+
+    assert not any("Climate history" in item for item in payload["warnings"])
+
+
+def test_the_snapshot_setback_is_vetoed_by_the_history_that_was_read() -> None:
+    class Cold(Source):
+        """18 °C all week, never heating, so no overnight finding."""
+
+        def fetch_climate_history(self, start, end, entity_ids):  # type: ignore[no-untyped-def]
+            row = ClimateTransition(start, "heat", "idle", 18.0)
+            return {_CLIMATE: ClimateHistory((row,))}
+
+    # The scan reads 21 °C: lowering to 20 at night would raise this home.
+    payload = _analyze(_settings(Cold()))
+
+    assert _SETBACK not in {item["id"] for item in payload["proposals"]}
+
+
+def test_heating_cards_stay_visible_beside_a_model_report() -> None:
+    page = TestClient(create_app(ServeSettings(demo=True, no_llm=True))).get("/").text
+
+    assert '!(hasRecs && item.source === "finding" && !HEATING_CODES.includes(item.code))' in page
+
+
 def test_a_hung_climate_list_is_abandoned(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -351,7 +403,7 @@ def test_failed_or_incomplete_gas_history_omits_the_figure(
         (_WEEK_OF_GAS, 12.3),
         ((_reading(-5, "90"), _reading(0, "100"), _reading(2, "101")), 1.0),
         ((_reading(0, "100"),), 0.0),  # the meter did not move
-        ((_reading(0, "100"), _reading(2, "3"), _reading(3, "5")), 2.0),  # reset skipped
+        ((_reading(0, "100"), _reading(2, "3"), _reading(3, "5")), None),  # a reset
         ((_reading(0, "100"), _reading(200, "999")), 0.0),  # after the window
         ((), None),
         ((_reading(1, "100"), _reading(2, "101")), None),  # no opening reading
@@ -359,6 +411,17 @@ def test_failed_or_incomplete_gas_history_omits_the_figure(
         ((_reading(0, "100"), _reading(2, None), _reading(3, "101")), None),
         ((_reading(0, "100"), _reading(2, "101", "ft³")), None),
         ((_reading(0, "100"), _reading(2, "1")), None),  # only a reset
+        # One bad reading must not count the whole meter as use.
+        (
+            (
+                _reading(0, "1000"),
+                _reading(10, "0"),
+                _reading(11, "1002"),
+                _reading(20, "1005"),
+            ),
+            None,
+        ),
+        ((_reading(0, "100"), _reading(2, "99.9999995"), _reading(3, "101")), 1.000001),  # noise
     ],
 )
 def test_total_gas_needs_the_whole_window(

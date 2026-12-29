@@ -19,6 +19,7 @@ from energy_advisor.agent.harness import (
     INFORMATIONAL_FINDING_CODES,
     energy_advisor_agent,
     summary_prompt,
+    with_entity_ids,
     write_report_summary,
 )
 from energy_advisor.agent.llm import resolve_model
@@ -416,7 +417,7 @@ async def run_analysis(
     )
     if summary is None:
         return report
-    cleaned = round_euro_figures_in_prose(summary)
+    cleaned = with_entity_ids(round_euro_figures_in_prose(summary), findings)
     if cost_claimed_as_savings(cleaned, report):
         return report
     attributed = ensure_overnight_ev_attribution(cleaned, findings, language=language)

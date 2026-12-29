@@ -1443,6 +1443,10 @@ def test_config_mode_scans_off_the_event_loop(
         return scan_result
 
     monkeypatch.setattr("energy_advisor.web.app.scan_home_inventory_from_env", scan)
+    # A home without climates: nothing to warn about.
+    monkeypatch.setattr(
+        "energy_advisor.web.app.scan_climate_inventory_from_env", HomeInventory
+    )
     payload = _analyze(TestClient(create_app(_config_settings())))
     assert len(threads) == 1
     assert payload["inventory"]["status"] == status

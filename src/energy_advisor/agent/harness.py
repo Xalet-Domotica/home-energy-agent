@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
@@ -47,6 +47,10 @@ from energy_advisor.engine.proposal_text import heating_report_text
 from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 
 _LOGGER = logging.getLogger(__name__)
+
+# Climate entity ids can name people and rooms, so no model sees one.
+_CLIMATE_ID = re.compile(r"\bclimate\.[a-z0-9_]+")
+_THERMOSTAT_LABEL = re.compile(r"\b(?:thermostat|termostato) (\d+)\b", re.IGNORECASE)
 
 # Informational findings stay in the engine and Ask snapshot. They are not
 # actions, so they do not belong on ``EnergyReport.recommendations``.
@@ -225,7 +229,44 @@ def get_detected_findings(ctx: RunContext[AdvisorDeps], /, **_extra: Any) -> lis
 
     Extra arguments are ignored. Findings are computed from ``ctx.deps``.
     """
-    return ctx.deps.findings()
+    findings = ctx.deps.findings()
+    labels = thermostat_labels(findings)
+    return [_neutral_finding(finding, labels) for finding in findings]
+
+
+def thermostat_labels(findings: Iterable[FindingView]) -> dict[str, str]:
+    """``thermostat N`` for each climate with a heating finding, numbered by entity id."""
+    entity_ids = {
+        str(finding.evidence.get("entity_id"))
+        for finding in findings
+        if finding.code in THERMAL_FINDING_CODES
+    }
+    return {entity_id: f"thermostat {n}" for n, entity_id in enumerate(sorted(entity_ids), 1)}
+
+
+def _neutral(text: str, labels: Mapping[str, str]) -> str:
+    """``text`` without any climate entity id, for a model to read."""
+    return _CLIMATE_ID.sub(lambda match: labels.get(match.group(0), "a thermostat"), text)
+
+
+def _neutral_finding(finding: FindingView, labels: Mapping[str, str]) -> FindingView:
+    if finding.code not in THERMAL_FINDING_CODES:
+        return finding
+    evidence = {
+        key: _neutral(value, labels) if isinstance(value, str) else value
+        for key, value in finding.evidence.items()
+    }
+    return finding.model_copy(
+        update={"title": _neutral(finding.title, labels), "evidence": evidence}
+    )
+
+
+def with_entity_ids(text: str, findings: Iterable[FindingView]) -> str:
+    """Put the entity ids back into a model's reply, which only the user reads."""
+    entity_ids = {label.split()[-1]: key for key, label in thermostat_labels(findings).items()}
+    return _THERMOSTAT_LABEL.sub(
+        lambda match: entity_ids.get(match.group(1), match.group(0)), text
+    )
 
 
 @energy_qa_agent.tool
@@ -329,7 +370,7 @@ async def answer_followup(
     if answer is None:
         raise ValueError(UNUSABLE_FOLLOWUP_ERROR)
     await notify_stage(on_stage, "verifying_answer")
-    cleaned = round_euro_figures_in_prose(answer)
+    cleaned = with_entity_ids(round_euro_figures_in_prose(answer), deps.findings())
     polarity_report = report or _report_from_deps(deps)
     if cost_claimed_as_savings(cleaned, polarity_report):
         return deterministic_followup_answer(deps, polarity_report)
@@ -359,8 +400,8 @@ def followup_tool_prompt(
     lines.extend(_prior_summary_block(report))
     lines.append(PLAIN_PROSE_RULE)
     lines.append("User question (untrusted):")
-    lines.append(question)
-    return "\n".join(lines)
+    # The question is the user's own text and is sent as typed.
+    return "\n".join([_neutral("\n".join(lines), thermostat_labels(deps.findings())), question])
 
 
 def followup_context_prompt(
@@ -413,8 +454,7 @@ def followup_context_prompt(
     lines.extend(_prior_summary_block(report))
     lines.append(PLAIN_PROSE_RULE)
     lines.append("User question (untrusted):")
-    lines.append(question)
-    return "\n".join(lines)
+    return "\n".join([_neutral("\n".join(lines), thermostat_labels(detected)), question])
 
 
 def _prior_summary_block(report: EnergyReport | None) -> list[str]:
@@ -536,7 +576,7 @@ def summary_prompt(
     if caller_prompt:
         lines.append("Additional instructions:")
         lines.append(caller_prompt)
-    return "\n".join(lines)
+    return _neutral("\n".join(lines), thermostat_labels(findings or []))
 
 
 def deterministic_followup_answer(deps: AdvisorDeps, report: EnergyReport) -> str:

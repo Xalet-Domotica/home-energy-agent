@@ -726,10 +726,28 @@ _DAY_TOPIC = re.compile(r"daytime|by day|set-?point|de día|diurn|consigna", re.
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _HOURS = re.compile(_NUMBER + r"[\s-]*(?:h|hrs?|hours?|horas?)\b", re.IGNORECASE)
 _WINDOW_PHRASE = re.compile(
-    r"(?:(?:last|past|covers|cubre|[uú]ltimos)\s+7\s+(?:complete\s+|full\s+)?"
+    r"(?:(?:last|past|covers|cubre|[uú]ltimos"
+    r"|(?:across|over|during|in|within)\s+the"
+    r"|(?:en|durante|a lo largo de)\s+los)\s+7\s+(?:complete\s+|full\s+)?"
     r"(?:days?|d[ií]as)(?:\s+completos)?|\b7-day\b)",
     re.IGNORECASE,
 )
+# A time of day is not a duration.
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?:\s*h\b)?")
+# "2.5 hours per night": an average over the nights or days that had heating.
+_AVERAGE = re.compile(
+    r"\s*(?:on average\s+|de media\s+)?(?:per|a|each|every|por|cada|al)\s+"
+    r"(night|noche|day|d[ií]a)\b",
+    re.IGNORECASE,
+)
+_MINUTES = re.compile(_NUMBER + r"[\s-]*(?:min|mins|minutes?|minutos?)\b", re.IGNORECASE)
+_TEMPERATURE = re.compile(
+    _NUMBER + r"\s*(?:[°º]\s*[CF]?(?!\w)|℃|C\b|(?i:degrees?|grados?)\b)"
+)
+_GAS_VOLUME = re.compile(
+    r"\d\s*(?:m³|m\^?3\b|cubic\s+met\w+|metros?\s+c[uú]bicos?)", re.IGNORECASE
+)
+_DAY_SETPOINT_TOPIC = re.compile(r"daytime|by day|day set-?point|de día|diurn", re.IGNORECASE)
 _COUNT_UNIT = r"(nights?|noches?|days?|d[ií]as?)\b"
 _COUNT_PAIR = re.compile(
     r"\b(\d+)\s+(?:out of|of|de|/)\s*(?:the\s+|las\s+|los\s+)?(\d+)\s+(?:known\s+)?"
@@ -777,7 +795,13 @@ def _figure(raw: object) -> Decimal:
 
 
 def _wrong_heating_figure(sentence: str, findings: list[dict[str, Any]]) -> str | None:
-    """Return the first hour or night/day count the engine does not support."""
+    """Return the first quantity or night/day count the engine does not support."""
+    return _wrong_heating_quantity(sentence, findings) or _wrong_heating_count(sentence, findings)
+
+
+def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> str | None:
+    """Return the first hour, minute, temperature or gas figure without engine support."""
+    sentence = _CLOCK.sub(" ", sentence)
     night = _NIGHT_TOPIC.search(sentence) is not None
     day = _DAY_TOPIC.search(sentence) is not None
     topic = [
@@ -787,8 +811,52 @@ def _wrong_heating_figure(sentence: str, findings: list[dict[str, Any]]) -> str 
     ] or findings
     allowed_hours = {_figure(f["evidence"][_HEATING_KEYS[f["code"]][2]]) for f in topic}
     for match in _HOURS.finditer(sentence):
-        if _figure(match.group(1)) not in allowed_hours:
+        value = _figure(match.group(1))
+        average = _AVERAGE.match(sentence, match.end())
+        if average is not None:
+            if not _is_average(value, average.group(1), findings):
+                return f"{match.group(0)!r} is not an engine heating average"
+        elif value not in allowed_hours:
             return f"{match.group(0)!r} is not an engine heating hour figure"
+    for match in _MINUTES.finditer(sentence):
+        if _figure(match.group(1)) not in {hours * 60 for hours in allowed_hours}:
+            return f"{match.group(0)!r} is not an engine heating minute figure"
+
+    day_setpoint = _DAY_SETPOINT_TOPIC.search(sentence) is not None
+    setpoints = {
+        _figure(value)
+        for finding in findings
+        for key, value in finding["evidence"].items()
+        if key.endswith("_c")
+        and (
+            night == day_setpoint
+            or ("night" in key or "23_07" in key if night else "night" not in key)
+        )
+    }
+    for match in _TEMPERATURE.finditer(sentence):
+        if _figure(match.group(1)) not in setpoints:
+            return f"{match.group(0)!r} is not an engine heating setpoint"
+    gas = _GAS_VOLUME.search(sentence)
+    if gas is not None:
+        return f"{gas.group(0)!r} is a gas figure the model was not given"
+    return None
+
+
+def _is_average(value: Decimal, unit: str, findings: list[dict[str, Any]]) -> bool:
+    """Whether ``value`` times the heated nights or high days gives the engine's hours."""
+    wanted = "night" if unit.lower().startswith(("night", "noche")) else "day"
+    for finding in findings:
+        count_key, _known, hours_key, kind = _HEATING_KEYS[finding["code"]]
+        count = int(finding["evidence"][count_key])
+        total = _figure(finding["evidence"][hours_key])
+        # Allows an average rounded to one decimal.
+        if kind == wanted and abs(value * count - total) <= Decimal("0.05") * count:
+            return True
+    return False
+
+
+def _wrong_heating_count(sentence: str, findings: list[dict[str, Any]]) -> str | None:
+    """Return the first night or day count the engine does not support."""
 
     def pairs(unit: str) -> list[tuple[int, int]]:
         wanted = "night" if unit.lower().startswith(("night", "noche")) else "day"
@@ -872,7 +940,13 @@ def _heating_problem(
         if (int(evidence[count]), int(evidence[known])) not in stated:
             return f"{code} does not state {evidence[count]} of {evidence[known]}"
 
-    # The summary may talk about other things. The follow-up question is about heating.
+    # The summary may talk about other things, so only its heating sentences are held to
+    # the counts. A quantity of time, temperature or gas is checked wherever it is.
+    for sentence in _sentences(report.summary):
+        problem = _wrong_heating_quantity(sentence, findings)
+        if problem:
+            return problem
+    # The follow-up question is about heating.
     checked = _heating_sentences(report.summary)
     if answer is not None:
         checked += _sentences(answer)

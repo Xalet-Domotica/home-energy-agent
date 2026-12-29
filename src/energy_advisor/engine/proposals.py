@@ -22,8 +22,14 @@ current snapshot: it keeps the same id, uses the setpoints of the history and
 does not depend on the thermostat being on now. A ``high_daytime_setpoint``
 finding gives a daytime reduction. Either becomes a manual card instead when
 the climate is not in the inventory or not available, looks like a Fahrenheit
-device, or the history lacks a usable setpoint within the safe bounds. Their
-setpoints are rounded to 0.5 °C. A total gas figure supplied by the caller is
+device, the history lacks a usable setpoint within the safe bounds, or an action
+would set more than the lowest heat setpoint known for the time it holds. The
+snapshot setback is left out on the same last ground whenever the climate has
+history. That check covers the past week only and proves nothing about others.
+
+History cards take the temperature they restore from 17:00–23:00, which neither
+card lowers, so applying one does not change the next proposal. Their setpoints
+are rounded down to 0.5 °C. A total gas figure supplied by the caller is
 only shown, so it changes no id and no hash.
 
 Ids are built from codes, dates and entity ids only, so they do not change with
@@ -36,8 +42,8 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
-from decimal import ROUND_HALF_UP, Decimal
+from collections.abc import Mapping, Sequence
+from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 import yaml
@@ -66,6 +72,8 @@ _NIGHT_FINDING = "overnight_heating"
 _DAY_FINDING = "high_daytime_setpoint"
 # A current setpoint above this is not Celsius.
 _MAX_CELSIUS_SETPOINT = 35.0
+# The daytime card is only for a home that also keeps a high setpoint in the evening.
+_MIN_HIGH_RESTORE = 21.5
 _DATA_FINDINGS = frozenset({"sensor_unavailable", "import_data_gaps", "price_data_gaps"})
 _IMPACT_KINDS: dict[str, Literal["extra_cost", "potential_savings"]] = {
     "high_overnight_baseload": "extra_cost",
@@ -260,6 +268,7 @@ def build_proposals(
     *,
     language: Language,
     total_gas_m3: float | None = None,
+    setpoint_limits: Mapping[str, Mapping[str, float]] | None = None,
 ) -> tuple[Proposal, ...]:
     """Turn findings and the home inventory into read-only proposals.
 
@@ -269,6 +278,9 @@ def build_proposals(
 
     ``total_gas_m3`` is the whole home's gas use over the history window, not
     heating alone. It is shown on the cards of thermal findings only.
+
+    ``setpoint_limits`` is ``engine.thermal.setpoint_limits`` of the climate
+    history, used to veto the snapshot setback.
     """
     proposals: dict[str, Proposal] = {}
     for finding in findings:
@@ -294,7 +306,9 @@ def build_proposals(
         if entity_id in nights:
             card = _history_setback(entity_id, entity, nights[entity_id], language)
             built.append(_with_gas(card, gas, language))
-        elif (setback := _night_setback(entity, language)) is not None:
+        elif (
+            setback := _night_setback(entity, language, (setpoint_limits or {}).get(entity_id))
+        ) is not None:
             built.append(setback)
     for entity_id in sorted(days):
         card = _day_reduction(entity_id, climates.get(entity_id), days[entity_id], language)
@@ -388,10 +402,19 @@ def _by_entity(findings: Sequence[Finding], code: str) -> dict[str, Finding]:
 
 
 def _half_degrees(value: object) -> float | None:
-    """``value`` rounded half-up to 0.5, or ``None`` if it is not a finite number."""
+    """``value`` rounded down to 0.5, or ``None`` if it is not a finite number."""
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
-    return float((Decimal(str(value)) * 2).quantize(Decimal("1"), rounding=ROUND_HALF_UP) / 2)
+    return float((Decimal(str(value)) * 2).quantize(Decimal("1"), rounding=ROUND_FLOOR) / 2)
+
+
+def _never_raises(limits: Mapping[str, object], *actions: tuple[float, str]) -> bool:
+    """Whether every ``(temperature, limit key)`` is known and within its limit."""
+    for temperature, key in actions:
+        limit = limits.get(key)
+        if not isinstance(limit, (int, float)) or not temperature <= limit:
+            return False
+    return True
 
 
 def _safe(*values: float) -> bool:
@@ -446,7 +469,10 @@ def _manual_heating(entity_id: str, finding: Finding, name: str, language: Langu
         code=code,
         title=text(f"{code}.title", language, **values),
         summary=text(f"{code}.summary", language, **values),
-        steps=(text(f"{code}.step", language, **values),),
+        steps=(
+            text(f"{code}.step", language, **values),
+            text("heating.step_earlier", language),
+        ),
         affected_entities=(entity_id,),
         evidence=dict(finding.evidence),
     )
@@ -455,14 +481,22 @@ def _manual_heating(entity_id: str, finding: Finding, name: str, language: Langu
 def _history_setback(
     entity_id: str, entity: InventoryEntity | None, finding: Finding, language: Language
 ) -> Proposal:
-    """The night setback built from history: never above what the home already does."""
+    """The night setback built from history.
+
+    Offered only if neither action exceeds the lowest setpoint of the past week for
+    the time it holds. That says nothing about other weeks.
+    """
     name = entity_id if entity is None else _label(entity)
-    day = _half_degrees(finding.evidence.get("median_day_setpoint_c"))
+    day = _half_degrees(finding.evidence.get("median_evening_setpoint_c"))
     night = _half_degrees(finding.evidence.get("median_night_setpoint_c"))
     if not _can_automate(entity) or day is None or night is None:
         return _manual_heating(entity_id, finding, name, language)
     target = min(day - SETBACK_DEGREES, night)
-    if not _safe(day, night, target):
+    if not _safe(day, night, target) or not _never_raises(
+        finding.evidence,
+        (target, "min_setpoint_23_07_c"),
+        (day, "min_setpoint_07_c"),
+    ):
         return _manual_heating(entity_id, finding, name, language)
 
     code = "climate_night_setback"
@@ -508,13 +542,17 @@ def _day_reduction(
 ) -> Proposal:
     """Lower a high daytime setpoint for working hours and then restore it."""
     name = entity_id if entity is None else _label(entity)
-    current = _half_degrees(finding.evidence.get("median_setpoint_c"))
+    current = _half_degrees(finding.evidence.get("median_evening_setpoint_c"))
     # No ``hvac_action`` history: nothing shows that the system reacts to this setpoint.
     reacts = bool(finding.evidence.get("action_known_days"))
-    if not reacts or current is None or not _can_automate(entity):
+    if not reacts or current is None or current < _MIN_HIGH_RESTORE or not _can_automate(entity):
         return _manual_heating(entity_id, finding, name, language)
     target = current - SETBACK_DEGREES
-    if not _safe(current, target):
+    if not _safe(current, target) or not _never_raises(
+        finding.evidence,
+        (target, "min_setpoint_09_17_c"),
+        (current, "min_setpoint_17_23_c"),
+    ):
         return _manual_heating(entity_id, finding, name, language)
 
     code = "climate_day_setback"
@@ -569,7 +607,9 @@ def _with_gas(proposal: Proposal, gas: float | None, language: Language) -> Prop
 
 
 def _night_setback(
-    entity: InventoryEntity | None, language: Language
+    entity: InventoryEntity | None,
+    language: Language,
+    limits: Mapping[str, float] | None,
 ) -> AutomationProposal | None:
     """Lower a heating climate overnight and restore its scanned setpoint."""
     if entity is None:
@@ -581,6 +621,11 @@ def _night_setback(
         return None
     target = float(Decimal(str(current)) - Decimal(str(SETBACK_DEGREES)))
     if not all(SAFE_SETPOINT_MIN <= value <= SAFE_SETPOINT_MAX for value in (current, target)):
+        return None
+    # ``None``: no history to check against, so the scanned setpoint is all there is.
+    if limits is not None and not _never_raises(
+        limits, (target, "min_setpoint_23_07_c"), (current, "min_setpoint_07_c")
+    ):
         return None
 
     code = "climate_night_setback"

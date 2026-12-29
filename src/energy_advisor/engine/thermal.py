@@ -23,6 +23,15 @@ night counts only when at least 80% of it is known, separately for:
   (which covers Fahrenheit devices) are unknown, never converted.
 
 Median setpoints are time-weighted over ``heat`` mode and rounded to 0.5 °C.
+The night and evening medians set automation temperatures, so they are rounded
+down; the other two are rounded half-up.
+
+:func:`setpoint_limits` gives what an automation must not exceed: the lowest
+heat setpoint of each span an automation's action would hold. The first and last
+``BOUNDARY_TOLERANCE`` of a span are ignored, so a schedule that changes a few
+seconds late is not read as part of it. A span is left out, and so never counts
+as safe, when any of its occurrences is less than 80% known or it never had a
+``heat`` setpoint.
 Runtime hours carry no kWh or euro figure.
 """
 
@@ -31,7 +40,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -50,6 +59,19 @@ HIGH_SETPOINT_MIN_DURATION = timedelta(hours=2)
 HIGH_SETPOINT_MIN_DAYS = 3
 MIN_PLAUSIBLE_SETPOINT_C = Decimal("5")
 MAX_PLAUSIBLE_SETPOINT_C = Decimal("35")
+
+BOUNDARY_TOLERANCE = timedelta(minutes=5)
+# Evidence keys of the lowest heat setpoint in each span, and of the evening median.
+MIN_09_17 = "min_setpoint_09_17_c"
+MIN_17_23 = "min_setpoint_17_23_c"
+MIN_23_07 = "min_setpoint_23_07_c"
+MIN_MORNING = "min_setpoint_07_c"  # from 07:00 to the home's next change
+EVENING_MEDIAN = "median_evening_setpoint_c"
+_SPANS = (
+    (MIN_09_17, time(9), time(17)),
+    (MIN_17_23, time(17), NIGHT_START),
+    (MIN_23_07, NIGHT_START, DAY_START),
+)
 
 _HEATING_ACTIONS = frozenset({"heating", "preheating"})
 _NO_READING = frozenset({"unavailable", "unknown"})
@@ -105,9 +127,30 @@ def detect_thermal_findings(
 ) -> list[Finding]:
     """Return ``overnight_heating`` then ``high_daytime_setpoint``, each by entity id."""
     periods = {entity_id: _periods(histories[entity_id], now) for entity_id in sorted(histories)}
-    findings = [_overnight_heating(entity_id, *found) for entity_id, found in periods.items()]
-    findings += [_high_daytime_setpoint(entity_id, *found) for entity_id, found in periods.items()]
+    limits = setpoint_limits(histories, now)
+    findings = [
+        _overnight_heating(entity_id, *found, limits.get(entity_id, {}))
+        for entity_id, found in periods.items()
+    ]
+    findings += [
+        _high_daytime_setpoint(entity_id, *found, limits.get(entity_id, {}))
+        for entity_id, found in periods.items()
+    ]
     return [finding for finding in findings if finding is not None]
+
+
+def setpoint_limits(
+    histories: Mapping[str, ClimateHistory], now: datetime
+) -> dict[str, dict[str, float]]:
+    """Return, per entity with any history, the known span minima and the evening median.
+
+    An entity without transitions has no entry. A missing key means unknown.
+    """
+    return {
+        entity_id: _limits(histories[entity_id], now)
+        for entity_id in sorted(histories)
+        if histories[entity_id].transitions
+    }
 
 
 def summarize_climate(
@@ -134,7 +177,7 @@ def summarize_climate(
 
 
 def _overnight_heating(
-    entity_id: str, days: list[_Period], nights: list[_Period]
+    entity_id: str, days: list[_Period], nights: list[_Period], limits: Mapping[str, float]
 ) -> Finding | None:
     covered = [night for night in nights if night.action_covered]
     heated = [night for night in covered if night.heating >= OVERNIGHT_MIN_HEATING]
@@ -149,9 +192,12 @@ def _overnight_heating(
     day_setpoint = _median_setpoint(day for day in days if day.setpoint_covered)
     if day_setpoint is not None:
         evidence["median_day_setpoint_c"] = day_setpoint
-    night_setpoint = _median_setpoint(night for night in heated if night.setpoint_covered)
+    night_setpoint = _median_setpoint(
+        (night for night in heated if night.setpoint_covered), ROUND_FLOOR
+    )
     if night_setpoint is not None:
         evidence["median_night_setpoint_c"] = night_setpoint
+    evidence |= _picked(limits, EVENING_MEDIAN, MIN_23_07, MIN_MORNING)
     return Finding(
         code="overnight_heating",
         severity="info",
@@ -161,7 +207,7 @@ def _overnight_heating(
 
 
 def _high_daytime_setpoint(
-    entity_id: str, days: list[_Period], nights: list[_Period]
+    entity_id: str, days: list[_Period], nights: list[_Period], limits: Mapping[str, float]
 ) -> Finding | None:
     covered = [day for day in days if day.setpoint_covered]
     high = [day for day in covered if day.high_setpoint >= HIGH_SETPOINT_MIN_DURATION]
@@ -186,24 +232,43 @@ def _high_daytime_setpoint(
             "median_setpoint_c": median,
             # Zero means no usable ``hvac_action`` history, so nothing to automate on.
             "action_known_days": sum(day.action_covered for day in days),
-        },
+        }
+        | _picked(limits, EVENING_MEDIAN, MIN_09_17, MIN_17_23),
     )
 
 
-def _periods(history: ClimateHistory, now: datetime) -> tuple[list[_Period], list[_Period]]:
-    """Split the window into its seven days and six nights."""
-    start, end = climate_window(now)
+def _picked(limits: Mapping[str, float], *keys: str) -> dict[str, float]:
+    return {key: limits[key] for key in keys if key in limits}
+
+
+_Segments = list[tuple[datetime, datetime, ClimateTransition]]
+
+
+def _segments(history: ClimateHistory, now: datetime) -> _Segments:
+    """Each transition with the instants from and until which it is known to hold."""
+    _, end = climate_window(now)
     ordered = sorted(history.transitions, key=lambda item: hour_key(item.at))
     ends = [hour_key(item.at) for item in ordered[1:]] + [hour_key(end)]
-    segments: list[tuple[datetime, datetime, ClimateTransition]] = []
+    segments: _Segments = []
     for item, until in zip(ordered, ends, strict=False):
         since = hour_key(item.at)
         if history.truncated_before is not None:
             since = max(since, hour_key(history.truncated_before))
         segments.append((since, until, item))
+    return segments
+
+
+def _at(day: date, clock: time, now: datetime) -> datetime:
+    return hour_key(datetime.combine(day, clock, now.tzinfo))
+
+
+def _periods(history: ClimateHistory, now: datetime) -> tuple[list[_Period], list[_Period]]:
+    """Split the window into its seven days and six nights."""
+    start, _ = climate_window(now)
+    segments = _segments(history, now)
 
     def at(day: date, clock: time) -> datetime:
-        return hour_key(datetime.combine(day, clock, now.tzinfo))
+        return _at(day, clock, now)
 
     dates = [start.date() + timedelta(days=index) for index in range(WINDOW_DAYS)]
     days = [_period(segments, at(day, DAY_START), at(day, NIGHT_START)) for day in dates]
@@ -214,8 +279,45 @@ def _periods(history: ClimateHistory, now: datetime) -> tuple[list[_Period], lis
     return days, nights
 
 
+def _limits(history: ClimateHistory, now: datetime) -> dict[str, float]:
+    start, end = climate_window(now)
+    window_start, window_end = hour_key(start), hour_key(end)
+    segments = _segments(history, now)
+    dates = [start.date() + timedelta(days=index) for index in range(WINDOW_DAYS)]
+    limits: dict[str, float] = {}
+    for key, opens, closes in _SPANS:
+        overnight = closes < opens
+        found: list[_Period] = []
+        # The night that starts before the window still ends inside it.
+        for day in ([dates[0] - timedelta(days=1), *dates] if overnight else dates):
+            close_day = day + timedelta(days=1) if overnight else day
+            since = max(_at(day, opens, now) + BOUNDARY_TOLERANCE, window_start)
+            until = min(_at(close_day, closes, now) - BOUNDARY_TOLERANCE, window_end)
+            if since < until:
+                found.append(_period(segments, since, until))
+        _add_minimum(limits, key, found)
+        if key == MIN_17_23:
+            median = _median_setpoint((p for p in found if p.setpoint_covered), ROUND_FLOOR)
+            if median is not None:
+                limits[EVENING_MEDIAN] = median
+    # The restore at 07:00 holds until the home's next change, so what counts is the
+    # setpoint in effect at 07:00.
+    mornings = []
+    for day in dates:
+        since = _at(day, DAY_START, now) + BOUNDARY_TOLERANCE
+        mornings.append(_period(segments, since, since + timedelta(seconds=1)))
+    _add_minimum(limits, MIN_MORNING, mornings)
+    return limits
+
+
+def _add_minimum(limits: dict[str, float], key: str, periods: list[_Period]) -> None:
+    values = [value for period in periods for value, _ in period.heat_setpoints]
+    if values and all(period.setpoint_covered for period in periods):
+        limits[key] = float(min(values))
+
+
 def _period(
-    segments: list[tuple[datetime, datetime, ClimateTransition]],
+    segments: _Segments,
     start: datetime,
     end: datetime,
 ) -> _Period:
@@ -254,12 +356,16 @@ def _setpoint(raw: float | None) -> Decimal | None:
     return value if MIN_PLAUSIBLE_SETPOINT_C <= value <= MAX_PLAUSIBLE_SETPOINT_C else None
 
 
-def _median_setpoint(periods: Iterable[_Period]) -> float | None:
-    return _weighted_median(pair for period in periods for pair in period.heat_setpoints)
+def _median_setpoint(periods: Iterable[_Period], rounding: str = ROUND_HALF_UP) -> float | None:
+    return _weighted_median(
+        (pair for period in periods for pair in period.heat_setpoints), rounding
+    )
 
 
-def _weighted_median(pairs: Iterable[tuple[Decimal, timedelta]]) -> float | None:
-    """Time-weighted median rounded half-up to 0.5. An even split takes the midpoint."""
+def _weighted_median(
+    pairs: Iterable[tuple[Decimal, timedelta]], rounding: str = ROUND_HALF_UP
+) -> float | None:
+    """Time-weighted median rounded to 0.5. An even split takes the midpoint."""
     ordered = sorted(pairs)
     total = sum((length for _, length in ordered), _ZERO)
     elapsed = _ZERO
@@ -268,7 +374,7 @@ def _weighted_median(pairs: Iterable[tuple[Decimal, timedelta]]) -> float | None
         if elapsed * 2 >= total:
             if elapsed * 2 == total:
                 value = (value + ordered[index + 1][0]) / 2
-            return float((value * 2).quantize(Decimal("1"), rounding=ROUND_HALF_UP) / 2)
+            return float((value * 2).quantize(Decimal("1"), rounding=rounding) / 2)
     return None
 
 

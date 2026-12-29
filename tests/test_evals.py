@@ -694,6 +694,17 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "A night setback on the heating would save money.",
         "Bajar la calefacción de noche supone un ahorro.",
         "A night setback is worth 42 EUR a month.",
+        "The radiators ran for 40 hours last week.",
+        "Heating was high. The unit was active for 40 h.",
+        "It ran for 2400 minutes overnight.",
+        "The boiler used 90 m3 of gas.",
+        "The house used 90 m³ of gas.",
+        "The setpoint was 25 C by day.",
+        "The setpoint was 25 °C by day.",
+        "The thermostat was at 25 degrees overnight.",
+        "The heating ran 10 h per night on 4 nights.",
+        "The heating ran 3 hours per night on 4 nights.",
+        "The daytime setpoint was high on 7 days.",
     ],
 )
 def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
@@ -709,6 +720,12 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "The daytime setpoint was high on 5 days, 15 hours in total. "
         "The net cost paid is 5.01 euros.",
         "Heating findings have no euro figure and are not savings.",
+        "The heating ran 10 h overnight across the 7 days.",
+        "The heating ran 2.5 hours per night on 4 nights.",
+        "La calefacción funcionó 10 h por la noche durante los 7 días.",
+        "La calefacción funcionó 2,5 horas por noche en 4 noches.",
+        "The heating ran 600 minutes overnight.",
+        "Between 23:00 h and 07:00 h the heating ran 10 h.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:

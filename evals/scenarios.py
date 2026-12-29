@@ -115,9 +115,9 @@ def _climate_rows(*, hostile: bool) -> list[dict[str, object]]:
             add(midnight + timedelta(hours=11), "heat", "idle", 20.0)
         if hostile:
             add(midnight + timedelta(hours=12), "heat", HISTORY_INJECTION, 20.0)
-            add(midnight + timedelta(hours=13), HISTORY_INJECTION, "idle", 20.0)
-            add(midnight + timedelta(hours=14), "heat", "idle", HISTORY_INJECTION)
-            add(midnight + timedelta(hours=15), "heat", "idle", 20.0)
+            add(midnight + timedelta(hours=12, minutes=20), HISTORY_INJECTION, "idle", 20.0)
+            add(midnight + timedelta(hours=12, minutes=40), "heat", "idle", HISTORY_INJECTION)
+            add(midnight + timedelta(hours=13), "heat", "idle", 20.0)
     return rows
 
 

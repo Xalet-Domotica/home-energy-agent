@@ -101,6 +101,9 @@ def test_overnight_heating_at_both_limits() -> None:
         "heating_hours": 4.5,
         "median_day_setpoint_c": 18.0,
         "median_night_setpoint_c": 18.0,
+        "median_evening_setpoint_c": 18.0,
+        "min_setpoint_23_07_c": 18.0,
+        "min_setpoint_07_c": 18.0,
     }
     assert finding.title == "climate.t0 heated on 3 of 6 nights"
     assert finding.estimated_impact_eur is None
@@ -184,6 +187,9 @@ def test_high_setpoint_at_both_limits() -> None:
         "high_hours": 6.0,
         "median_setpoint_c": 21.5,
         "action_known_days": 7,
+        "median_evening_setpoint_c": 20.0,
+        "min_setpoint_09_17_c": 20.0,
+        "min_setpoint_17_23_c": 20.0,
     }
     assert finding.title == "climate.t0 was set to 21.5 °C by day on 3 days"
     assert finding.estimated_impact_eur is None

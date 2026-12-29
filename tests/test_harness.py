@@ -38,7 +38,6 @@ from energy_advisor.demo_data import (
     demo_entity_registry,
     demo_inventory_states,
 )
-from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 from energy_advisor.inventory.classifier import classify_states
 from energy_advisor.inventory.models import HomeInventory
 from energy_advisor.inventory.privacy import sanitize_states
@@ -973,15 +972,6 @@ def test_inventory_and_proposals_never_reach_the_model(
             for line in (proposal["yaml"] or "").splitlines()
             if "alias:" in line or "description:" in line
         )
-    # A heating finding names its climate by entity id, and nothing else about it.
-    heating = {
-        item["evidence"]["entity_id"]
-        for item in analyzed.json()["findings"]
-        if item["code"] in THERMAL_FINDING_CODES
-    }
-    assert heating == {"climate.living_room"}
-    forbidden -= heating
-    forbidden.add("Living room heating")
     assert [text for text in sorted(forbidden) if text.lower() in blob.lower()] == []
 
 

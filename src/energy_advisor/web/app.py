@@ -64,6 +64,7 @@ from energy_advisor.demo_data import (
 from energy_advisor.engine.detectors import Finding
 from energy_advisor.engine.gas import is_cubic_metres, total_gas_m3
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
+from energy_advisor.engine.proposal_text import text as proposal_text
 from energy_advisor.engine.proposals import (
     AutomationProposal,
     Proposal,
@@ -71,7 +72,11 @@ from energy_advisor.engine.proposals import (
     payload_hash,
     render_yaml,
 )
-from energy_advisor.engine.thermal import climate_window, detect_thermal_findings
+from energy_advisor.engine.thermal import (
+    climate_window,
+    detect_thermal_findings,
+    setpoint_limits,
+)
 from energy_advisor.events import EventStore, EventStoreError, ProposalEvent
 from energy_advisor.formatters import decimal_json
 from energy_advisor.gateway.digest import approval_digest, planned_writes
@@ -613,7 +618,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
         # gets SCAN_GRACE_SECONDS more before the report is returned without it.
         scan = asyncio.create_task(_scan_inventory(inventory_scanner(resolved, discovered)))
         try:
-            thermal, climate_span = await _read_thermal_findings(
+            climate = await _read_thermal_findings(
                 climate_scanner(resolved, discovered), source, resolved.timezone
             )
             deps = AdvisorDeps(
@@ -622,7 +627,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 days=resolved.days,
                 language=language,
                 timezone=resolved.timezone,
-                thermal_findings=thermal,
+                thermal_findings=climate.findings,
             )
             # Fill the cache before any follow-up so later questions reuse it.
             summary = await asyncio.to_thread(_warm_snapshot, deps, config)
@@ -642,7 +647,9 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                 )
             inventory = await _finish_scan(scan)
             gas_m3 = (
-                await _read_total_gas(inventory, source, climate_span) if thermal else None
+                await _read_total_gas(inventory, source, climate.window)
+                if climate.findings
+                else None
             )
         finally:
             # No effect once the scan is done. After an error its result is dropped;
@@ -650,7 +657,9 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
             scan.cancel()
             await asyncio.to_thread(close_source, source)
 
-        proposals = _build_proposals(inventory, deps, language, gas_m3)
+        if climate.failed:
+            warnings = (*warnings, proposal_text("heating.history_unavailable", language))
+        proposals = _build_proposals(inventory, deps, language, gas_m3, climate.limits)
         related = await _read_related(related_reader(resolved), _action_targets(proposals))
         payloads = _proposal_payloads(proposals, policy, inventory, related)
         events_status, events_appended = await asyncio.to_thread(
@@ -1029,8 +1038,9 @@ def climate_scanner(
         # An injected home is not the one the environment credentials point at.
         return None
     if settings.auto_discover:
-        # Discovery has already scanned the home, so there is nothing to wait for.
-        return lambda: discovered
+        # Discovery has already scanned the home, so there is nothing to wait for. A
+        # failed scan is already shown as an unavailable home scan.
+        return None if discovered is None else lambda: discovered
     return scan_climate_inventory_from_env
 
 
@@ -1082,25 +1092,33 @@ async def _read_related(
     return {}
 
 
+@dataclass(frozen=True, slots=True)
+class _ClimateRead:
+    """What the climate history gave. ``failed`` when it could not be read at all."""
+
+    findings: tuple[Finding, ...] = ()
+    window: tuple[datetime, datetime] | None = None
+    limits: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    failed: bool = False
+
+
 async def _read_thermal_findings(
     scan: InventoryFactory | None, source: EnergyDataSource, timezone: str | None
-) -> tuple[tuple[Finding, ...], tuple[datetime, datetime] | None]:
-    """Heating findings from climate history, and the window that was read.
+) -> _ClimateRead:
+    """Heating findings and setpoint limits from climate history.
 
     Unavailable climates are read too: their past week is still evidence. A
-    failure never fails the analysis, it only leaves these findings out.
+    failure never fails the analysis, it only leaves these out.
     """
     if scan is None or not isinstance(source, ClimateHistorySource):
-        return (), None
+        return _ClimateRead()
     try:
         inventory = await asyncio.wait_for(asyncio.to_thread(scan), CLIMATE_LIST_WAIT_SECONDS)
-        entity_ids = [
-            item.entity_id
-            for item in (() if inventory is None else inventory.entities)
-            if item.domain == "climate"
-        ]
+        if inventory is None:  # the scan failed and has logged why
+            return _ClimateRead(failed=True)
+        entity_ids = [item.entity_id for item in inventory.entities if item.domain == "climate"]
         if not entity_ids:
-            return (), None
+            return _ClimateRead()
         # The demo week is fixed and naive.
         now = (
             DEMO_END
@@ -1109,11 +1127,15 @@ async def _read_thermal_findings(
         )
         window = climate_window(now)
         histories = await asyncio.to_thread(source.fetch_climate_history, *window, entity_ids)
-        return tuple(detect_thermal_findings(histories, now)), window
+        return _ClimateRead(
+            findings=tuple(detect_thermal_findings(histories, now)),
+            window=window,
+            limits=setpoint_limits(histories, now),
+        )
     except Exception as exc:
         # The message could quote raw state data, so only the type is logged.
         _LOGGER.warning("climate history skipped: %s", type(exc).__name__)
-        return (), None
+        return _ClimateRead(failed=True)
 
 
 async def _read_total_gas(
@@ -1171,6 +1193,7 @@ def _build_proposals(
     deps: AdvisorDeps,
     language: Language,
     gas_m3: float | None,
+    limits: Mapping[str, Mapping[str, float]],
 ) -> tuple[Proposal, ...]:
     """Build the proposals, or none if that fails."""
     try:
@@ -1194,6 +1217,7 @@ def _build_proposals(
             deps.config.tariff,
             language=language,
             total_gas_m3=gas_m3,
+            setpoint_limits=limits,
         )
     except Exception as exc:
         _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)

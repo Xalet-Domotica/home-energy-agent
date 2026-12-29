@@ -182,16 +182,18 @@ _TEXT: dict[str, tuple[str, str]] = {
     "climate_night_history.summary": (
         "Two automations: lower {name} to {target} °C at {night} and put it back to "
         "{current} °C at {morning}, only in heat mode. It heated on {heating_nights} of "
-        "{known_nights} nights. {current} °C is the median daytime heating setpoint of the "
-        "last 7 days. The times are template defaults.",
+        "{known_nights} nights. {current} °C is your median heating setpoint from 17:00 to "
+        "23:00 over the last 7 days. The times are template defaults.",
         "Dos automatizaciones: bajar {name} a {target} °C a las {night} y devolverlo a "
         "{current} °C a las {morning}, solo en modo calefacción. Calentó {heating_nights} "
-        "de {known_nights} noches. {current} °C es la mediana de la consigna de calefacción "
-        "diurna de los últimos 7 días. Las horas son valores de plantilla.",
+        "de {known_nights} noches. {current} °C es la mediana de tu consigna de calefacción "
+        "de 17:00 a 23:00 en los últimos 7 días. Las horas son valores de plantilla.",
     ),
     "climate_night_history.step_setpoint": (
-        "Check that {current} °C is your usual daytime setpoint.",
-        "Comprueba que {current} °C sea tu consigna diurna habitual.",
+        "Check that {current} °C is your usual daytime setpoint. In the last 7 days neither "
+        "step was above your setpoint at that time, which proves nothing about other weeks.",
+        "Comprueba que {current} °C sea tu consigna diurna habitual. En los últimos 7 días "
+        "ningún paso superó tu consigna a esa hora, lo que no prueba nada sobre otras semanas.",
     ),
     "climate_night_history.lower_alias": (
         "Night setback: {name}",
@@ -206,10 +208,10 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Recuperación matinal: {name}",
     ),
     "climate_night_history.restore_description": (
-        "Restore {current} °C, the median daytime heating setpoint, at {morning}, only "
+        "Restore {current} °C, the median evening heating setpoint, at {morning}, only "
         "while in heat mode.",
-        "Recuperar {current} °C, la mediana de la consigna diurna, a las {morning}, solo en "
-        "modo calefacción.",
+        "Recuperar {current} °C, la mediana de la consigna de la tarde, a las {morning}, solo "
+        "en modo calefacción.",
     ),
     # Daytime setpoint reduction
     "climate_day_setback.title": (
@@ -219,18 +221,21 @@ _TEXT: dict[str, tuple[str, str]] = {
     "climate_day_setback.summary": (
         "Two automations: lower {name} to {target} °C at {lower} and put it back to "
         "{current} °C at {restore}, only in heat mode. It was set high on {high_days} of "
-        "{known_days} days. {current} °C is the median high setpoint of those days. The "
-        "times and the {delta} °C step are template defaults.",
+        "{known_days} days. {current} °C is your median heating setpoint from 17:00 to "
+        "23:00. The times and the {delta} °C step are template defaults.",
         "Dos automatizaciones: bajar {name} a {target} °C a las {lower} y devolverlo a "
         "{current} °C a las {restore}, solo en modo calefacción. Tuvo una consigna alta "
-        "{high_days} de {known_days} días. {current} °C es la mediana de la consigna alta "
-        "de esos días. Las horas y el paso de {delta} °C son valores de plantilla.",
+        "{high_days} de {known_days} días. {current} °C es la mediana de tu consigna de "
+        "calefacción de 17:00 a 23:00. Las horas y el paso de {delta} °C son valores de "
+        "plantilla.",
     ),
     "climate_day_setback.step_setpoint": (
         "Check both values: {name} is set to {target} °C at {lower} and {current} °C at "
-        "{restore}, even if your schedule had a lower setpoint at those times.",
+        "{restore}. In the last 7 days neither was above your setpoint at that time, which "
+        "proves nothing about other weeks.",
         "Comprueba ambos valores: {name} pasa a {target} °C a las {lower} y a {current} °C "
-        "a las {restore}, aunque tu horario tuviera una consigna menor a esas horas.",
+        "a las {restore}. En los últimos 7 días ninguno superó tu consigna a esa hora, lo "
+        "que no prueba nada sobre otras semanas.",
     ),
     "climate_day_setback.lower_alias": (
         "Daytime reduction: {name}",
@@ -256,10 +261,10 @@ _TEXT: dict[str, tuple[str, str]] = {
     "overnight_heating.summary": (
         "{name} heated on {heating_nights} of {known_nights} nights. No automation is "
         "offered: it needs an available thermostat and reliable setpoints between 16 and "
-        "28 °C.",
+        "28 °C that never raise the temperature above what the last 7 days show.",
         "{name} calentó {heating_nights} de {known_nights} noches. No se ofrece "
         "automatización: hace falta un termostato disponible y consignas fiables entre 16 "
-        "y 28 °C.",
+        "y 28 °C que nunca suban la temperatura por encima de lo visto en los últimos 7 días.",
     ),
     "overnight_heating.step": (
         "Check the night schedule of {name} and lower its night setpoint if that suits "
@@ -274,14 +279,29 @@ _TEXT: dict[str, tuple[str, str]] = {
     "high_daytime_setpoint.summary": (
         "{name} was set high on {high_days} of {known_days} days. No automation is offered: "
         "it needs an available thermostat, heating activity history and setpoints between "
-        "16 and 28 °C.",
+        "16 and 28 °C that never raise the temperature above what the last 7 days show.",
         "{name} tuvo una consigna alta {high_days} de {known_days} días. No se ofrece "
         "automatización: hace falta un termostato disponible, historial de actividad de la "
-        "calefacción y consignas entre 16 y 28 °C.",
+        "calefacción y consignas entre 16 y 28 °C que nunca suban la temperatura por encima "
+        "de lo visto en los últimos 7 días.",
     ),
     "high_daytime_setpoint.step": (
         "Check the daytime schedule of {name} and lower its setpoint if that suits your home.",
         "Revisa el horario diurno de {name} y baja su consigna si conviene a tu casa.",
+    ),
+    # Second step of both manual heating cards: the card that replaces an automation
+    # must not hide that one applied before is still there.
+    "heating.step_earlier": (
+        "If you applied a setback for this thermostat earlier, it keeps running. Manage it "
+        "from the history list (Managed by Xalet Energy).",
+        "Si aplicaste antes una reducción para este termostato, sigue funcionando. "
+        "Gestiónala desde la lista del historial (Gestionado por Xalet Energy).",
+    ),
+    # Analysis warning.
+    "heating.history_unavailable": (
+        "Climate history could not be read, so this analysis has no heating findings.",
+        "No se pudo leer el historial de climatización, así que este análisis no tiene "
+        "hallazgos de calefacción.",
     ),
     # Heating findings in the report. Hours, counts and setpoints only.
     "overnight_heating.report_title": (

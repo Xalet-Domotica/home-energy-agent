@@ -1102,6 +1102,10 @@ def _night(entity_id: str = _CLIMATE, **evidence: Any) -> Finding:
         "known_nights": 6,
         "median_day_setpoint_c": 21.0,
         "median_night_setpoint_c": 20.5,
+        "median_evening_setpoint_c": 21.0,
+        # Permissive limits; the veto has its own tests in test_setback_veto.py.
+        "min_setpoint_23_07_c": 28.0,
+        "min_setpoint_07_c": 28.0,
     }
     values = {k: v for k, v in (values | evidence).items() if v is not None}
     return _finding("overnight_heating", entity_id=entity_id, **values)
@@ -1113,6 +1117,9 @@ def _day(entity_id: str = _CLIMATE, **evidence: Any) -> Finding:
         "known_days": 7,
         "median_setpoint_c": 22.0,
         "action_known_days": 7,
+        "median_evening_setpoint_c": 22.0,
+        "min_setpoint_09_17_c": 28.0,
+        "min_setpoint_17_23_c": 28.0,
     }
     values = {k: v for k, v in (values | evidence).items() if v is not None}
     return _finding("high_daytime_setpoint", entity_id=entity_id, **values)
@@ -1136,13 +1143,19 @@ def test_history_setback_is_one_card_with_the_snapshot_id(state: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("day", "night", "expected"),
-    [(21.0, 17.0, [17.0, 21.0]), (21.2, 21.0, [20.0, 21.0]), (20.8, 19.3, [19.5, 21.0])],
+    ("evening", "night", "expected"),
+    [
+        (21.0, 17.0, [17.0, 21.0]),
+        (21.2, 21.0, [20.0, 21.0]),
+        (20.8, 19.3, [19.0, 20.5]),
+        # Rounded down: 17.5 would raise a home that is at 17.25 overnight.
+        (21.75, 17.25, [17.0, 21.5]),
+    ],
 )
 def test_history_setback_never_raises_and_rounds_to_half_degrees(
-    day: float, night: float, expected: list[float]
+    evening: float, night: float, expected: list[float]
 ) -> None:
-    finding = _night(median_day_setpoint_c=day, median_night_setpoint_c=night)
+    finding = _night(median_evening_setpoint_c=evening, median_night_setpoint_c=night)
 
     (proposal,) = _build(_climate("off"), findings=(finding,))
 
@@ -1172,9 +1185,9 @@ def test_night_and_day_cards_do_not_share_an_id() -> None:
 @pytest.mark.parametrize(
     ("finding", "expected"),
     [
-        (_night(median_day_setpoint_c=17.0, median_night_setpoint_c=17.0), [16.0, 17.0]),
-        (_night(median_day_setpoint_c=28.0, median_night_setpoint_c=16.0), [16.0, 28.0]),
-        (_day(median_setpoint_c=28.0), [27.0, 28.0]),
+        (_night(median_evening_setpoint_c=17.0, median_night_setpoint_c=17.0), [16.0, 17.0]),
+        (_night(median_evening_setpoint_c=28.0, median_night_setpoint_c=16.0), [16.0, 28.0]),
+        (_day(median_evening_setpoint_c=28.0), [27.0, 28.0]),
     ],
 )
 def test_history_automation_accepts_the_bounds(finding: Finding, expected: list[float]) -> None:
@@ -1186,15 +1199,15 @@ def test_history_automation_accepts_the_bounds(finding: Finding, expected: list[
 @pytest.mark.parametrize(
     "finding",
     [
-        _night(median_day_setpoint_c=None),
+        _night(median_evening_setpoint_c=None),
         _night(median_night_setpoint_c=None),
-        _night(median_day_setpoint_c=16.5),
-        _night(median_day_setpoint_c=28.5),
+        _night(median_evening_setpoint_c=16.5),
+        _night(median_evening_setpoint_c=28.5),
         _night(median_night_setpoint_c=15.5),
         _night(median_night_setpoint_c=28.5),
-        _day(median_setpoint_c=None),
-        _day(median_setpoint_c=28.5),
-        _day(median_setpoint_c=16.5),
+        _day(median_evening_setpoint_c=None),
+        _day(median_evening_setpoint_c=28.5),
+        _day(median_evening_setpoint_c=21.0),  # not high in the evening
         _day(action_known_days=0),
     ],
 )
@@ -1253,8 +1266,8 @@ def test_history_ids_and_hashes_are_stable() -> None:
     second = _build(
         _climate("heat", temperature=19.0, friendly_name="Salon"),
         findings=(
-            _night(heating_nights=5, median_day_setpoint_c=21.1),
-            _day(high_days=6, median_setpoint_c=21.9),
+            _night(heating_nights=5, median_evening_setpoint_c=21.1),
+            _day(high_days=6, median_evening_setpoint_c=22.3),
         ),
         language="es",
     )
@@ -1264,7 +1277,9 @@ def test_history_ids_and_hashes_are_stable() -> None:
     ]
 
 
-@pytest.mark.parametrize("findings", [(_night(), _day()), (_night(median_day_setpoint_c=None),)])
+@pytest.mark.parametrize(
+    "findings", [(_night(), _day()), (_night(median_evening_setpoint_c=None),)]
+)
 @pytest.mark.parametrize(
     ("language", "label"),
     [
@@ -1313,7 +1328,7 @@ def test_unusable_gas_figure_is_ignored(gas: float) -> None:
         ((_night(),), "heated on 4 of 6 nights", "Calent\u00f3 4 de 6 noches"),
         ((_day(),), "set high on 4 of 7 days", "consigna alta 4 de 7 d\u00edas"),
         (
-            (_night(median_day_setpoint_c=None),),
+            (_night(median_evening_setpoint_c=None),),
             "No automation is offered",
             "No se ofrece automatizaci\u00f3n",
         ),

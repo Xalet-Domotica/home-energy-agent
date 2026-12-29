@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import httpx
 import pydantic_ai.models as pydantic_models
@@ -21,10 +23,11 @@ from energy_advisor.agent.harness import (
     deterministic_followup_answer,
     followup_context_prompt,
     followup_tool_prompt,
+    get_detected_findings,
     summary_prompt,
 )
 from energy_advisor.agent.models import EnergyReport, Recommendation
-from energy_advisor.agent.qa import deps_for_language
+from energy_advisor.agent.qa import deps_for_language, run_followup
 from energy_advisor.demo_data import DEMO_END, DemoDataSource, demo_advisor_config
 from energy_advisor.engine.detectors import Finding
 from energy_advisor.engine.thermal import (
@@ -207,7 +210,8 @@ def test_heating_reaches_the_ask_snapshot_and_its_fallback(language: str) -> Non
     prompt = followup_context_prompt("why?", deps, report)
 
     for code in _CODES:
-        assert f"- {code}: {_ENTITY}" in prompt
+        assert f"- {code}: thermostat 1 " in prompt
+    assert _ENTITY not in prompt
     assert HEATING_RULE in prompt
     assert HEATING_RULE in followup_tool_prompt("why?", deps, report)
     answer = deterministic_followup_answer(deps, report)
@@ -254,7 +258,8 @@ def test_injected_history_text_never_reaches_findings_or_prompts(language: str) 
     # The week was really analyzed, and the model really saw the heating findings.
     assert [item.finding_type for item in _heating(report)] == _CODES
     assert [(item.entity_id, item.days_covered) for item in features] == [(_ENTITY, 7)]
-    assert _ENTITY in seen[0] and HEATING_RULE in seen[0]
+    assert "thermostat 1" in seen[0] and HEATING_RULE in seen[0]
+    assert _ENTITY not in seen[0]
     assert all(_INJECTION not in item for item in seen)
     assert [request.method for request in requests] == ["GET"]
 
@@ -299,3 +304,40 @@ def test_a_heating_recommendation_cannot_carry_euros() -> None:
             confidence="high",
             evidence="e",
         )
+
+
+def test_a_model_sees_thermostats_by_number_and_the_user_by_entity_id() -> None:
+    ids = ["climate.marias_bedroom", "climate.attic"]
+    findings = [
+        finding.model_copy(update={"evidence": finding.evidence | {"entity_id": entity_id}})
+        for entity_id in ids
+        for finding in _injected_findings()
+    ]
+    deps = _deps(findings=findings)
+    seen: list[str] = []
+
+    def model(messages: list[object], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages))
+        return ModelResponse(parts=[TextPart("Thermostat 1 and thermostat 2 ran at night.")])
+
+    report = run_analysis_sync(deps.config, deps.data_source, deps=deps, model=FunctionModel(model))
+
+    # Numbered in entity id order, and put back for the user.
+    assert report.summary == "climate.attic and climate.marias_bedroom ran at night."
+    assert any("climate.marias_bedroom" in item.title for item in report.recommendations)
+    prompts = [build("why?", deps, report) for build in (followup_context_prompt,
+                                                         followup_tool_prompt)]
+    tool = get_detected_findings(SimpleNamespace(deps=deps))  # type: ignore[arg-type]
+    answer = asyncio.run(run_followup("why?", deps=deps, report=report, model=FunctionModel(model)))
+    for text in (*seen, *prompts, repr(tool)):
+        assert "marias" not in text and "climate.attic" not in text
+    assert "thermostat 2 " in prompts[0]
+    assert [item.evidence["entity_id"] for item in tool if item.code in _CODES] == [
+        "thermostat 2",
+        "thermostat 2",
+        "thermostat 1",
+        "thermostat 1",
+    ]
+    assert "climate.marias_bedroom" in answer
+    # The findings the user sees are untouched.
+    assert deps.findings()[-1].evidence["entity_id"] in ids
