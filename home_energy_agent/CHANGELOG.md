@@ -8,7 +8,7 @@
 - A manual heating card says that a setback applied earlier keeps running. These cards stay visible beside the model's recommendations.
 - With an `overnight_heating` finding, the night setback (23:00 to 07:00) is now built from history, so it also appears when the heating is off at analysis time.
 - Heating cards show total gas use in m³ (not only heating) when there is one gas meter. It is left out if the meter reading goes down.
-- A failed or timed-out climate read shows a warning in the panel.
+- A failed or timed-out climate read shows a warning in the panel, and that analysis offers no night setback. Neither does a climate whose history was not read, or was cut off by the row limit.
 - Heating detection needs `hvac_action`. Fahrenheit and `heat_cool` setpoints are not used.
 - **Privacy:** when there is a heating finding and a model is configured, its numbers are sent to the model. The climate entity id is not: the model sees `thermostat Z1`, `thermostat Z2` and so on, also in place of ids typed in an Ask question.
 - Analyze can take longer. The `energy-advisor analyze` command does not include heating findings.

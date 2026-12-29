@@ -405,3 +405,9 @@ def test_climate_ids_in_the_ask_question_are_sent_as_labels() -> None:
         prompt = build(question, deps, None)
         assert prompt.endswith("Why did thermostat Z1 heat, unlike a thermostat?")
         assert "marias" not in prompt.lower() and "joses" not in prompt.lower()
+
+    italics = "Compare _climate.marias_bedroom_ with __climate.joses_office__."
+    for build in (followup_context_prompt, followup_tool_prompt):
+        prompt = build(italics, deps, None)
+        assert prompt.endswith("Compare _thermostat Z1_ with __a thermostat__.")
+        assert "marias" not in prompt.lower() and "joses" not in prompt.lower()

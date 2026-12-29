@@ -24,8 +24,10 @@ finding gives a daytime reduction. Either becomes a manual card instead when
 the climate is not in the inventory or not available, looks like a Fahrenheit
 device, the history lacks a usable setpoint within the safe bounds, or an action
 would set more than the lowest heat setpoint known for the time it holds. The
-snapshot setback is left out on the same last ground whenever the climate has
-history. That check covers the past week only and proves nothing about others.
+snapshot setback of a climate with history takes its setpoint from that history
+(the evening median) and is left out without one or on the same last ground. It
+is also left out when the history of the climate was not read. That check covers
+the past week only and proves nothing about others.
 
 History cards take the temperature they restore from 17:00–23:00, which neither
 card lowers, so applying one does not change the next proposal. Their setpoints
@@ -42,7 +44,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
@@ -269,6 +271,7 @@ def build_proposals(
     language: Language,
     total_gas_m3: float | None = None,
     setpoint_limits: Mapping[str, Mapping[str, float]] | None = None,
+    history_read: Collection[str] | None = None,
 ) -> tuple[Proposal, ...]:
     """Turn findings and the home inventory into read-only proposals.
 
@@ -280,7 +283,13 @@ def build_proposals(
     heating alone. It is shown on the cards of thermal findings only.
 
     ``setpoint_limits`` is ``engine.thermal.setpoint_limits`` of the climate
-    history, used to veto the snapshot setback.
+    history. For a climate with an entry, the snapshot setback takes its
+    temperatures from its evening median and is vetoed by its minima.
+
+    ``history_read`` holds the climates whose history was read. Any other gets no
+    snapshot setback, since nothing shows that it would not raise the home, so a
+    failed read passes an empty collection. ``None`` means there is no history
+    source at all.
     """
     proposals: dict[str, Proposal] = {}
     for finding in findings:
@@ -306,7 +315,7 @@ def build_proposals(
         if entity_id in nights:
             card = _history_setback(entity_id, entity, nights[entity_id], language)
             built.append(_with_gas(card, gas, language))
-        elif (
+        elif (history_read is None or entity_id in history_read) and (
             setback := _night_setback(entity, language, (setpoint_limits or {}).get(entity_id))
         ) is not None:
             built.append(setback)

@@ -287,6 +287,59 @@ def test_the_snapshot_setback_takes_the_history_that_was_read() -> None:
     assert temperatures == [17.0, 18.0]
 
 
+class Week(Source):
+    """18 °C all week, never heating, until ``fail`` is set."""
+
+    def fetch_climate_history(self, start, end, entity_ids):  # type: ignore[no-untyped-def]
+        if self.fail is not None:
+            raise self.fail
+        return {_CLIMATE: ClimateHistory((ClimateTransition(start, "heat", "idle", 18.0),))}
+
+
+@pytest.mark.parametrize("failing", ["list", "history", "scan", "partial"])
+def test_an_unread_history_leaves_out_the_scan_setback_and_its_approval(
+    tmp_path: Path, failing: str
+) -> None:
+    source = Week()
+    broken = False
+
+    def climates() -> HomeInventory | None:
+        if broken and failing == "list":
+            raise HistoryTimeoutError("x")
+        if broken and failing == "scan":
+            return None
+        # "partial": the climate list misses a thermostat that the full scan has.
+        return HomeInventory() if broken and failing == "partial" else demo_home_inventory()
+
+    settings = _settings(
+        source,
+        climate_factory=climates,
+        events_db=tmp_path / "events.db",
+        related_factory=lambda ids: {entity_id: () for entity_id in ids},
+        allow_automation_apply=True,
+    )
+    with TestClient(
+        create_app(settings), base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
+    ) as client:
+        # The scan boosts to 21 °C, over an 18 °C week.
+        first = client.post("/api/analyze", json={}).json()
+        approval = _card(first)["approval"]
+        assert "approve" in approval["actions"]
+
+        broken = True
+        if failing == "history":
+            source.fail = HistoryTimeoutError("x")
+        second = client.post("/api/analyze", json={}).json()
+        refused = client.post(
+            f"/api/proposals/{_SETBACK}/approve",
+            json={"digest": approval["digest"], "expected_version": approval["version"]},
+        )
+
+    assert second["proposals"]
+    assert _SETBACK not in {item["id"] for item in second["proposals"]}
+    assert (refused.status_code, refused.json()["code"]) == (409, "analysis_required")
+
+
 def test_heating_cards_stay_visible_beside_a_model_report() -> None:
     page = TestClient(create_app(ServeSettings(demo=True, no_llm=True))).get("/").text
 

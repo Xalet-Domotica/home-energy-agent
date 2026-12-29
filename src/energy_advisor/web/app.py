@@ -659,7 +659,7 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
 
         if climate.failed:
             warnings = (*warnings, proposal_text("heating.history_unavailable", language))
-        proposals = _build_proposals(inventory, deps, language, gas_m3, climate.limits)
+        proposals = _build_proposals(inventory, deps, language, gas_m3, climate)
         related = await _read_related(related_reader(resolved), _action_targets(proposals))
         payloads = _proposal_payloads(proposals, policy, inventory, related)
         events_status, events_appended = await asyncio.to_thread(
@@ -1094,12 +1094,17 @@ async def _read_related(
 
 @dataclass(frozen=True, slots=True)
 class _ClimateRead:
-    """What the climate history gave. ``failed`` when it could not be read at all."""
+    """What the climate history gave. ``failed`` when it could not be read at all.
+
+    ``read`` holds the climates whose history was read, ``None`` when this run has
+    no history source.
+    """
 
     findings: tuple[Finding, ...] = ()
     window: tuple[datetime, datetime] | None = None
     limits: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     failed: bool = False
+    read: frozenset[str] | None = None
 
 
 async def _read_thermal_findings(
@@ -1115,10 +1120,10 @@ async def _read_thermal_findings(
     try:
         inventory = await asyncio.wait_for(asyncio.to_thread(scan), CLIMATE_LIST_WAIT_SECONDS)
         if inventory is None:  # the scan failed and has logged why
-            return _ClimateRead(failed=True)
+            return _ClimateRead(failed=True, read=frozenset())
         entity_ids = [item.entity_id for item in inventory.entities if item.domain == "climate"]
         if not entity_ids:
-            return _ClimateRead()
+            return _ClimateRead(read=frozenset())
         # The demo week is fixed and naive.
         now = (
             DEMO_END
@@ -1131,11 +1136,12 @@ async def _read_thermal_findings(
             findings=tuple(detect_thermal_findings(histories, now)),
             window=window,
             limits=setpoint_limits(histories, now),
+            read=frozenset(histories),
         )
     except Exception as exc:
         # The message could quote raw state data, so only the type is logged.
         _LOGGER.warning("climate history skipped: %s", type(exc).__name__)
-        return _ClimateRead(failed=True)
+        return _ClimateRead(failed=True, read=frozenset())
 
 
 async def _read_total_gas(
@@ -1193,7 +1199,7 @@ def _build_proposals(
     deps: AdvisorDeps,
     language: Language,
     gas_m3: float | None,
-    limits: Mapping[str, Mapping[str, float]],
+    climate: _ClimateRead,
 ) -> tuple[Proposal, ...]:
     """Build the proposals, or none if that fails."""
     try:
@@ -1217,7 +1223,8 @@ def _build_proposals(
             deps.config.tariff,
             language=language,
             total_gas_m3=gas_m3,
-            setpoint_limits=limits,
+            setpoint_limits=climate.limits,
+            history_read=climate.read,
         )
     except Exception as exc:
         _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)

@@ -144,12 +144,14 @@ def setpoint_limits(
 ) -> dict[str, dict[str, float]]:
     """Return, per entity with any history, the known span minima and the evening median.
 
-    An entity without transitions has no entry. A missing key means unknown.
+    An entity without transitions has no entry. A missing key means unknown. A
+    history cut off by the row cap inside the window has no keys at all: the part
+    that is missing could hold a lower setpoint.
     """
     return {
         entity_id: _limits(histories[entity_id], now)
         for entity_id in sorted(histories)
-        if histories[entity_id].transitions
+        if histories[entity_id].transitions or histories[entity_id].truncated_before
     }
 
 
@@ -282,6 +284,9 @@ def _periods(history: ClimateHistory, now: datetime) -> tuple[list[_Period], lis
 def _limits(history: ClimateHistory, now: datetime) -> dict[str, float]:
     start, end = climate_window(now)
     window_start, window_end = hour_key(start), hour_key(end)
+    cut = history.truncated_before
+    if cut is not None and hour_key(cut) > window_start:
+        return {}
     segments = _segments(history, now)
     dates = [start.date() + timedelta(days=index) for index in range(WINDOW_DAYS)]
     limits: dict[str, float] = {}

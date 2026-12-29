@@ -309,9 +309,10 @@ _TEXT: dict[str, tuple[str, str]] = {
     ),
     # Analysis warning.
     "heating.history_unavailable": (
-        "Climate history could not be read, so this analysis has no heating findings.",
+        "Climate history could not be read, so this analysis has no heating findings "
+        "and no night setback.",
         "No se pudo leer el historial de climatización, así que este análisis no tiene "
-        "hallazgos de calefacción.",
+        "hallazgos de calefacción ni reducción nocturna.",
     ),
     # Heating findings in the report. Hours, counts and setpoints only.
     "overnight_heating.report_title": (

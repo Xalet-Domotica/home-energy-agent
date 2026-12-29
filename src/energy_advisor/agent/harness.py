@@ -49,7 +49,8 @@ from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 _LOGGER = logging.getLogger(__name__)
 
 # Climate entity ids can name people and rooms, so no model sees one.
-_CLIMATE_ID = re.compile(r"\bclimate\.[a-z0-9_]+", re.IGNORECASE)
+# Unlike ``\b``, the lookbehind also finds an id in markdown italics, ``_climate.x_``.
+_CLIMATE_ID = re.compile(r"(?<![^\W_])climate\.[a-z0-9_]+", re.IGNORECASE)
 # A label is ``thermostat Z1``: a bare number would read as a quantity ("thermostat 1 °C").
 # ``Z`` rather than ``T``, since ``t0`` and ``t1`` are real thermostat names. A reply may
 # also write ``Z1`` alone or ``#Z1``, as in "thermostats Z1 and Z2".
@@ -251,9 +252,14 @@ def thermostat_labels(findings: Iterable[FindingView]) -> dict[str, str]:
 
 def _neutral(text: str, labels: Mapping[str, str]) -> str:
     """``text`` without any climate entity id, for a model to read."""
-    return _CLIMATE_ID.sub(
-        lambda match: labels.get(match.group(0).lower(), "a thermostat"), text
-    )
+
+    def label(match: re.Match[str]) -> str:
+        # Trailing underscores close italics. They are not part of the id.
+        entity_id = match.group(0).rstrip("_")
+        tail = match.group(0)[len(entity_id) :]
+        return labels.get(entity_id.lower(), "a thermostat") + tail
+
+    return _CLIMATE_ID.sub(label, text)
 
 
 def _neutral_finding(finding: FindingView, labels: Mapping[str, str]) -> FindingView:

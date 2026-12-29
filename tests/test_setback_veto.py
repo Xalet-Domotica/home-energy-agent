@@ -249,3 +249,43 @@ def test_history_without_an_evening_setpoint_gets_no_snapshot_setback() -> None:
     off = ClimateHistory((ClimateTransition(_START, "off", "off", None),))
 
     assert _NIGHT not in _cards(off, _scanned(22.0))
+
+
+def _snapshot_cards(
+    history: ClimateHistory, history_read: tuple[str, ...] | None
+) -> list[str]:
+    """Night cards without a heating finding. The demo scan reads 21 °C."""
+    proposals = build_proposals(
+        demo_home_inventory(),
+        [],
+        DEMO_TARIFF,
+        language="en",
+        setpoint_limits=setpoint_limits({_ENTITY: history}, DEMO_END),
+        history_read=history_read,
+    )
+    return [item.id for item in proposals if item.id == _NIGHT]
+
+
+@pytest.mark.parametrize(
+    ("history_read", "expected"),
+    [((_ENTITY,), [_NIGHT]), (None, [_NIGHT]), ((), []), (("climate.other",), [])],
+)
+def test_the_scan_setback_needs_the_history_to_have_been_read(
+    history_read: tuple[str, ...] | None, expected: list[str]
+) -> None:
+    assert _snapshot_cards(ClimateHistory(), history_read) == expected
+
+
+def test_a_history_cut_inside_the_window_is_never_safe() -> None:
+    whole = _history((), initial=21.0, heating=False)
+    assert _snapshot_cards(whole, (_ENTITY,)) == [_NIGHT]
+
+    # Cut shortly after the window opened: every span would still be 80 % known.
+    cut = _START + timedelta(minutes=30)
+    rows = (ClimateTransition(cut, "heat", "idle", 21.0),)
+    truncated = ClimateHistory(rows, truncated_before=cut)
+
+    assert setpoint_limits({_ENTITY: truncated}, DEMO_END) == {_ENTITY: {}}
+    assert _snapshot_cards(truncated, (_ENTITY,)) == []
+    empty = ClimateHistory(truncated_before=cut)
+    assert _snapshot_cards(empty, (_ENTITY,)) == []

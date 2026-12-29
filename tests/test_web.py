@@ -2514,6 +2514,9 @@ def test_live_read_covers_action_targets_and_names_only_inventory_automations(
     monkeypatch.setattr(
         "energy_advisor.web.app.scan_home_inventory_from_env", demo_home_inventory
     )
+    monkeypatch.setattr(
+        "energy_advisor.web.app.scan_climate_inventory_from_env", demo_home_inventory
+    )
     monkeypatch.setattr("energy_advisor.web.app.read_related_automations_from_env", read)
     with caplog.at_level(logging.DEBUG):
         response = TestClient(create_app(_config_settings())).post("/api/analyze", json={})

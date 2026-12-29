@@ -932,6 +932,7 @@ def test_inventory_and_proposals_never_reach_the_model(
                 no_llm=False,
                 model="ollama:llama3.2",
                 inventory_factory=_marked_inventory,
+                climate_factory=_marked_inventory,
             )
         )
     )
