@@ -20,7 +20,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 ## Checklist and files
 - [x] `inventory/`: climate-only list; `privacy.py` keeps history time, state, `hvac_action` and setpoint only.
 - [x] `ha_client.py`, `demo_data.py`: `fetch_climate_history` with transition collapsing, the raw cap and timeout; no write changes.
-- [ ] New `engine/thermal.py`: pure runtime math, the two detectors, and a compact per-climate feature summary (entity ID, days covered, day/night heating hours, median setpoints) for future LLM use. Not sent to any prompt in 4a.
+- [x] New `engine/thermal.py`: pure runtime math, the two detectors, and a compact per-climate feature summary (entity ID, days covered, day/night heating hours, median setpoints) for future LLM use. Not sent to any prompt in 4a.
 - [ ] `engine/proposals.py`, `engine/proposal_text.py`: cards in EN/ES.
 - [ ] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.
 - [ ] `web/app.py`: run the climate read and history before analysis; the full scan stays in parallel.
@@ -29,7 +29,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 
 ## Test plan
 - [ ] Fixtures: each threshold just below and at its limit, gaps, unavailable, missing `hvac_action`, DST, °F, heating off at Analyze time.
-- [ ] Fixture with ~3600 rows of which only ~50 are transitions: all collapse correctly, nothing is truncated, and runtimes match the uncollapsed rows.
+- [x] Fixture with ~3600 rows of which only ~50 are transitions: all collapse correctly, nothing is truncated, and runtimes match the uncollapsed rows.
 - [ ] Raw cap, and a history timeout that still returns a report.
 - [ ] Privacy: injected names and attributes in history never reach findings, the summary or prompts. Client: GET only.
 - [ ] Proposals: stable IDs and hashes, bounds, protected entities, approve path with a history-backed automation.
