@@ -771,7 +771,7 @@ _BARE_QUANTITY = re.compile(
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _HOURS = re.compile(_NUMBER + r"[\s-]*(?:h|hrs?|hours?|horas?)\b", re.IGNORECASE)
 _WINDOW_PHRASE = re.compile(
-    r"(?:(?:last|past|covers|cubre|[uú]ltimos"
+    r"(?:(?:last|past|covers|cubre|[uú]ltimos?|period\s+of|per[ií]odo\s+de"
     r"|(?:across|over|during|in|within)\s+the"
     r"|(?:en|durante|a lo largo de)\s+los)\s+7\s+(?:complete\s+|full\s+)?"
     r"(?:days?|d[ií]as)(?:\s+completos)?|\b7-day\b)",

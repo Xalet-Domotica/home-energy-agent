@@ -731,6 +731,10 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "The heating ran 10 h per night on 4 nights.",
         "The heating ran 3 hours per night on 4 nights.",
         "The daytime setpoint was high on 7 days.",
+        "Heating ran on 7 days.",
+        "Hubo 7 días de calefacción.",
+        "En el período de 7 días hubo 7 días de calefacción.",
+        "Over a period of 7 days, heating ran on 7 days.",
         "The heating ran for 15 hours across 4 nights and was at 22 °C for 10 hours "
         "across 5 days.",
         "La calefacción funcionó 15 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
@@ -761,6 +765,11 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "The heating ran 10 h overnight across the 7 days.",
         "The heating ran 2.5 hours per night on 4 nights.",
         "La calefacción funcionó 10 h por la noche durante los 7 días.",
+        "La calefacción funcionó 10 h a lo largo del último 7 días completos.",
+        "En el análisis del período de 7 días, la calefacción funcionó 10 h.",
+        "En el periodo de 7 días la calefacción funcionó 10 h.",
+        "In the 7-day period the heating ran 10 h.",
+        "Over a period of 7 days the heating ran 10 h.",
         "La calefacción funcionó 2,5 horas por noche en 4 noches.",
         "The heating ran 600 minutes overnight.",
         "Between 23:00 h and 07:00 h the heating ran 10 h.",
