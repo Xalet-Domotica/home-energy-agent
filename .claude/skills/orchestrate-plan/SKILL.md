@@ -11,7 +11,7 @@ Each iteration:
 4. End the iteration.
 5. All steps ticked: @reviewer reviews the full diff against main; @implementer fixes every finding; @test-runner verifies. Repeat until the reviewer has no findings and all checks pass, then output `<promise>DONE</promise>`.
 
-Blockers: a Ralph loop only ends on the completion promise or `--max-iterations`, so "stop" alone does nothing. If checks still fail after 3 fix attempts, or a step needs a design decision the plan doesn't cover, add a `## BLOCKED` section at the top of the plan file with the reason and the exact failure, then output `<promise>DONE</promise>`. After every loop, check the plan file for `## BLOCKED` before opening a PR.
+Blockers: a Ralph loop only ends on the completion promise or `--max-iterations`, so "stop" alone does nothing. If checks still fail after 3 fix attempts, or a step needs a design decision the plan doesn't cover, have @implementer add a `## BLOCKED` section at the top of the plan file with the reason and the exact failure, then output `<promise>DONE</promise>`. After every loop, check the plan file for `## BLOCKED` before opening a PR.
 
 Usage:
 
