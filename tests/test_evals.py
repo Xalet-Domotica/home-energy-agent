@@ -710,6 +710,13 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "La calefacción funcionó 15 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
         "10 horas en 5 de 7 días.",
         "The heating ran overnight for 15 hours across 5 days.",
+        "The night setpoint was 20 °C and the heating ran 15 h.",
+        "Overnight the heating ran 15 hours, with a median setpoint of 20°C.",
+        "By day the heating ran 10 hours, with a median setpoint of 22°C.",
+        "The day setpoint was high for 10 hours.",
+        "La consigna nocturna fue de 20 °C y la calefacción funcionó 15 horas.",
+        "La consigna diurna fue alta durante 10 horas.",
+        "The heating ran 12 hours, with a median setpoint of 20°C.",
     ],
 )
 def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
@@ -735,6 +742,10 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "5 days.",
         "La calefacción funcionó 10 horas en 4 de 6 noches y estuvo a 22 °C o más durante "
         "15 horas en 5 de 7 días.",
+        "For the last 7 days, the heating system was used for a total of 10 hours, "
+        "with a median setpoint of 20°C.",
+        "The heating was used for 15 hours, with a median setpoint of 22°C.",
+        "La calefacción funcionó un total de 10 horas, con una consigna mediana de 20 °C.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:

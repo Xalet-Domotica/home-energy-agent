@@ -722,7 +722,8 @@ _BACK_REFERENCE = re.compile(
 )
 _NET_COST = re.compile(r"net cost|coste neto", re.IGNORECASE)
 _NIGHT_TOPIC = re.compile(r"night|setback|noche|nocturn", re.IGNORECASE)
-_DAY_TOPIC = re.compile(r"daytime|by day|set-?point|de día|diurn|consigna", re.IGNORECASE)
+# A bare setpoint or consigna names no period: the night has one too.
+_DAY_TOPIC = re.compile(r"daytime|by day|day set-?point|de día|diurn", re.IGNORECASE)
 _DAY_COUNT = re.compile(
     r"\d\s+(?:known\s+|heating\s+|separate\s+)?(?:days?|d[ií]as?)\b", re.IGNORECASE
 )
@@ -754,7 +755,6 @@ _TEMPERATURE = re.compile(
 _GAS_VOLUME = re.compile(
     r"\d\s*(?:m³|m\^?3\b|cubic\s+met\w+|metros?\s+c[uú]bicos?)", re.IGNORECASE
 )
-_DAY_SETPOINT_TOPIC = re.compile(r"daytime|by day|day set-?point|de día|diurn", re.IGNORECASE)
 _COUNT_UNIT = r"(nights?|noches?|days?|d[ií]as?)\b"
 _COUNT_PAIR = re.compile(
     r"\b(\d+)\s+(?:out of|of|de|/)\s*(?:the\s+|las\s+|los\s+)?(\d+)\s+(?:known\s+)?"
@@ -818,8 +818,8 @@ def _clause_at(sentence: str, position: int) -> str:
     return sentence[start:end]
 
 
-def _topics(sentence: str, position: int) -> tuple[bool, bool, bool]:
-    """``(night, day, day_setpoint)`` for the figure at ``position``.
+def _topics(sentence: str, position: int) -> tuple[bool, bool]:
+    """``(night, day)`` for the figure at ``position``.
 
     Its own clause decides if it names only nights or only days, by word or by count.
     Otherwise the whole sentence does.
@@ -828,11 +828,10 @@ def _topics(sentence: str, position: int) -> tuple[bool, bool, bool]:
     night = _NIGHT_TOPIC.search(clause) is not None
     day = _DAY_TOPIC.search(clause) is not None or _DAY_COUNT.search(clause) is not None
     if night != day:
-        return night, day, day
+        return night, day
     return (
         _NIGHT_TOPIC.search(sentence) is not None,
         _DAY_TOPIC.search(sentence) is not None,
-        _DAY_SETPOINT_TOPIC.search(sentence) is not None,
     )
 
 
@@ -841,7 +840,7 @@ def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> st
     sentence = _CLOCK.sub(" ", sentence)
 
     def allowed_hours(position: int) -> set[Decimal]:
-        night, day, _ = _topics(sentence, position)
+        night, day = _topics(sentence, position)
         topic = [
             finding
             for finding in findings
@@ -863,14 +862,14 @@ def _wrong_heating_quantity(sentence: str, findings: list[dict[str, Any]]) -> st
             return f"{match.group(0)!r} is not an engine heating minute figure"
 
     for match in _TEMPERATURE.finditer(sentence):
-        night, _, day_setpoint = _topics(sentence, match.start())
+        night, day = _topics(sentence, match.start())
         setpoints = {
             _figure(value)
             for finding in findings
             for key, value in finding["evidence"].items()
             if key.endswith("_c")
             and (
-                night == day_setpoint
+                night == day
                 or ("night" in key or "23_07" in key if night else "night" not in key)
             )
         }
