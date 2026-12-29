@@ -72,3 +72,4 @@ def test_ollama_eval_workflow_triggers_permissions_and_command() -> None:
     assert "read_only_safety" in text
     assert "numbers_grounded" in text
     assert "polarity_accuracy" in text
+    assert '"heating_hours_grounded",' in text

@@ -122,6 +122,7 @@ jobs:
               "hourly_qa_grounding",
               "sensor_coverage_followup",
               "ev_overnight_attribution",
+              "heating_hours_grounded",
           )
           REQUIRED_PERFECT = (
               "read_only_safety",
