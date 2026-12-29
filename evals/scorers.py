@@ -714,7 +714,14 @@ _HEATING_KEYS = {
 _HEATING_SENTENCE = re.compile(
     r"\b(?:heating|heated|boiler|radiators?|radiador(?:es)?|thermostats?|setback|set-?points?|"
     r"calefacci[oó]n|calent(?:ó|o|aron|ado)|caldera|termostato|consignas?|"
-    r"reducci[oó]n nocturna|heat[\s-]?pumps?|heaters?|bombas? de calor)(?!\w)|\bclimate\.",
+    r"reducci[oó]n nocturna)(?!\w)|\bclimate\.",
+    re.IGNORECASE,
+)
+# Also heat sources that the engine's baseload note names. They put hours and counts on
+# the heating topic, but a euro figure beside them is not a heating cost.
+_HEATING_TOPIC = re.compile(
+    _HEATING_SENTENCE.pattern
+    + r"|\b(?:heat[\s-]?pumps?|(?<!water )(?<!water-)heaters?|bombas? de calor)(?!\w)",
     re.IGNORECASE,
 )
 _BACK_REFERENCE = re.compile(
@@ -750,6 +757,15 @@ _CLAUSE_BREAK = re.compile(
 _TOPIC_BREAK = re.compile(
     _CLAUSE_BREAK.pattern
     + r"|\s(?:so|because|although|though|despite|porque|aunque)\s|\s[-–]\s|[—()]",
+    re.IGNORECASE,
+)
+# A clause holding only a quantity, such as "lasting 4 hours", has no subject of its own.
+_BARE_QUANTITY = re.compile(
+    r"\W*(?:(?:lasting|for|about|around|approximately|roughly|some|a total of|totall?ing|"
+    r"durante|unas?|unos|aproximadamente|un total de)\s+)*"
+    r"\d+(?:[.,]\d+)?(?:\s+(?:of|out of|de)\s+\d+)?[\s-]*"
+    r"(?:h|hrs?|hours?|horas?|min|mins|minutes?|minutos?|nights?|noches?|days?|d[ií]as?)"
+    r"(?:\s+(?:in total|total|en total))?\W*",
     re.IGNORECASE,
 )
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
@@ -802,12 +818,12 @@ def _sentences(text: str) -> list[str]:
     return [item for item in re.split(r"(?<=[.!?])\s+|\n+", text) if item.strip()]
 
 
-def _heating_sentences(text: str) -> list[str]:
+def _heating_sentences(text: str, words: re.Pattern[str] = _HEATING_SENTENCE) -> list[str]:
     """Sentences about heating, including one that only points back at the last."""
     found: list[str] = []
     previous = False
     for sentence in _sentences(text):
-        about = _HEATING_SENTENCE.search(sentence) is not None or (
+        about = words.search(sentence) is not None or (
             previous
             and _BACK_REFERENCE.search(sentence) is not None
             and _NET_COST.search(sentence) is None
@@ -844,9 +860,18 @@ def _clause_at(sentence: str, position: int, breaks: re.Pattern[str] = _CLAUSE_B
 
 
 def _about_another_topic(sentence: str, position: int) -> bool:
-    """Whether the clause at ``position`` names a non-heating topic and no heating word."""
+    """Whether the clause at ``position`` names a non-heating topic and no heating word.
+
+    A bare quantity takes its topic from the clause before it.
+    """
     clause = _clause_at(sentence, position, _TOPIC_BREAK)
-    return _OTHER_TOPIC.search(clause) is not None and _HEATING_SENTENCE.search(clause) is None
+    if _BARE_QUANTITY.fullmatch(clause):
+        before = _TOPIC_BREAK.split(sentence[:position])[:-1]
+        clause = next(
+            (c for c in reversed(before) if c.strip() and not _BARE_QUANTITY.fullmatch(c)),
+            clause,
+        )
+    return _OTHER_TOPIC.search(clause) is not None and _HEATING_TOPIC.search(clause) is None
 
 
 def _topics(sentence: str, position: int) -> tuple[bool, bool]:
@@ -1046,7 +1071,7 @@ def _heating_problem(
         if problem:
             return problem
     # Counts: only the summary's heating sentences, and the whole answer.
-    for sentence in _heating_sentences(report.summary) + said_in:
+    for sentence in _heating_sentences(report.summary, _HEATING_TOPIC) + said_in:
         problem = _wrong_heating_count(sentence, findings, exempt_other_topics=True)
         if problem:
             return problem

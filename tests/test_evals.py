@@ -699,6 +699,13 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "It ran for 2400 minutes overnight.",
         "Overnight, the system ran for 40 hours.",
         "The heat pump was on for 40 hours.",
+        "The heat pump ran on 7 nights.",
+        "The electric heater was on for 40 hours.",
+        "Heating: 40 hours",
+        "Heating (40 hours).",
+        "The system ran overnight, lasting 40 hours.",
+        "Grid import is missing, the heating ran: 40 hours.",
+        "The heat pump used solar: 40 hours.",
         "Los termostatos funcionaron 40 horas.",
         "- Overnight: 40 hours on 4 of 6 nights",
         "The high daytime temperature lasted 40 hours.",
@@ -769,6 +776,9 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "During the day the setpoint was high for 15 hours.",
         "Durante el día la consigna fue alta durante 15 horas.",
         "The heating setpoint was high for 15 hours.",
+        "A water heater or heat pump may explain the extra overnight cost of 5.01 euros.",
+        "Extra overnight electricity cost 5.01 euros, possibly from a water heater.",
+        "El coste nocturno extra de 5,01 euros puede deberse a una bomba de calor.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
@@ -789,6 +799,14 @@ def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
         "Sensor data is missing for 2 hours.",
         "La batería cargó durante 3 horas.",
         "Faltan datos de importación de la red durante 4 horas.",
+        "Grid import data is missing (4 hours).",
+        "Missing grid import: 4 hours.",
+        "- Grid import gap: 4 hours",
+        "There is a gap in grid import, lasting 4 hours.",
+        "Falta la importación de la red (4 horas).",
+        "EV charging took place during expensive hours (3 hours).",
+        "Grid import is missing, about 4 hours: 240 minutes.",
+        "Solar data is missing: 2 days.",
     ],
 )
 def test_heating_scorer_ignores_durations_outside_heating_sentences(other: str) -> None:
@@ -856,6 +874,9 @@ def test_heating_scorer_ignores_other_topics_in_a_followup_answer(other: str) ->
     [
         "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. "
         "Grid import is missing, and the system ran 40 h.",
+        "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. Heating: 40 hours.",
+        # A bare quantity of another topic does not state the heating figure.
+        "Overnight heating ran 10 h. The battery charged (15 h).",
         # Another topic's hours do not state the heating figure.
         "Overnight heating ran 10 h. The battery charged for 15 h.",
     ],
