@@ -19,7 +19,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 
 ## Checklist and files
 - [x] `inventory/`: climate-only list; `privacy.py` keeps history time, state, `hvac_action` and setpoint only.
-- [ ] `ha_client.py`, `demo_data.py`: `fetch_climate_history` with transition collapsing, the raw cap and timeout; no write changes.
+- [x] `ha_client.py`, `demo_data.py`: `fetch_climate_history` with transition collapsing, the raw cap and timeout; no write changes.
 - [ ] New `engine/thermal.py`: pure runtime math, the two detectors, and a compact per-climate feature summary (entity ID, days covered, day/night heating hours, median setpoints) for future LLM use. Not sent to any prompt in 4a.
 - [ ] `engine/proposals.py`, `engine/proposal_text.py`: cards in EN/ES.
 - [ ] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.

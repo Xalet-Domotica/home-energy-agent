@@ -30,6 +30,10 @@ non-negative hourly deltas. ``unavailable``, ``unknown``, empty, and
 non-numeric states are missing data (``None``), never zero. A downward step
 is a meter reset and is skipped. ``battery_soc`` is the percent reading in
 effect at the end of the hour, kept only when it falls in ``0..100``.
+
+Climate history (``ClimateHistorySource``) is not bucketed by hour. It is one
+history ``GET`` for full rows, reduced to the points where mode,
+``hvac_action`` or setpoint change, under a total time budget.
 """
 
 from __future__ import annotations
@@ -37,11 +41,13 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, NamedTuple, Protocol, Self, runtime_checkable
+from typing import Any, NamedTuple, Protocol, Self, TypeVar, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -50,6 +56,7 @@ from pydantic import BaseModel, ConfigDict
 from energy_advisor.config import EntityMapping
 from energy_advisor.engine.metrics import HourlyEnergyPoint
 from energy_advisor.ha_env import resolve_home_assistant_auth
+from energy_advisor.inventory.privacy import SafeClimateSample, sanitize_climate_sample
 from energy_advisor.prices import normalize_price
 
 _ENERGY = Decimal("0.000001")
@@ -57,6 +64,11 @@ _ENERGY = Decimal("0.000001")
 _STEP_NOISE = Decimal("0.000001")
 _NON_NUMERIC = frozenset({"", "unavailable", "unknown", "none", "null", "nan"})
 _UNAVAILABLE = frozenset({"", "unavailable", "unknown", "none", "null"})
+
+CLIMATE_HISTORY_ROW_CAP = 10_000  # raw rows per entity, counted before collapsing
+CLIMATE_HISTORY_TIMEOUT_S = 10.0  # for the whole read, not per socket operation
+
+_T = TypeVar("_T")
 
 _CONFIG_ID = re.compile(r"xalet_energy_[0-9a-f]{16}_[1-9]")
 _AUTOMATION_ENTITY = re.compile(r"automation\.[a-z0-9_]+")
@@ -72,6 +84,10 @@ _POINT_FIELD = {
 
 class HomeAssistantError(RuntimeError):
     """Home Assistant returned an error, or this client refused the call."""
+
+
+class HistoryTimeoutError(HomeAssistantError):
+    """The climate history read did not finish within its time budget."""
 
 
 class HomeAssistantWriteError(HomeAssistantError):
@@ -144,6 +160,43 @@ class EnergyDataSource(Protocol):
 
     def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
         """Return the current status of each entity id."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ClimateTransition:
+    """Mode, ``hvac_action`` and setpoint from ``at`` until the next transition."""
+
+    at: datetime
+    state: str
+    hvac_action: str | None
+    setpoint: float | None  # in the device's own unit
+
+
+@dataclass(frozen=True, slots=True)
+class ClimateHistory:
+    """One climate entity's history, oldest first.
+
+    Time before the first transition is unknown. ``truncated_before`` is set
+    when the raw row cap dropped older rows: everything before it was cut off,
+    and it equals the first transition's ``at``.
+    """
+
+    transitions: tuple[ClimateTransition, ...] = ()
+    truncated_before: datetime | None = None
+
+
+@runtime_checkable
+class ClimateHistorySource(Protocol):
+    """Optional port for climate history, separate from ``EnergyDataSource``."""
+
+    def fetch_climate_history(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, ClimateHistory]:
+        """Return the history in ``[start, end)`` for each requested entity id."""
         ...
 
 
@@ -296,13 +349,59 @@ class HomeAssistantClient:
             statuses[status.entity_id] = status
         return statuses
 
-    def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
+    def fetch_climate_history(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, ClimateHistory]:
+        """GET history for climate entities and keep only the transitions.
+
+        Full rows are requested, because ``hvac_action`` and the setpoint are
+        attributes. Each row is reduced by ``sanitize_climate_sample``. Only the
+        newest ``CLIMATE_HISTORY_ROW_CAP`` raw rows of an entity are kept, and
+        there is no pagination. An entity without rows has no transitions.
+
+        Raises ``HistoryTimeoutError`` when the whole read takes longer than
+        ``CLIMATE_HISTORY_TIMEOUT_S``, and ``HomeAssistantError`` for any other
+        failure.
+        """
+        if (start.tzinfo is None) != (end.tzinfo is None):
+            raise ValueError("start and end must both be naive or both be timezone-aware")
+        unique_ids = [entity_id for entity_id in dict.fromkeys(entity_ids) if entity_id]
+        if not instant_before(start, end) or not unique_ids:
+            return {entity_id: ClimateHistory() for entity_id in unique_ids}
+
+        budget = CLIMATE_HISTORY_TIMEOUT_S
+
+        def read() -> dict[str, ClimateHistory]:
+            try:
+                payload = self._get(
+                    _history_path(start),
+                    {"filter_entity_id": ",".join(unique_ids), "end_time": end.isoformat()},
+                    timeout=budget,
+                )
+            except httpx.TimeoutException:
+                raise HistoryTimeoutError("climate history read timed out") from None
+            except httpx.HTTPError:
+                raise HomeAssistantError("climate history read failed") from None
+            return _climate_histories(payload, start, unique_ids)
+
+        return _within_budget(read, budget)
+
+    def _get(
+        self, path: str, params: dict[str, str] | None = None, timeout: float | None = None
+    ) -> Any:
         if not (path.startswith("/api/states/") or path.startswith("/api/history/period/")):
             raise HomeAssistantError(
                 f"read-only client refused {path}; only GET /api/states/{{entity_id}} "
                 "and GET /api/history/period/{{start}} are allowed"
             )
-        response = self._http.get(path, params=params)
+        response = self._http.get(
+            path,
+            params=params,
+            timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+        )
         if response.status_code != 200:
             raise HomeAssistantError(
                 f"Home Assistant returned HTTP {response.status_code} for GET {path}"
@@ -573,6 +672,64 @@ def _state_timestamp(state: dict[str, Any], start: datetime) -> datetime:
     if not isinstance(raw_time, str) or not raw_time.strip():
         raise HomeAssistantError("history state is missing last_updated")
     return _to_caller_zone(_parse_timestamp(raw_time), start)
+
+
+def _within_budget(work: Callable[[], _T], seconds: float) -> _T:
+    """Run ``work``, giving up after ``seconds`` of wall-clock time.
+
+    ``httpx`` timeouts apply to each socket operation, so a server that keeps
+    sending slowly would never trip them. An abandoned read finishes on its own
+    daemon thread and its result is discarded.
+    """
+    future: Future[_T] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(work())
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name="ha-history", daemon=True).start()
+    if not wait([future], timeout=seconds).done:
+        raise HistoryTimeoutError(f"climate history read exceeded {seconds:g} s")
+    return future.result()
+
+
+def _climate_histories(
+    payload: object, start: datetime, entity_ids: Sequence[str]
+) -> dict[str, ClimateHistory]:
+    if not isinstance(payload, list):
+        raise HomeAssistantError("history response must be a list")
+    rows: dict[str, list[tuple[datetime, SafeClimateSample]]] = {
+        entity_id: [] for entity_id in entity_ids
+    }
+    for item in payload:
+        for row in item if isinstance(item, list) else [item]:
+            if not isinstance(row, dict):
+                raise HomeAssistantError("history state must be an object")
+            entity_id = row.get("entity_id")
+            if not isinstance(entity_id, str) or not entity_id:
+                raise HomeAssistantError("history state is missing entity_id")
+            if entity_id in rows:
+                sample = sanitize_climate_sample(row)
+                rows[entity_id].append((_state_timestamp(row, start), sample))
+    return {entity_id: _climate_history(found) for entity_id, found in rows.items()}
+
+
+def _climate_history(rows: list[tuple[datetime, SafeClimateSample]]) -> ClimateHistory:
+    """Order, cap, then collapse one entity's rows."""
+    ordered = sorted(rows, key=lambda row: hour_key(row[0]))
+    kept = ordered[-CLIMATE_HISTORY_ROW_CAP:]
+    transitions: list[ClimateTransition] = []
+    previous: SafeClimateSample | None = None
+    for at, sample in kept:
+        if sample != previous:
+            transitions.append(
+                ClimateTransition(at, sample.state, sample.hvac_action, sample.setpoint)
+            )
+            previous = sample
+    truncated_before = kept[0][0] if len(kept) < len(ordered) else None
+    return ClimateHistory(tuple(transitions), truncated_before)
 
 
 def _group_price_history(payload: object, start: datetime) -> dict[str, list[_PriceSample]]:

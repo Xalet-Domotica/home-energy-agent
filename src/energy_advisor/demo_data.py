@@ -4,6 +4,10 @@ The series is 168 naive local hours from ``DEMO_START`` up to ``DEMO_END``.
 It does not talk to Home Assistant. Pass the same naive clock the engine uses;
 aware bounds are rejected so the week cannot be shifted by accident.
 
+The demo thermostat has a fixed climate history for the same week. It is in
+``heat`` at 21 °C throughout, and heats 02:00–04:00, 07:00–09:00 and
+18:00–24:00 every day.
+
 It also has a fixed set of current states for the home inventory. They include
 private decoys (people, location, camera, phone, hidden and diagnostic
 entities) that must never reach the inventory. All of it is fictional, and
@@ -24,13 +28,14 @@ The house has solar, a battery, and an EV charger, plus three scripted issues:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from energy_advisor.config import AdvisorConfig, EntityMapping, TariffConfig
 from energy_advisor.engine.metrics import HourlyEnergyPoint
-from energy_advisor.ha_client import EntityStatus
+from energy_advisor.ha_client import ClimateHistory, ClimateTransition, EntityStatus
 from energy_advisor.inventory.classifier import classify_states
 from energy_advisor.inventory.models import HomeInventory
 from energy_advisor.inventory.privacy import sanitize_states
@@ -121,8 +126,36 @@ _WEEK: tuple[HourlyEnergyPoint, ...] = tuple(
 )
 
 
+_DEMO_CLIMATE = "climate.living_room"
+_DEMO_SETPOINT = 21.0
+# (hour, hvac_action) changes of one day.
+_CLIMATE_DAY: tuple[tuple[int, str], ...] = (
+    (0, "idle"),
+    (2, "heating"),
+    (4, "idle"),
+    (7, "heating"),
+    (9, "idle"),
+    (18, "heating"),
+)
+_CLIMATE_WEEK: tuple[ClimateTransition, ...] = tuple(
+    ClimateTransition(DEMO_START + timedelta(days=day, hours=hour), "heat", action, _DEMO_SETPOINT)
+    for day in range(7)
+    for hour, action in _CLIMATE_DAY
+)
+
+
+def _demo_climate_history(start: datetime, end: datetime) -> ClimateHistory:
+    """The demo week clipped to ``[start, end)``, opening with the state at ``start``."""
+    if not start < end or start >= DEMO_END:
+        return ClimateHistory()
+    earlier = [item for item in _CLIMATE_WEEK if item.at <= start]
+    opening = [replace(earlier[-1], at=start)] if earlier else []
+    later = [item for item in _CLIMATE_WEEK if start < item.at < end]
+    return ClimateHistory(tuple(opening + later))
+
+
 class DemoDataSource:
-    """``EnergyDataSource`` backed by the fixed 168-hour week.
+    """``EnergyDataSource`` and ``ClimateHistorySource`` backed by the fixed week.
 
     ``entities`` selects which ids ``fetch_entity_statuses`` reports. The
     hourly kWh series does not depend on those ids.
@@ -190,6 +223,27 @@ class DemoDataSource:
             cursor += timedelta(hours=1)
         return {entity_id: [None] * count for entity_id in entity_ids if entity_id}
 
+    def fetch_climate_history(
+        self,
+        start: datetime,
+        end: datetime,
+        entity_ids: Sequence[str],
+    ) -> dict[str, ClimateHistory]:
+        """Return the demo thermostat's week. Other ids have no history."""
+        if start.tzinfo is not None or end.tzinfo is not None:
+            raise ValueError(
+                "DemoDataSource timestamps are naive local hours; pass naive start and end"
+            )
+        return {
+            entity_id: (
+                _demo_climate_history(start, end)
+                if entity_id == _DEMO_CLIMATE
+                else ClimateHistory()
+            )
+            for entity_id in entity_ids
+            if entity_id
+        }
+
     def fetch_statuses(self, entity_ids: Sequence[str]) -> dict[str, EntityStatus]:
         """Return demo statuses for ids that belong to the built-in home."""
         known = self.fetch_entity_statuses(DEMO_ENTITIES)
@@ -242,7 +296,7 @@ def demo_inventory_states() -> list[dict[str, Any]]:
         ),
         item("sensor.living_room_temperature", "20.4", "Living room temperature", **celsius),
         item(
-            "climate.living_room",
+            _DEMO_CLIMATE,
             "heat",
             "Living room heating",
             temperature=21,
