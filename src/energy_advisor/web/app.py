@@ -4,6 +4,8 @@ An analysis is read-only towards Home Assistant: it checks the proposals against
 policy and the constraints and applies nothing. Only the ``POST`` routes under
 ``/api/proposals`` change anything, through the action gateway.
 Outside demo mode, proposed automations are also looked up with ``search/related``.
+Before the analysis, the climate entities are listed on their own and their history of
+the last complete days is read for the heating findings.
 Proposals are logged locally at ``ServeSettings.events_db``, when it is set. Secrets
 stay in the environment and are stripped from every HTTP error. The latest analysis
 snapshot stays in memory so a follow-up question does not fetch seven days of history
@@ -23,6 +25,7 @@ import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
@@ -40,26 +43,39 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from energy_advisor import __version__
 from energy_advisor.agent.advisor import run_analysis
-from energy_advisor.agent.deps import AdvisorDeps, decimal_from_engine, optional_decimal
+from energy_advisor.agent.deps import (
+    AdvisorDeps,
+    decimal_from_engine,
+    optional_decimal,
+    resolve_timezone,
+)
 from energy_advisor.agent.harness import AskStage
 from energy_advisor.agent.models import EnergyReport
 from energy_advisor.agent.qa import run_followup
 from energy_advisor.config import AdvisorConfig, apply_entity_overrides, load_config
 from energy_advisor.constraints.engine import run_constraints
 from energy_advisor.demo_data import (
+    DEMO_END,
     DemoDataSource,
     demo_advisor_config,
     demo_home_inventory,
     demo_related_automations,
 )
 from energy_advisor.engine.detectors import Finding
+from energy_advisor.engine.gas import is_cubic_metres, total_gas_m3
 from energy_advisor.engine.metrics import EnergySummary, calculate_energy_summary
+from energy_advisor.engine.proposal_text import text as proposal_text
 from energy_advisor.engine.proposals import (
     AutomationProposal,
     Proposal,
     build_proposals,
     payload_hash,
     render_yaml,
+)
+from energy_advisor.engine.thermal import (
+    climate_window,
+    detect_thermal_findings,
+    setpoint_limits,
 )
 from energy_advisor.events import EventStore, EventStoreError, ProposalEvent
 from energy_advisor.formatters import decimal_json
@@ -71,13 +87,20 @@ from energy_advisor.gateway.executor import (
     allowed_actions,
     proposal_state,
 )
-from energy_advisor.ha_client import EnergyDataSource, HomeAssistantClient, HomeAssistantError
+from energy_advisor.ha_client import (
+    ClimateHistorySource,
+    EnergyDataSource,
+    HomeAssistantClient,
+    HomeAssistantError,
+    MeterHistorySource,
+)
 from energy_advisor.ha_env import SECRET_ENV_VARS
 from energy_advisor.ha_env import redact_secrets as redact_env_secrets
 from energy_advisor.inventory.discovery import (
     discover_from_env,
     notes_after_entity_overrides,
     read_related_automations_from_env,
+    scan_climate_inventory_from_env,
     scan_home_inventory_from_env,
 )
 from energy_advisor.inventory.models import DiscoveryError, HomeInventory
@@ -111,6 +134,8 @@ EventStatus = Literal["ok", "disabled", "unavailable", "chain_broken"]
 
 # How long a finished analysis still waits for the home scan.
 SCAN_GRACE_SECONDS = 10.0
+# How long an analysis waits for the list of climate entities.
+CLIMATE_LIST_WAIT_SECONDS = 10.0
 # How long an analysis waits for the related-automation read.
 RELATED_WAIT_SECONDS = 4.0
 
@@ -262,6 +287,7 @@ class ServeSettings:
     battery_soc_entity: str | None = None
     source_factory: SourceFactory | None = None
     inventory_factory: InventoryFactory | None = None
+    climate_factory: InventoryFactory | None = None  # tests
     allow_automation_apply: bool = False
     events_db: Path | None = None
     related_factory: RelatedReader | None = None  # tests
@@ -592,12 +618,16 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
         # gets SCAN_GRACE_SECONDS more before the report is returned without it.
         scan = asyncio.create_task(_scan_inventory(inventory_scanner(resolved, discovered)))
         try:
+            climate = await _read_thermal_findings(
+                climate_scanner(resolved, discovered), source, resolved.timezone
+            )
             deps = AdvisorDeps(
                 config=config,
                 data_source=source,
                 days=resolved.days,
                 language=language,
                 timezone=resolved.timezone,
+                thermal_findings=climate.findings,
             )
             # Fill the cache before any follow-up so later questions reuse it.
             summary = await asyncio.to_thread(_warm_snapshot, deps, config)
@@ -616,13 +646,20 @@ def create_app(settings: ServeSettings | None = None) -> FastAPI:
                     api_key=runtime.api_key_for(model),
                 )
             inventory = await _finish_scan(scan)
+            gas_m3 = (
+                await _read_total_gas(inventory, source, climate.window)
+                if climate.findings
+                else None
+            )
         finally:
             # No effect once the scan is done. After an error its result is dropped;
             # the worker thread finishes by itself and closes its own connections.
             scan.cancel()
             await asyncio.to_thread(close_source, source)
 
-        proposals = _build_proposals(inventory, deps, language)
+        if climate.failed:
+            warnings = (*warnings, proposal_text("heating.history_unavailable", language))
+        proposals = _build_proposals(inventory, deps, language, gas_m3, climate)
         related = await _read_related(related_reader(resolved), _action_targets(proposals))
         payloads = _proposal_payloads(proposals, policy, inventory, related)
         events_status, events_appended = await asyncio.to_thread(
@@ -989,6 +1026,24 @@ def fresh_inventory_scanner(settings: ServeSettings) -> InventoryFactory:
     return scan_home_inventory_from_env
 
 
+def climate_scanner(
+    settings: ServeSettings, discovered: HomeInventory | None
+) -> InventoryFactory | None:
+    """Return the blocking call that lists this run's climates, or ``None`` for no history."""
+    if settings.climate_factory is not None:
+        return settings.climate_factory
+    if settings.demo:
+        return demo_home_inventory
+    if settings.inventory_factory is not None:
+        # An injected home is not the one the environment credentials point at.
+        return None
+    if settings.auto_discover:
+        # Discovery has already scanned the home, so there is nothing to wait for. A
+        # failed scan is already shown as an unavailable home scan.
+        return None if discovered is None else lambda: discovered
+    return scan_climate_inventory_from_env
+
+
 def related_reader(settings: ServeSettings) -> RelatedReader | None:
     """Return the blocking related-automation read, or ``None`` to leave all unchecked."""
     if settings.related_factory is not None:
@@ -1037,6 +1092,86 @@ async def _read_related(
     return {}
 
 
+@dataclass(frozen=True, slots=True)
+class _ClimateRead:
+    """What the climate history gave. ``failed`` when it could not be read at all.
+
+    ``read`` holds the climates whose history was read, ``None`` when this run has
+    no history source.
+    """
+
+    findings: tuple[Finding, ...] = ()
+    window: tuple[datetime, datetime] | None = None
+    limits: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    failed: bool = False
+    read: frozenset[str] | None = None
+
+
+async def _read_thermal_findings(
+    scan: InventoryFactory | None, source: EnergyDataSource, timezone: str | None
+) -> _ClimateRead:
+    """Heating findings and setpoint limits from climate history.
+
+    Unavailable climates are read too: their past week is still evidence. A
+    failure never fails the analysis, it only leaves these out.
+    """
+    if scan is None or not isinstance(source, ClimateHistorySource):
+        return _ClimateRead()
+    try:
+        inventory = await asyncio.wait_for(asyncio.to_thread(scan), CLIMATE_LIST_WAIT_SECONDS)
+        if inventory is None:  # the scan failed and has logged why
+            return _ClimateRead(failed=True, read=frozenset())
+        entity_ids = [item.entity_id for item in inventory.entities if item.domain == "climate"]
+        if not entity_ids:
+            return _ClimateRead(read=frozenset())
+        # The demo week is fixed and naive.
+        now = (
+            DEMO_END
+            if isinstance(source, DemoDataSource)
+            else datetime.now(resolve_timezone(timezone))
+        )
+        window = climate_window(now)
+        histories = await asyncio.to_thread(source.fetch_climate_history, *window, entity_ids)
+        return _ClimateRead(
+            findings=tuple(detect_thermal_findings(histories, now)),
+            window=window,
+            limits=setpoint_limits(histories, now),
+            read=frozenset(histories),
+        )
+    except Exception as exc:
+        # The message could quote raw state data, so only the type is logged.
+        _LOGGER.warning("climate history skipped: %s", type(exc).__name__)
+        return _ClimateRead(failed=True, read=frozenset())
+
+
+async def _read_total_gas(
+    inventory: HomeInventory | None,
+    source: EnergyDataSource,
+    window: tuple[datetime, datetime] | None,
+) -> float | None:
+    """Gas used over ``window``, when the home has exactly one m³ gas meter.
+
+    The read is bounded by the source. A failure only leaves the figure out.
+    """
+    if inventory is None or window is None or not isinstance(source, MeterHistorySource):
+        return None
+    meters = inventory.by_capability("gas")
+    if len(meters) != 1:
+        return None
+    meter = meters[0]
+    # A ``measurement`` sensor is not a cumulative meter, so its steps mean nothing.
+    if not is_cubic_metres(meter.unit_of_measurement) or (
+        meter.state_class or ""
+    ).startswith("measurement"):
+        return None
+    try:
+        readings = await asyncio.to_thread(source.fetch_meter_history, *window, meter.entity_id)
+        return total_gas_m3(readings, *window)
+    except Exception as exc:
+        _LOGGER.warning("gas history skipped: %s", type(exc).__name__)
+        return None
+
+
 async def _scan_inventory(scan: InventoryFactory) -> HomeInventory | None:
     """Run ``scan`` off the event loop. A failure never fails the analysis."""
     try:
@@ -1060,7 +1195,11 @@ async def _finish_scan(scan: asyncio.Task[HomeInventory | None]) -> HomeInventor
 
 
 def _build_proposals(
-    inventory: HomeInventory | None, deps: AdvisorDeps, language: Language
+    inventory: HomeInventory | None,
+    deps: AdvisorDeps,
+    language: Language,
+    gas_m3: float | None,
+    climate: _ClimateRead,
 ) -> tuple[Proposal, ...]:
     """Build the proposals, or none if that fails."""
     try:
@@ -1078,7 +1217,15 @@ def _build_proposals(
             )
             for view in deps.findings()
         ]
-        return build_proposals(inventory, findings, deps.config.tariff, language=language)
+        return build_proposals(
+            inventory,
+            findings,
+            deps.config.tariff,
+            language=language,
+            total_gas_m3=gas_m3,
+            setpoint_limits=climate.limits,
+            history_read=climate.read,
+        )
     except Exception as exc:
         _LOGGER.warning("proposal generation failed: %s", type(exc).__name__)
         return ()

@@ -40,6 +40,7 @@ from energy_advisor.engine.proposals import (
 from energy_advisor.inventory.classifier import classify_states
 from energy_advisor.inventory.models import HomeInventory, InventoryEntity
 from energy_advisor.inventory.privacy import sanitize_states
+from energy_advisor.policy import evaluate, load_default_policy
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 _PROBE = """
@@ -1093,3 +1094,262 @@ def test_payload_hash_refuses_a_non_finite_number() -> None:
     )
     with pytest.raises(ValueError, match="JSON"):
         payload_hash(_automation(automations=(_spec(actions=(action,)),)))
+
+
+def _night(entity_id: str = _CLIMATE, **evidence: Any) -> Finding:
+    values: dict[str, Any] = {
+        "heating_nights": 4,
+        "known_nights": 6,
+        "median_day_setpoint_c": 21.0,
+        "median_night_setpoint_c": 20.5,
+        "median_evening_setpoint_c": 21.0,
+        # Permissive limits; the veto has its own tests in test_setback_veto.py.
+        "min_setpoint_23_07_c": 28.0,
+        "min_setpoint_07_c": 28.0,
+    }
+    values = {k: v for k, v in (values | evidence).items() if v is not None}
+    return _finding("overnight_heating", entity_id=entity_id, **values)
+
+
+def _day(entity_id: str = _CLIMATE, **evidence: Any) -> Finding:
+    values: dict[str, Any] = {
+        "high_days": 4,
+        "known_days": 7,
+        "median_setpoint_c": 22.0,
+        "action_known_days": 7,
+        "median_evening_setpoint_c": 22.0,
+        "min_setpoint_09_17_c": 28.0,
+        "min_setpoint_17_23_c": 28.0,
+    }
+    values = {k: v for k, v in (values | evidence).items() if v is not None}
+    return _finding("high_daytime_setpoint", entity_id=entity_id, **values)
+
+
+def _temperatures(proposal: Proposal) -> list[float | None]:
+    return [spec.actions[0].temperature for spec in proposal.automations]
+
+
+@pytest.mark.parametrize("state", ["heat", "off", "auto"])
+def test_history_setback_is_one_card_with_the_snapshot_id(state: str) -> None:
+    (proposal,) = _build(_climate(state, temperature=18.0), findings=(_night(), _night()))
+
+    assert proposal.id == _SETBACK_ID
+    assert proposal.kind == "automation"
+    assert _times(proposal) == ["23:00:00", "07:00:00"]
+    assert _temperatures(proposal) == [20.0, 21.0]
+    assert proposal.impact_eur is None
+    for spec in proposal.automations:
+        assert spec.conditions == (AutomationCondition(entity_id=_CLIMATE, state="heat"),)
+
+
+@pytest.mark.parametrize(
+    ("evening", "night", "expected"),
+    [
+        (21.0, 17.0, [17.0, 21.0]),
+        (21.2, 21.0, [20.0, 21.0]),
+        (20.8, 19.3, [19.0, 20.5]),
+        # Rounded down: 17.5 would raise a home that is at 17.25 overnight.
+        (21.75, 17.25, [17.0, 21.5]),
+    ],
+)
+def test_history_setback_never_raises_and_rounds_to_half_degrees(
+    evening: float, night: float, expected: list[float]
+) -> None:
+    finding = _night(median_evening_setpoint_c=evening, median_night_setpoint_c=night)
+
+    (proposal,) = _build(_climate("off"), findings=(finding,))
+
+    assert _temperatures(proposal) == expected
+
+
+def test_day_reduction() -> None:
+    proposals = {item.code: item for item in _build(_climate("off"), findings=(_day(),))}
+
+    proposal = proposals["climate_day_setback"]
+    assert proposal.id == f"inventory:climate_day_setback:{_CLIMATE}"
+    assert _times(proposal) == ["09:00:00", "17:00:00"]
+    assert _temperatures(proposal) == [21.0, 22.0]
+    for spec in proposal.automations:
+        assert spec.conditions == (AutomationCondition(entity_id=_CLIMATE, state="heat"),)
+
+
+def test_night_and_day_cards_do_not_share_an_id() -> None:
+    proposals = _build(_climate(), findings=(_day(), _night()))
+
+    assert [item.id for item in proposals] == [
+        _SETBACK_ID,
+        f"inventory:climate_day_setback:{_CLIMATE}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("finding", "expected"),
+    [
+        (_night(median_evening_setpoint_c=17.0, median_night_setpoint_c=17.0), [16.0, 17.0]),
+        (_night(median_evening_setpoint_c=28.0, median_night_setpoint_c=16.0), [16.0, 28.0]),
+        (_day(median_evening_setpoint_c=28.0), [27.0, 28.0]),
+    ],
+)
+def test_history_automation_accepts_the_bounds(finding: Finding, expected: list[float]) -> None:
+    proposals = _build(_climate("off"), findings=(finding,))
+
+    assert _temperatures(proposals[0]) == expected
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        _night(median_evening_setpoint_c=None),
+        _night(median_night_setpoint_c=None),
+        _night(median_evening_setpoint_c=16.5),
+        _night(median_evening_setpoint_c=28.5),
+        _night(median_night_setpoint_c=15.5),
+        _night(median_night_setpoint_c=28.5),
+        _day(median_evening_setpoint_c=None),
+        _day(median_evening_setpoint_c=28.5),
+        _day(median_evening_setpoint_c=21.0),  # not high in the evening
+        _day(action_known_days=0),
+    ],
+)
+def test_unusable_history_gives_only_a_manual_card(finding: Finding) -> None:
+    proposals = _build(_climate("off"), findings=(finding,))
+
+    (proposal,) = proposals
+    assert proposal.kind == "manual"
+    assert proposal.id == f"finding:{finding.code}:{_CLIMATE}"
+    assert proposal.affected_entities == (_CLIMATE,)
+
+
+@pytest.mark.parametrize("finding", [_night(), _day()], ids=["night", "day"])
+@pytest.mark.parametrize(
+    "entities",
+    [
+        (),
+        (_climate("unavailable"),),
+        (_climate("off", temperature=68.0),),
+        (_climate("off", unit_of_measurement="\u00b0F"),),
+    ],
+    ids=["missing", "unavailable", "fahrenheit_value", "fahrenheit_unit"],
+)
+def test_no_history_automation_for_an_unsuitable_climate(
+    entities: tuple[InventoryEntity, ...], finding: Finding
+) -> None:
+    (proposal,) = _build(*entities, findings=(finding,))
+
+    assert proposal.kind == "manual"
+
+
+def test_thermal_findings_without_inventory_are_manual_cards() -> None:
+    proposals = build_proposals(None, (_night(), _day()), _NIGHT_TOU, language="en")
+
+    assert [(item.kind, item.code) for item in proposals] == [
+        ("manual", "overnight_heating"),
+        ("manual", "high_daytime_setpoint"),
+    ]
+
+
+@pytest.mark.parametrize("finding", [_night(), _day()], ids=["night", "day"])
+def test_history_automation_is_blocked_for_a_protected_entity(finding: Finding) -> None:
+    entity_id = "climate.frost_guard"
+    climate = _entity(entity_id, "climate", "off")
+    evidence = finding.evidence | {"entity_id": entity_id}
+
+    (proposal,) = _build(climate, findings=(finding.model_copy(update={"evidence": evidence}),))
+
+    assert proposal.kind == "automation"
+    decision = evaluate(proposal, load_default_policy(allow_automation_apply=True))
+    assert decision.outcome == "blocked"
+
+
+def test_history_ids_and_hashes_are_stable() -> None:
+    first = _build(_climate("off"), findings=(_night(), _day()))
+    second = _build(
+        _climate("heat", temperature=19.0, friendly_name="Salon"),
+        findings=(
+            _night(heating_nights=5, median_evening_setpoint_c=21.1),
+            _day(high_days=6, median_evening_setpoint_c=22.3),
+        ),
+        language="es",
+    )
+
+    assert [(item.id, payload_hash(item)) for item in first] == [
+        (item.id, payload_hash(item)) for item in second
+    ]
+
+
+@pytest.mark.parametrize(
+    "findings", [(_night(), _day()), (_night(median_evening_setpoint_c=None),)]
+)
+@pytest.mark.parametrize(
+    ("language", "label"),
+    [
+        ("en", "Total gas in the last 7 days, not only heating: 12.3 m\u00b3."),
+        ("es", "Gas total de los \u00faltimos 7 d\u00edas, no solo calefacci\u00f3n: 12.3 "
+         "m\u00b3."),
+    ],
+)
+def test_total_gas_is_shown_and_changes_no_id_or_hash(
+    findings: tuple[Finding, ...], language: str, label: str
+) -> None:
+    home = HomeInventory(entities=(_climate("off"),))
+
+    def build(gas: float | None) -> tuple[Proposal, ...]:
+        return build_proposals(
+            home,
+            findings,
+            _NIGHT_TOU,
+            language=language,  # type: ignore[arg-type]
+            total_gas_m3=gas,
+        )
+
+    plain, with_gas = build(None), build(12.34)
+
+    for before, after in zip(plain, with_gas, strict=True):
+        assert "m\u00b3" not in _visible(before)
+        assert "total_gas_m3" not in before.evidence
+        assert label in after.summary
+        assert after.evidence["total_gas_m3"] == 12.34
+        assert after.automations == before.automations
+        assert (after.id, payload_hash(after)) == (before.id, payload_hash(before))
+
+
+@pytest.mark.parametrize("gas", [float("nan"), float("inf"), -1.0])
+def test_unusable_gas_figure_is_ignored(gas: float) -> None:
+    home = HomeInventory(entities=(_climate("off"),))
+
+    (proposal,) = build_proposals(home, (_night(),), _NIGHT_TOU, language="en", total_gas_m3=gas)
+
+    assert "total_gas_m3" not in proposal.evidence
+
+
+@pytest.mark.parametrize(
+    ("findings", "en", "es"),
+    [
+        ((_night(),), "heated on 4 of 6 nights", "Calent\u00f3 4 de 6 noches"),
+        ((_day(),), "set high on 4 of 7 days", "consigna alta 4 de 7 d\u00edas"),
+        (
+            (_night(median_evening_setpoint_c=None),),
+            "No automation is offered",
+            "No se ofrece automatizaci\u00f3n",
+        ),
+        (
+            (_day(action_known_days=0),),
+            "No automation is offered",
+            "No se ofrece automatizaci\u00f3n",
+        ),
+    ],
+    ids=["night", "day", "manual_night", "manual_day"],
+)
+def test_heating_cards_in_both_languages(
+    findings: tuple[Finding, ...], en: str, es: str
+) -> None:
+    climate = _climate("off", friendly_name="Salon")
+    (english,) = _build(climate, findings=findings)
+    (spanish,) = _build(climate, findings=findings, language="es")
+
+    assert en in english.summary and es in spanish.summary
+    assert "Salon (climate.living_room)" in english.title
+    for proposal in (english, spanish):
+        assert "kWh" not in _visible(proposal) and "\u20ac" not in _visible(proposal)
+        assert "{" not in _visible(proposal)
+    assert payload_hash(english) == payload_hash(spanish)

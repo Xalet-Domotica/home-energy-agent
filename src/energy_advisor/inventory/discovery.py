@@ -121,6 +121,28 @@ def discover_energy_dashboard(
     )
 
 
+def scan_climate_inventory_from_env(
+    *,
+    socket_factory: SocketFactory | None = None,
+    timeout: float = 15.0,
+    states_fetcher: StatesFetcher | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> HomeInventory | None:
+    """Read only the ``climate.*`` entities, filtered like the full scan.
+
+    Sends the same two reads as :func:`scan_home_inventory_from_env`, but only
+    climate states are sanitized and classified. Returns ``None`` under the same
+    conditions, and an empty inventory when the home has no usable climate entity.
+    """
+    return _scan_inventory(
+        socket_factory=socket_factory,
+        timeout=timeout,
+        states_fetcher=states_fetcher,
+        http_transport=http_transport,
+        domain="climate",
+    )
+
+
 def scan_home_inventory_from_env(
     *,
     socket_factory: SocketFactory | None = None,
@@ -134,6 +156,22 @@ def scan_home_inventory_from_env(
     only. Returns ``None``, and logs why, when credentials are missing, either
     read fails, or the registry is empty or unreadable while there are states.
     """
+    return _scan_inventory(
+        socket_factory=socket_factory,
+        timeout=timeout,
+        states_fetcher=states_fetcher,
+        http_transport=http_transport,
+    )
+
+
+def _scan_inventory(
+    *,
+    socket_factory: SocketFactory | None,
+    timeout: float,
+    states_fetcher: StatesFetcher | None,
+    http_transport: httpx.BaseTransport | None,
+    domain: str | None = None,
+) -> HomeInventory | None:
     try:
         url, token = resolve_home_assistant_auth()
     except ValueError as exc:
@@ -161,7 +199,7 @@ def scan_home_inventory_from_env(
         if states.reason is None:
             _record_scan_failure("current states", "no data")
         return None
-    return _build_inventory(states.items, registry.items)
+    return _build_inventory(states.items, registry.items, domain=domain)
 
 
 def read_related_automations_from_env(
@@ -193,8 +231,13 @@ def read_related_automations_from_env(
 def _build_inventory(
     states: Sequence[Mapping[str, Any]] | None,
     entity_registry: Sequence[Mapping[str, Any]] | None,
+    *,
+    domain: str | None = None,
 ) -> HomeInventory | None:
-    """Sanitize and classify, or ``None`` unless both reads are usable."""
+    """Sanitize and classify, or ``None`` unless both reads are usable.
+
+    ``domain`` limits the states to one entity domain.
+    """
     if states is None or entity_registry is None:
         return None
     try:
@@ -204,6 +247,11 @@ def _build_inventory(
         ):
             logger.warning("Home inventory scan skipped: the entity registry has no entries")
             return None
+        if domain is not None:
+            prefix = f"{domain}."
+            states = [
+                item for item in states if str(item.get("entity_id", "")).startswith(prefix)
+            ]
         return classify_states(sanitize_states(states, entity_registry))
     except Exception as exc:
         # The message could quote raw state data, so only the type is logged.

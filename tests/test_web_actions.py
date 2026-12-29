@@ -124,6 +124,35 @@ def test_approve_disable_remove_round_trip(tmp_path: Path, home: FakeHome) -> No
     assert not home.configs
 
 
+def test_approve_a_history_backed_setback_with_heating_off_now(
+    tmp_path: Path, home: FakeHome
+) -> None:
+    def inventory() -> HomeInventory:
+        return HomeInventory(
+            tuple(
+                replace(item, state="off", hvac_action="off")
+                if item.domain == "climate"
+                else item
+                for item in demo_home_inventory().entities
+            )
+        )
+
+    settings = _settings(tmp_path, inventory_factory=inventory, climate_factory=inventory)
+    client = _client(create_app(settings))
+    response = client.post("/api/analyze", json={})
+    card = next(
+        item
+        for item in response.json()["proposals"]
+        if item["id"] == "inventory:climate_night_setback:climate.living_room"
+    )
+    assert card["evidence"]["heating_nights"] == 6  # only history knows this
+
+    approved = _post(client, card, "approve")
+
+    assert (approved.status_code, approved.json()["state"]) == (200, "applied")
+    assert home.configs
+
+
 def test_reject_logs_and_writes_nothing(tmp_path: Path, home: FakeHome) -> None:
     client = _client(create_app(_settings(tmp_path, allow_automation_apply=False)))
     card = _analyze(client)

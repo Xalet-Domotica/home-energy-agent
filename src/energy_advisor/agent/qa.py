@@ -102,6 +102,7 @@ def deps_for_language(deps: AdvisorDeps, language: Literal["en", "es"]) -> Advis
         language=language,
         end=deps.end,
         timezone=deps.timezone,
+        thermal_findings=deps.thermal_findings,
     )
     clone._hourly_points = deps._hourly_points
     clone._statuses = deps._statuses

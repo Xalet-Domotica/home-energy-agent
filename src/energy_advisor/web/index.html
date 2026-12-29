@@ -1336,12 +1336,15 @@
       return node;
     }
 
+    const HEATING_CODES = ["overnight_heating", "high_daytime_setpoint"];
+
     function visibleProposals(payload) {
       // Finding cards would repeat the recommendations, so they give way to them.
+      // Heating cards stay: only they say that an applied setback keeps running.
       const report = payload.report;
       const hasRecs = Boolean(report && report.recommendations && report.recommendations.length);
       return (payload.proposals || []).filter(function (item) {
-        return !(hasRecs && item.source === "finding");
+        return !(hasRecs && item.source === "finding" && !HEATING_CODES.includes(item.code));
       });
     }
 

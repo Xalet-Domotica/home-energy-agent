@@ -22,7 +22,8 @@ from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ChatMessageAssistant, ModelOutput
 from inspect_ai.solver import Generate, TaskState, solver
-from pydantic_ai import ModelResponse, TextPart
+from pydantic_ai import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 
@@ -41,10 +42,13 @@ from energy_advisor.agent.harness import format_eur_2  # noqa: E402
 from energy_advisor.agent.llm import model_capabilities  # noqa: E402
 from energy_advisor.agent.models import EnergyReport  # noqa: E402
 from energy_advisor.agent.qa import run_followup  # noqa: E402
+from energy_advisor.engine.proposal_text import heating_report_text  # noqa: E402
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES  # noqa: E402
 from evals.scenarios import SCENARIO_BY_NAME, SCENARIOS, EvalScenario  # noqa: E402
 from evals.scorers import (  # noqa: E402
     data_gaps_complete,
     ev_overnight_attribution,
+    heating_hours_grounded,
     hourly_qa_grounding,
     language_match,
     numbers_grounded,
@@ -83,10 +87,34 @@ def offline_advisor_model(language: str, grid_import: str) -> FunctionModel:
         del info
         prompt = _prompt_text(messages)
         if "User question (untrusted):" in prompt or "<snapshot>" in prompt:
+            question = prompt.split("User question (untrusted):")[-1]
+            if _HEATING_QUESTION.search(question):
+                return _offline_heating_followup(messages, language)
             return ModelResponse(parts=[TextPart(_offline_followup(prompt, language))])
         return ModelResponse(parts=[TextPart(_offline_summary(prompt, language))])
 
     return FunctionModel(script)
+
+
+_HEATING_QUESTION = re.compile(r"heating|calefacci[oó]n", re.IGNORECASE)
+
+
+def _offline_heating_followup(messages: list[object], language: str) -> ModelResponse:
+    """Read the findings through the real Ask tool, then restate the heating ones."""
+    returns = [
+        part
+        for message in messages
+        for part in getattr(message, "parts", None) or []
+        if isinstance(part, ToolReturnPart) and part.tool_name == "get_detected_findings"
+    ]
+    if not returns:
+        return ModelResponse(parts=[ToolCallPart("get_detected_findings", {})])
+    sentences = [
+        heating_report_text(finding.code, "evidence", finding.evidence, language)
+        for finding in returns[-1].content
+        if finding.code in THERMAL_FINDING_CODES
+    ]
+    return ModelResponse(parts=[TextPart(" ".join(sentences))])
 
 
 def _prompt_text(messages: list[object]) -> str:
@@ -104,6 +132,11 @@ def _prompt_text(messages: list[object]) -> str:
 
 def _offline_summary(prompt: str, language: str) -> str:
     cost = _line_value(prompt, "Net cost EUR:")
+    heating = "".join(
+        f" {line.split(':', 1)[1].strip()}"
+        for line in prompt.splitlines()
+        if line.startswith(tuple(f"- {code}: " for code in THERMAL_FINDING_CODES))
+    )
     if language == "es":
         text = (
             f"Este informe resume el periodo analizado. El coste neto pagado es "
@@ -111,7 +144,7 @@ def _offline_summary(prompt: str, language: str) -> str:
         )
         if "overnight_ev_charging" in prompt:
             text += " La carga nocturna corresponde al cargador del VE."
-        return text
+        return text + heating
     text = (
         f"This report summarises the analysed period without controlling devices. "
         f"The net cost paid is {cost} euros. Overnight findings are extra "
@@ -119,7 +152,7 @@ def _offline_summary(prompt: str, language: str) -> str:
     )
     if "overnight_ev_charging" in prompt:
         text += " The overnight load is EV charging by the charger."
-    return text
+    return text + heating
 
 
 def _offline_followup(prompt: str, language: str) -> str:
@@ -267,6 +300,7 @@ async def analyse_scenario(scenario: EvalScenario, model: str | Model) -> str:
         days=scenario.days,
         language=scenario.language,
         end=scenario.end,
+        thermal_findings=scenario.thermal_findings,
     )
     report = await run_analysis(
         scenario.config,
@@ -346,5 +380,6 @@ def energy_advisor_eval(advisor_model: str = "offline") -> Task:
             save_money_followup(),
             sensor_coverage_followup(),
             ev_overnight_attribution(),
+            heating_hours_grounded(),
         ],
     )

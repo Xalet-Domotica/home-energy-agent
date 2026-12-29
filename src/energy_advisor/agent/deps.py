@@ -8,7 +8,9 @@ statuses, metrics, and findings.
 from __future__ import annotations
 
 import os
+import re
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
@@ -21,6 +23,7 @@ from energy_advisor.config import AdvisorConfig, TariffConfig, TariffPeriod
 from energy_advisor.demo_data import DEMO_END, DemoDataSource
 from energy_advisor.engine.detectors import Finding, detect_findings
 from energy_advisor.engine.metrics import HourlyEnergyPoint, calculate_energy_summary
+from energy_advisor.engine.thermal import THERMAL_FINDING_CODES
 from energy_advisor.ha_client import (
     EnergyDataSource,
     EntityStatus,
@@ -224,6 +227,10 @@ class AdvisorDeps:
     omitted, ``default_window_end`` chooses it. ``timezone`` is the tariff
     zone for a live window; ``None`` uses ``ENERGY_ADVISOR_TIMEZONE`` or the
     host zone.
+
+    ``thermal_findings`` is the output of ``detect_thermal_findings``. The caller
+    reads the climate history, which covers the last 7 complete local days
+    whatever ``days`` is. Pass it at construction: ``findings`` caches.
     """
 
     config: AdvisorConfig
@@ -232,6 +239,7 @@ class AdvisorDeps:
     language: Literal["en", "es"] = "en"
     end: datetime | None = None
     timezone: str | tzinfo | None = None
+    thermal_findings: Sequence[Finding] = ()
     _hourly_points: list[HourlyEnergyPoint] | None = field(default=None, init=False, repr=False)
     _statuses: dict[str, EntityStatus] | None = field(default=None, init=False, repr=False)
     _metrics: PeriodMetrics | None = field(default=None, init=False, repr=False)
@@ -246,6 +254,9 @@ class AdvisorDeps:
             raise ValueError("language must be 'en' or 'es'")
         if self.timezone is not None:
             resolve_timezone(self.timezone)
+        self.thermal_findings = tuple(self.thermal_findings)
+        for finding in self.thermal_findings:
+            _check_thermal(finding)
 
     def window(self) -> tuple[datetime, datetime]:
         """Return ``[start, end)`` for this run."""
@@ -387,7 +398,9 @@ class AdvisorDeps:
                     self.config.tariff,
                     self.entity_statuses(),
                 )
-                self._findings = [_finding_view(finding) for finding in detected]
+                self._findings = [
+                    _finding_view(finding) for finding in (*detected, *self.thermal_findings)
+                ]
             return self._findings
 
     def hourly_breakdown(self, day: str | date | None = None) -> list[HourlyDayBreakdown]:
@@ -508,6 +521,17 @@ def _as_date(value: str | date) -> date:
         return date.fromisoformat(text)
     except ValueError as exc:
         raise ValueError(f"date must be YYYY-MM-DD, got {value!r}") from exc
+
+
+def _check_thermal(finding: Finding) -> None:
+    """Accept only a heating finding made of a climate entity id and numbers."""
+    if finding.code not in THERMAL_FINDING_CODES or finding.estimated_impact_eur is not None:
+        raise ValueError("thermal_findings takes heating findings without a euro figure")
+    entity_id = str(finding.evidence.get("entity_id", ""))
+    if not re.fullmatch(r"climate\.[a-z0-9_]+", entity_id) or any(
+        isinstance(value, str) for key, value in finding.evidence.items() if key != "entity_id"
+    ):
+        raise ValueError("heating evidence must be a climate entity id and numbers")
 
 
 def _finding_view(finding: Finding) -> FindingView:

@@ -7,6 +7,7 @@ braces inside a device name stay plain text.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Literal
 
 Language = Literal["en", "es"]
@@ -177,6 +178,202 @@ _TEXT: dict[str, tuple[str, str]] = {
         "Recuperar {current} °C, la consigna leída en el análisis, a las {morning}, solo en "
         "modo calefacción.",
     ),
+    # Night setback built from history
+    "climate_night_history.summary": (
+        "Two automations: lower {name} to {target} °C at {night} and put it back to "
+        "{current} °C at {morning}, only in heat mode. It heated on {heating_nights} of "
+        "{known_nights} nights. {current} °C is your median heating setpoint from 17:00 to "
+        "23:00 over the last 7 days. The times are template defaults.",
+        "Dos automatizaciones: bajar {name} a {target} °C a las {night} y devolverlo a "
+        "{current} °C a las {morning}, solo en modo calefacción. Calentó {heating_nights} "
+        "de {known_nights} noches. {current} °C es la mediana de tu consigna de calefacción "
+        "de 17:00 a 23:00 en los últimos 7 días. Las horas son valores de plantilla.",
+    ),
+    "climate_night_history.summary_idle": (
+        "Two automations: lower {name} to {target} °C at {night} and put it back to "
+        "{current} °C at {morning}, only in heat mode. {current} °C is your median heating "
+        "setpoint from 17:00 to 23:00 over the last 7 days. The times and the {delta} °C step "
+        "are template defaults.",
+        "Dos automatizaciones: bajar {name} a {target} °C a las {night} y devolverlo a "
+        "{current} °C a las {morning}, solo en modo calefacción. {current} °C es la mediana de "
+        "tu consigna de calefacción de 17:00 a 23:00 en los últimos 7 días. Las horas y el "
+        "paso de {delta} °C son valores de plantilla.",
+    ),
+    "climate_night_history.step_setpoint": (
+        "Check that {current} °C is your usual daytime setpoint. In the last 7 days neither "
+        "step was above your setpoint at that time, which proves nothing about other weeks.",
+        "Comprueba que {current} °C sea tu consigna diurna habitual. En los últimos 7 días "
+        "ningún paso superó tu consigna a esa hora, lo que no prueba nada sobre otras semanas.",
+    ),
+    "climate_night_history.lower_alias": (
+        "Night setback: {name}",
+        "Reducción nocturna: {name}",
+    ),
+    "climate_night_history.lower_description": (
+        "Set {target} °C at {night}, only while in heat mode.",
+        "Poner {target} °C a las {night}, solo en modo calefacción.",
+    ),
+    "climate_night_history.restore_alias": (
+        "Morning restore: {name}",
+        "Recuperación matinal: {name}",
+    ),
+    "climate_night_history.restore_description": (
+        "Restore {current} °C, the median evening heating setpoint, at {morning}, only "
+        "while in heat mode.",
+        "Recuperar {current} °C, la mediana de la consigna de la tarde, a las {morning}, solo "
+        "en modo calefacción.",
+    ),
+    # Daytime setpoint reduction
+    "climate_day_setback.title": (
+        "Lower daytime setpoint for {name}",
+        "Bajar la consigna diurna de {name}",
+    ),
+    "climate_day_setback.summary": (
+        "Two automations: lower {name} to {target} °C at {lower} and put it back to "
+        "{current} °C at {restore}, only in heat mode. It was set high on {high_days} of "
+        "{known_days} days. {current} °C is your median heating setpoint from 17:00 to "
+        "23:00. The times and the {delta} °C step are template defaults.",
+        "Dos automatizaciones: bajar {name} a {target} °C a las {lower} y devolverlo a "
+        "{current} °C a las {restore}, solo en modo calefacción. Tuvo una consigna alta "
+        "{high_days} de {known_days} días. {current} °C es la mediana de tu consigna de "
+        "calefacción de 17:00 a 23:00. Las horas y el paso de {delta} °C son valores de "
+        "plantilla.",
+    ),
+    "climate_day_setback.step_setpoint": (
+        "Check both values: {name} is set to {target} °C at {lower} and {current} °C at "
+        "{restore}. In the last 7 days neither was above your setpoint at that time, which "
+        "proves nothing about other weeks.",
+        "Comprueba ambos valores: {name} pasa a {target} °C a las {lower} y a {current} °C "
+        "a las {restore}. En los últimos 7 días ninguno superó tu consigna a esa hora, lo "
+        "que no prueba nada sobre otras semanas.",
+    ),
+    "climate_day_setback.lower_alias": (
+        "Daytime reduction: {name}",
+        "Reducción diurna: {name}",
+    ),
+    "climate_day_setback.lower_description": (
+        "Set {target} °C at {lower}, only while in heat mode.",
+        "Poner {target} °C a las {lower}, solo en modo calefacción.",
+    ),
+    "climate_day_setback.restore_alias": (
+        "Daytime restore: {name}",
+        "Recuperación diurna: {name}",
+    ),
+    "climate_day_setback.restore_description": (
+        "Restore {current} °C at {restore}, only while in heat mode.",
+        "Recuperar {current} °C a las {restore}, solo en modo calefacción.",
+    ),
+    # Heating findings without an automation
+    "overnight_heating.title": (
+        "Heating overnight: {name}",
+        "Calefacción por la noche: {name}",
+    ),
+    "overnight_heating.summary": (
+        "{name} heated on {heating_nights} of {known_nights} nights. No automation is "
+        "offered: it needs an available thermostat and reliable setpoints between 16 and "
+        "28 °C that never raise the temperature above what the last 7 days show.",
+        "{name} calentó {heating_nights} de {known_nights} noches. No se ofrece "
+        "automatización: hace falta un termostato disponible y consignas fiables entre 16 "
+        "y 28 °C que nunca suban la temperatura por encima de lo visto en los últimos 7 días.",
+    ),
+    "overnight_heating.step": (
+        "Check the night schedule of {name} and lower its night setpoint if that suits "
+        "your home.",
+        "Revisa el horario nocturno de {name} y baja su consigna de noche si conviene a tu "
+        "casa.",
+    ),
+    "high_daytime_setpoint.title": (
+        "High daytime setpoint: {name}",
+        "Consigna diurna alta: {name}",
+    ),
+    "high_daytime_setpoint.summary": (
+        "{name} was set high on {high_days} of {known_days} days. No automation is offered: "
+        "it needs an available thermostat, heating activity history and setpoints between "
+        "16 and 28 °C that never raise the temperature above what the last 7 days show.",
+        "{name} tuvo una consigna alta {high_days} de {known_days} días. No se ofrece "
+        "automatización: hace falta un termostato disponible, historial de actividad de la "
+        "calefacción y consignas entre 16 y 28 °C que nunca suban la temperatura por encima "
+        "de lo visto en los últimos 7 días.",
+    ),
+    "high_daytime_setpoint.step": (
+        "Check the daytime schedule of {name} and lower its setpoint if that suits your home.",
+        "Revisa el horario diurno de {name} y baja su consigna si conviene a tu casa.",
+    ),
+    # Second step of both manual heating cards: the card that replaces an automation
+    # must not hide that one applied before is still there.
+    "heating.step_earlier": (
+        "If you applied a setback for this thermostat earlier, it keeps running. Manage it "
+        "from the history list (Managed by Xalet Energy).",
+        "Si aplicaste antes una reducción para este termostato, sigue funcionando. "
+        "Gestiónala desde la lista del historial (Gestionado por Xalet Energy).",
+    ),
+    # Analysis warning.
+    "heating.history_unavailable": (
+        "Climate history could not be read, so this analysis has no heating findings "
+        "and no night setback.",
+        "No se pudo leer el historial de climatización, así que este análisis no tiene "
+        "hallazgos de calefacción ni reducción nocturna.",
+    ),
+    # Heating findings in the report. Hours, counts and setpoints only.
+    "overnight_heating.report_title": (
+        "{entity_id} heated on {heating_nights} of {known_nights} nights",
+        "{entity_id}: calefacción en {heating_nights} de {known_nights} noches",
+    ),
+    "overnight_heating.report_evidence": (
+        "{entity_id} heated on {heating_nights} of {known_nights} known nights in the last "
+        "7 complete days, {heating_hours} h of heating on those nights.",
+        "{entity_id} calentó {heating_nights} de {known_nights} noches conocidas en los "
+        "últimos 7 días completos, {heating_hours} h de calefacción en esas noches.",
+    ),
+    "overnight_heating.report_day_setpoint": (
+        "Median day setpoint: {median_day_setpoint_c} °C.",
+        "Consigna mediana de día: {median_day_setpoint_c} °C.",
+    ),
+    "overnight_heating.report_night_setpoint": (
+        "Median setpoint on those nights: {median_night_setpoint_c} °C.",
+        "Consigna mediana en esas noches: {median_night_setpoint_c} °C.",
+    ),
+    "overnight_heating.report_action": (
+        "Consider a night setback on {entity_id} if that suits your home.",
+        "Valora una reducción nocturna en {entity_id} si conviene a tu casa.",
+    ),
+    "high_daytime_setpoint.report_title": (
+        "{entity_id} was set to {median_setpoint_c} °C by day on {high_days} days",
+        "{entity_id}: consigna de {median_setpoint_c} °C de día en {high_days} días",
+    ),
+    "high_daytime_setpoint.report_evidence": (
+        "{entity_id} had a high daytime setpoint on {high_days} of {known_days} known days "
+        "in the last 7 complete days, {high_hours} h in total, with a median of "
+        "{median_setpoint_c} °C.",
+        "{entity_id} tuvo una consigna diurna alta {high_days} de {known_days} días "
+        "conocidos en los últimos 7 días completos, {high_hours} h en total, con una "
+        "mediana de {median_setpoint_c} °C.",
+    ),
+    "high_daytime_setpoint.report_action": (
+        "Consider a lower daytime setpoint on {entity_id} if that suits your home.",
+        "Valora una consigna diurna más baja en {entity_id} si conviene a tu casa.",
+    ),
+    # The one heating sentence every summary carries, one part per finding.
+    "heating.sentence": (
+        "Heating in the last 7 complete days: {parts}.",
+        "Calefacción en los últimos 7 días completos: {parts}.",
+    ),
+    "overnight_heating.sentence_part": (
+        "{entity_id} ran {heating_hours} h on {heating_nights} of {known_nights} known nights",
+        "{entity_id} funcionó {heating_hours} h en {heating_nights} de {known_nights} noches "
+        "conocidas",
+    ),
+    "high_daytime_setpoint.sentence_part": (
+        "{entity_id} had a high daytime setpoint for {high_hours} h on {high_days} of "
+        "{known_days} known days",
+        "{entity_id} tuvo una consigna diurna alta durante {high_hours} h en {high_days} de "
+        "{known_days} días conocidos",
+    ),
+    # Total gas
+    "heating.total_gas": (
+        "Total gas in the last 7 days, not only heating: {gas} m³.",
+        "Gas total de los últimos 7 días, no solo calefacción: {gas} m³.",
+    ),
     # EV off-peak charging
     "ev_off_peak_charging.title": (
         "Charge the EV in the cheapest hours",
@@ -226,3 +423,39 @@ _TEXT: dict[str, tuple[str, str]] = {
 def text(key: str, language: Language, /, **values: object) -> str:
     """Return the wording for ``key`` in ``language`` with ``values`` filled in."""
     return _TEXT[key][_INDEX[language]].format(**values)
+
+
+def heating_report_text(
+    code: str,
+    part: Literal["title", "evidence", "action"],
+    evidence: Mapping[str, float | int | str],
+    language: Language,
+) -> str:
+    """Report wording for one heating finding, built only from its evidence."""
+    values = _evidence_values(evidence)
+    sentences = [text(f"{code}.report_{part}", language, **values)]
+    if part == "evidence" and code == "overnight_heating":
+        sentences += [
+            text(f"{code}.report_{half}_setpoint", language, **values)
+            for half in ("day", "night")
+            if f"median_{half}_setpoint_c" in evidence
+        ]
+    return " ".join(sentences)
+
+
+def heating_sentence_text(
+    findings: Iterable[tuple[str, Mapping[str, float | int | str]]], language: Language
+) -> str:
+    """One sentence with the hours and counts of every ``(code, evidence)`` heating finding."""
+    parts = [
+        text(f"{code}.sentence_part", language, **_evidence_values(evidence))
+        for code, evidence in findings
+    ]
+    return text("heating.sentence", language, parts="; ".join(parts))
+
+
+def _evidence_values(evidence: Mapping[str, float | int | str]) -> dict[str, str]:
+    return {
+        key: f"{value:g}" if isinstance(value, float) else str(value)
+        for key, value in evidence.items()
+    }

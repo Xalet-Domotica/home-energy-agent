@@ -932,6 +932,7 @@ def test_inventory_and_proposals_never_reach_the_model(
                 no_llm=False,
                 model="ollama:llama3.2",
                 inventory_factory=_marked_inventory,
+                climate_factory=_marked_inventory,
             )
         )
     )
@@ -983,4 +984,5 @@ def test_advisor_deps_carry_no_inventory_or_proposals() -> None:
         "language",
         "end",
         "timezone",
+        "thermal_findings",  # climate entity ids and numbers only, checked on construction
     }

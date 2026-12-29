@@ -22,6 +22,7 @@ from energy_advisor.discovery import (
     discover_energy_dashboard,
     map_energy_prefs,
     notes_after_entity_overrides,
+    scan_climate_inventory_from_env,
     scan_home_inventory_from_env,
     websocket_url,
 )
@@ -1823,6 +1824,60 @@ def test_scan_reads_only_the_entity_registry_and_states() -> None:
         ("GET", "/api/states")
     ]
     assert socket.closed is True
+
+
+@pytest.mark.usefixtures("scan_env")
+def test_climate_scan_returns_only_filtered_climate_entities() -> None:
+    registry = [
+        {"entity_id": "climate.living"},
+        {"entity_id": "climate.hidden", "hidden_by": "user"},
+        {"entity_id": "climate.disabled", "disabled_by": "user"},
+        {"entity_id": "climate.diagnostic", "entity_category": "diagnostic"},
+        {"entity_id": "climate.phone", "platform": "mobile_app"},
+    ]
+    states = [
+        {"entity_id": entry["entity_id"], "state": "off", "attributes": {}}
+        for entry in registry
+    ] + _SCAN_STATES
+    requests: list[httpx.Request] = []
+    socket = _scan_socket(registry)
+
+    inventory = scan_climate_inventory_from_env(
+        socket_factory=_factory(socket),
+        http_transport=_states_transport(requests, payload=states),
+    )
+
+    assert inventory is not None
+    assert [(item.entity_id, item.capability) for item in inventory.entities] == [
+        ("climate.living", "climate")
+    ]
+    assert socket.sent == [
+        {"type": "auth", "access_token": _SCAN_TOKEN},
+        {"id": 1, "type": "config/entity_registry/list"},
+    ]
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/api/states")
+    ]
+
+
+@pytest.mark.usefixtures("scan_env")
+@pytest.mark.parametrize(
+    ("registry", "states", "expected"),
+    [
+        ([{"entity_id": "sensor.a"}], _SCAN_STATES, HomeInventory()),
+        ([], _SCAN_STATES, None),
+        ([{"entity_id": "sensor.a"}], None, None),
+    ],
+    ids=["no-climate", "empty-registry", "no-states"],
+)
+def test_climate_scan_empty_versus_unread(
+    registry: list[dict[str, str]], states: object, expected: HomeInventory | None
+) -> None:
+    inventory = scan_climate_inventory_from_env(
+        socket_factory=_factory(_scan_socket(registry)), states_fetcher=lambda: states
+    )
+
+    assert inventory == expected
 
 
 @pytest.mark.usefixtures("scan_env")

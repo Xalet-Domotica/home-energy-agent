@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+- Add two heating findings from the last 7 complete days of climate history: `overnight_heating` (at least 1.5 h on 3 nights) and `high_daytime_setpoint` (at least 21.5 °C for 2 h on 3 days). They have no kWh or euro figure.
+- Add a daytime setpoint reduction automation (09:00 to 17:00).
+- Automations built from history take their restore temperature from 17:00–23:00, round down to 0.5 °C, and are offered only if no step is above the lowest setpoint of the past week for its time. When there is climate history, the scan-based night setback uses the same evening median and veto, so the time of the run does not change its values. This proves only the past week.
+- A manual heating card says that a setback applied earlier keeps running. These cards stay visible beside the model's recommendations.
+- With an `overnight_heating` finding, the night setback (23:00 to 07:00) is now built from history, so it also appears when the heating is off at analysis time.
+- Heating cards show total gas use in m³ (not only heating) when there is one gas meter. It is left out if the meter reading goes down.
+- A failed or timed-out climate read shows a warning in the panel, and that analysis offers no night setback. Neither does a climate whose history was not read, or was cut off by the row limit.
+- Heating detection needs `hvac_action`. Fahrenheit and `heat_cool` setpoints are not used.
+- **Privacy:** when there is a heating finding and a model is configured, its numbers are sent to the model. The climate entity id is not: the model sees `thermostat Z1`, `thermostat Z2` and so on, also in place of ids typed in an Ask question.
+- To fit small local models, Ask may leave out the hourly electricity rows for a question that is only about heating. It then has daily totals and cannot give hourly values. Days with missing hours are marked partial.
+- Heating hours, night and day counts and setpoints written by a model are checked against the engine. A wrong one gets one retry with the exact figures, then the heating sentences are replaced by the engine's. The summary always includes the engine's heating sentence.
+- Analyze can take longer. The `energy-advisor analyze` command does not include heating findings.
+
 ## 0.6.0
 
 - **Upgrade warning:** if you already set `allow_automation_apply: true`, you get a live **Approve** button after upgrading. It creates automations in Home Assistant. Turn the option off first if you do not want that. Anyone who can open the panel may approve.

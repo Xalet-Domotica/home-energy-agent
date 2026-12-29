@@ -12,7 +12,7 @@ Any LLM can chat about your home. Xalet Energy is an advisor that runs inside Ho
 
 - **Runs on its own:** scheduled analysis that notifies you only when something new or materially changed shows up (on-demand Analyze too). Scheduled runs are coming soon ([issue #5](https://github.com/Xalet-Domotica/home-energy-agent/issues/5)).
 - **Numbers you can trust:** kWh and euro figures use your own Energy Dashboard meters and tariff.
-- **Local and private by default:** works with local Ollama or no LLM at all. The home scan keeps only allowlisted domains (`automation`, `binary_sensor`, `climate`, `number`, `sensor`, `switch`, `water_heater`) for proposals; `person`, `device_tracker`, `camera` and `calendar` domains are never sent. The inventory itself is never sent to a language model. See [Home inventory](home_energy_agent/DOCS.md#home-inventory) for what the filter drops and what can still get through.
+- **Local and private by default:** works with local Ollama or no LLM at all. The home scan keeps only allowlisted domains (`automation`, `binary_sensor`, `climate`, `number`, `sensor`, `switch`, `water_heater`) for proposals; `person`, `device_tracker`, `camera` and `calendar` domains are never sent. The inventory itself is never sent to a language model. Heating findings are part of the report, so their counts, hours and setpoints are sent to a configured model, which sees `thermostat Z1` and not the entity id. See [Home inventory](home_energy_agent/DOCS.md#home-inventory) for what the filter drops and what can still get through.
 - **Closes the loop safely:** proposes automations you approve with one click after you turn on `allow_automation_apply`, checked by policy and constraints, with rollback.
 
 ## Install the Home Assistant add-on
@@ -134,7 +134,7 @@ export HA_TOKEN=...   # long-lived access token; never put this in YAML
 energy-advisor analyze --config config.yaml --no-llm --days 7 --timezone Europe/Madrid
 ```
 
-`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare proposals, and, when there are automation proposals, sends the read-only WebSocket command `search/related` for each entity they would act on.
+`HA_URL` and `HA_TOKEN` are read from the environment. Inside the add-on, `SUPERVISOR_TOKEN` is enough. The report only calls `GET /api/states/{entity_id}` and `GET /api/history/period/{start}`. For heating findings, the web UI also reads climate history and, with one gas meter, that meter's history through the same history call; with `--config` it lists the climate entities with one more read of the entity registry and `GET /api/states`. With live data, the web UI also reads the entity registry and `GET /api/states` to prepare proposals, and, when there are automation proposals, sends the read-only WebSocket command `search/related` for each entity they would act on.
 
 Copy `config.example.yaml` to `config.yaml` (gitignored) when you want a manual entity map. Secrets never belong in YAML.
 

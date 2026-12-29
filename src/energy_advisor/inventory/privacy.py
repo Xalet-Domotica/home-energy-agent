@@ -3,6 +3,7 @@
 ``sanitize_states`` turns raw ``/api/states`` items into :class:`SafeState`
 records that hold allowlisted data only. Anything personal, unrecognized or
 malformed is dropped or blanked, so the filter fails closed. No network I/O.
+``sanitize_climate_sample`` does the same for one climate history row.
 
 ``PRIVATE_DOMAINS`` covers people and where they are (``person``,
 ``device_tracker``, ``zone``, ``geo_location``), what they see, say or plan
@@ -279,6 +280,15 @@ class SafeState:
     name_hides_charger: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SafeClimateSample:
+    """One climate history row reduced to mode, ``hvac_action`` and setpoint."""
+
+    state: str
+    hvac_action: str | None = None
+    setpoint: float | None = None  # target temperature, in the device's own unit
+
+
 def is_private_entity_id(entity_id: str) -> bool:
     """Return whether ``entity_id`` belongs to a private domain.
 
@@ -310,6 +320,22 @@ def sanitize_states(
             safe = None
         found[entity_id] = safe
     return tuple(safe for _, safe in sorted(found.items()) if safe is not None)
+
+
+def sanitize_climate_sample(row: Mapping[str, Any]) -> SafeClimateSample:
+    """Return the privacy-safe part of one climate history row.
+
+    Everything else is dropped, including the entity id and the timestamps, so
+    the caller must already have selected the entity and must read the time
+    itself. A state outside the climate vocabulary becomes ``"unknown"``.
+    """
+    raw = row.get("attributes")
+    attributes: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    return SafeClimateSample(
+        state=_state("climate", row.get("state")) or "unknown",
+        hvac_action=_member(attributes.get("hvac_action"), _HVAC_ACTIONS),
+        setpoint=_temperature(attributes.get("temperature")),
+    )
 
 
 def _sanitize(
