@@ -14,9 +14,11 @@ import pytest
 
 from energy_advisor.inventory.privacy import (
     PRIVATE_DOMAINS,
+    SafeClimateSample,
     SafeState,
     _scrub,
     is_private_entity_id,
+    sanitize_climate_sample,
     sanitize_states,
 )
 
@@ -470,3 +472,49 @@ def test_privacy_module_imports_only_stdlib_and_ha_env() -> None:
 def test_digit_runs_in_entity_ids_are_kept() -> None:
     # Real meter ids contain serial numbers.
     assert _one("sensor.meter_600123456789", "1").entity_id == "sensor.meter_600123456789"
+
+
+def test_climate_history_sample_keeps_only_mode_action_and_setpoint() -> None:
+    sample = sanitize_climate_sample(
+        {
+            "entity_id": "climate.anna_bedroom",
+            "state": "heat",
+            "last_changed": "2026-12-20T23:00:00+00:00",
+            "context": {"user_id": "anna"},
+            "attributes": {
+                "friendly_name": "Anna's bedroom",
+                "current_temperature": 18.4,
+                "temperature": 21.5,
+                "hvac_action": "heating",
+                "preset_mode": "Anna is home",
+                "latitude": 41.38,
+            },
+        }
+    )
+
+    assert dataclasses.asdict(sample) == {
+        "state": "heat",
+        "hvac_action": "heating",
+        "setpoint": 21.5,
+    }
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {},
+        {"state": None, "attributes": None},
+        {"state": "Anna is home", "attributes": "Anna"},
+        {
+            "state": 5,
+            "attributes": {"hvac_action": "Anna is home", "temperature": "41.38, 2.17"},
+        },
+        {"state": "unknown", "attributes": {"temperature": float("nan"), "hvac_action": 1}},
+    ],
+)
+def test_climate_history_sample_fails_closed(row: dict[str, Any]) -> None:
+    assert sanitize_climate_sample(row) == SafeClimateSample(state="unknown")
+
+
+def test_climate_history_sample_keeps_unavailable() -> None:
+    assert sanitize_climate_sample({"state": "unavailable"}).state == "unavailable"

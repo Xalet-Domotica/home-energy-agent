@@ -8,6 +8,7 @@ from energy_advisor.inventory.discovery import (
     discover_from_env,
     enrich_discovery,
     notes_after_entity_overrides,
+    scan_climate_inventory_from_env,
     scan_home_inventory_from_env,
 )
 from energy_advisor.inventory.energy_prefs import config_to_yaml, map_energy_prefs
@@ -39,6 +40,7 @@ __all__ = [
     "fetch_energy_prefs",
     "map_energy_prefs",
     "notes_after_entity_overrides",
+    "scan_climate_inventory_from_env",
     "scan_home_inventory_from_env",
     "websocket_url",
 ]
