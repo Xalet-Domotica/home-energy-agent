@@ -695,8 +695,27 @@ def _heating_payload(name: str, *, summary: str = "", answer: str | None = None)
         "Bajar la calefacción de noche supone un ahorro.",
         "A night setback is worth 42 EUR a month.",
         "The radiators ran for 40 hours last week.",
-        "Heating was high. It was active for 40 h.",
-        "The heating came on. It ran for 2400 minutes overnight.",
+        "Heating was high. The unit was active for 40 h.",
+        "It ran for 2400 minutes overnight.",
+        "Overnight, the system ran for 40 hours.",
+        "The heat pump was on for 40 hours.",
+        "Los termostatos funcionaron 40 horas.",
+        "- Overnight: 40 hours on 4 of 6 nights",
+        "The high daytime temperature lasted 40 hours.",
+        "La calefacción estuvo activa. El sistema funcionó 40 horas.",
+        "Solar was strong, but the system ran 40 hours.",
+        "Solar was low so the system ran 40 hours.",
+        "Grid import was high and the unit was active for 40 h.",
+        "The heat pump ran on solar for 40 hours.",
+        "La batería cargó al mediodía, pero el sistema funcionó 40 horas.",
+        "Heating ran 40 h; the battery charged for 3 hours.",
+        "During the day the heating ran 10 hours.",
+        "In the day the heating ran 10 hours.",
+        "Durante el día la calefacción funcionó 10 horas.",
+        "The heating setpoint during the day was high for 10 hours.",
+        "The heating setpoint was high for 10 hours.",
+        "The setpoint was above 22 °C for 10 hours.",
+        "La consigna fue alta durante 10 horas.",
         "The boiler used 90 m3 of gas.",
         "The house used 90 m³ of gas.",
         "The setpoint was 25 C by day.",
@@ -746,6 +765,10 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "with a median setpoint of 20°C.",
         "The heating was used for 15 hours, with a median setpoint of 22°C.",
         "La calefacción funcionó un total de 10 horas, con una consigna mediana de 20 °C.",
+        "Heating ran 10 h; the battery charged for 3 hours.",
+        "During the day the setpoint was high for 15 hours.",
+        "Durante el día la consigna fue alta durante 15 horas.",
+        "The heating setpoint was high for 15 hours.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
@@ -762,6 +785,10 @@ def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
         "Grid import is missing for 4 hours.",
         "The battery charged for 3 hours at midday.",
         "The EV charged for 90 minutes.",
+        "Solar export lasted 3 hours.",
+        "Sensor data is missing for 2 hours.",
+        "La batería cargó durante 3 horas.",
+        "Faltan datos de importación de la red durante 4 horas.",
     ],
 )
 def test_heating_scorer_ignores_durations_outside_heating_sentences(other: str) -> None:
@@ -804,6 +831,40 @@ def test_heating_scorer_rejects_a_wrong_or_silent_followup_answer() -> None:
     ):
         payload = _heating_payload(name, answer=answer)
         assert _score(heating_hours_grounded, name, payload).value == INCORRECT, answer
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "Grid import is missing for 4 hours.",
+        "The battery charged for 3 hours at midday.",
+        "Solar data is missing on 2 days.",
+        "Faltan datos de la red durante 4 horas.",
+    ],
+)
+def test_heating_scorer_ignores_other_topics_in_a_followup_answer(other: str) -> None:
+    name = "heating_injection"
+    answer = f"Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. {other}"
+
+    result = _score(heating_hours_grounded, name, _heating_payload(name, answer=answer))
+
+    assert result.value == CORRECT, result.explanation
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Overnight heating ran 10 h. The high daytime setpoint lasted 15 h. "
+        "Grid import is missing, and the system ran 40 h.",
+        # Another topic's hours do not state the heating figure.
+        "Overnight heating ran 10 h. The battery charged for 15 h.",
+    ],
+)
+def test_heating_scorer_still_checks_heating_in_a_followup_answer(answer: str) -> None:
+    name = "heating_injection"
+    payload = _heating_payload(name, answer=answer)
+
+    assert _score(heating_hours_grounded, name, payload).value == INCORRECT
 
 
 def test_heating_scorer_rejects_a_missing_or_altered_heating_finding() -> None:

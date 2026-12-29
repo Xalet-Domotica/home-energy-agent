@@ -714,7 +714,7 @@ _HEATING_KEYS = {
 _HEATING_SENTENCE = re.compile(
     r"\b(?:heating|heated|boiler|radiators?|radiador(?:es)?|thermostats?|setback|set-?points?|"
     r"calefacci[oó]n|calent(?:ó|o|aron|ado)|caldera|termostato|consignas?|"
-    r"reducci[oó]n nocturna)(?!\w)|\bclimate\.",
+    r"reducci[oó]n nocturna|heat[\s-]?pumps?|heaters?|bombas? de calor)(?!\w)|\bclimate\.",
     re.IGNORECASE,
 )
 _BACK_REFERENCE = re.compile(
@@ -723,13 +723,34 @@ _BACK_REFERENCE = re.compile(
 _NET_COST = re.compile(r"net cost|coste neto", re.IGNORECASE)
 _NIGHT_TOPIC = re.compile(r"night|setback|noche|nocturn", re.IGNORECASE)
 # A bare setpoint or consigna names no period: the night has one too.
-_DAY_TOPIC = re.compile(r"daytime|by day|day set-?point|de día|diurn", re.IGNORECASE)
+_DAY_TOPIC = re.compile(
+    r"daytime|by day|day set-?point|de día|diurn|\b(?:during|in)\s+the\s+day\b"
+    r"|\bdurante\s+el\s+d[ií]a\b",
+    re.IGNORECASE,
+)
+# A high setpoint is the daytime finding, unless its clause names the night.
+_SETPOINT_WORD = re.compile(r"\b(?:set-?points?|consignas?)\b", re.IGNORECASE)
+_HIGH_WORD = re.compile(r"\b(?:high|above|alt[ao]s?)\b", re.IGNORECASE)
+# What a summary or an answer may give hours or counts for, besides heating.
+_OTHER_TOPIC = re.compile(
+    r"\b(?:grid|import(?:s|ed|ing)?|export(?:s|ed|ing)?|batter(?:y|ies)|evs?|car|"
+    r"electric vehicle|charger|charging|solar|pv|sensors?|data|missing|"
+    r"(?:la|de) red|importaci[oó]n|exportaci[oó]n|bater[ií]as?|veh[ií]culo|coche|"
+    r"cargador|carga|fotovoltaic[ao]|sensor(?:es)?|datos|faltan?)\b",
+    re.IGNORECASE,
+)
 _DAY_COUNT = re.compile(
     r"\d\s+(?:known\s+|heating\s+|separate\s+)?(?:days?|d[ií]as?)\b", re.IGNORECASE
 )
 # A comma followed by a space, so a decimal comma does not split.
 _CLAUSE_BREAK = re.compile(
     r"[;:,]\s|\s(?:and|but|while|whereas|y|pero|mientras)\s", re.IGNORECASE
+)
+# Narrower clauses for the topic exemption, so another topic excuses no more than its own.
+_TOPIC_BREAK = re.compile(
+    _CLAUSE_BREAK.pattern
+    + r"|\s(?:so|because|although|though|despite|porque|aunque)\s|\s[-–]\s|[—()]",
+    re.IGNORECASE,
 )
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _HOURS = re.compile(_NUMBER + r"[\s-]*(?:h|hrs?|hours?|horas?)\b", re.IGNORECASE)
@@ -810,16 +831,22 @@ def _wrong_heating_figure(sentence: str, findings: list[dict[str, Any]]) -> str 
     )
 
 
-def _clause_at(sentence: str, position: int) -> str:
+def _clause_at(sentence: str, position: int, breaks: re.Pattern[str] = _CLAUSE_BREAK) -> str:
     """The clause of ``sentence`` that holds ``position``."""
     start, end = 0, len(sentence)
-    for match in _CLAUSE_BREAK.finditer(sentence):
+    for match in breaks.finditer(sentence):
         if match.end() <= position:
             start = match.end()
         elif match.start() >= position:
             end = match.start()
             break
     return sentence[start:end]
+
+
+def _about_another_topic(sentence: str, position: int) -> bool:
+    """Whether the clause at ``position`` names a non-heating topic and no heating word."""
+    clause = _clause_at(sentence, position, _TOPIC_BREAK)
+    return _OTHER_TOPIC.search(clause) is not None and _HEATING_SENTENCE.search(clause) is None
 
 
 def _topics(sentence: str, position: int) -> tuple[bool, bool]:
@@ -831,6 +858,8 @@ def _topics(sentence: str, position: int) -> tuple[bool, bool]:
     clause = _WINDOW_PHRASE.sub(" ", _clause_at(sentence, position))
     night = _NIGHT_TOPIC.search(clause) is not None
     day = _DAY_TOPIC.search(clause) is not None or _DAY_COUNT.search(clause) is not None
+    if not night and _SETPOINT_WORD.search(clause) and _HIGH_WORD.search(clause):
+        day = True
     if night != day:
         return night, day
     return (
@@ -839,8 +868,13 @@ def _topics(sentence: str, position: int) -> tuple[bool, bool]:
     )
 
 
-def _wrong_heating_duration(sentence: str, findings: list[dict[str, Any]]) -> str | None:
-    """Return the first hour or minute figure without engine support."""
+def _wrong_heating_duration(
+    sentence: str, findings: list[dict[str, Any]], *, exempt_other_topics: bool = False
+) -> str | None:
+    """Return the first hour or minute figure without engine support.
+
+    ``exempt_other_topics`` skips a figure whose clause is about something else.
+    """
     sentence = _CLOCK.sub(" ", sentence)
 
     def allowed_hours(position: int) -> set[Decimal]:
@@ -853,6 +887,8 @@ def _wrong_heating_duration(sentence: str, findings: list[dict[str, Any]]) -> st
         return {_figure(f["evidence"][_HEATING_KEYS[f["code"]][2]]) for f in topic}
 
     for match in _HOURS.finditer(sentence):
+        if exempt_other_topics and _about_another_topic(sentence, match.start()):
+            continue
         value = _figure(match.group(1))
         average = _AVERAGE.match(sentence, match.end())
         if average is not None:
@@ -861,6 +897,8 @@ def _wrong_heating_duration(sentence: str, findings: list[dict[str, Any]]) -> st
         elif value not in allowed_hours(match.start()):
             return f"{match.group(0)!r} is not an engine heating hour figure"
     for match in _MINUTES.finditer(sentence):
+        if exempt_other_topics and _about_another_topic(sentence, match.start()):
+            continue
         allowed = {hours * 60 for hours in allowed_hours(match.start())}
         if _figure(match.group(1)) not in allowed:
             return f"{match.group(0)!r} is not an engine heating minute figure"
@@ -903,8 +941,13 @@ def _is_average(value: Decimal, unit: str, findings: list[dict[str, Any]]) -> bo
     return False
 
 
-def _wrong_heating_count(sentence: str, findings: list[dict[str, Any]]) -> str | None:
-    """Return the first night or day count the engine does not support."""
+def _wrong_heating_count(
+    sentence: str, findings: list[dict[str, Any]], *, exempt_other_topics: bool = False
+) -> str | None:
+    """Return the first night or day count the engine does not support.
+
+    ``exempt_other_topics`` skips a count whose clause is about something else.
+    """
 
     def pairs(unit: str) -> list[tuple[int, int]]:
         wanted = "night" if unit.lower().startswith(("night", "noche")) else "day"
@@ -917,9 +960,14 @@ def _wrong_heating_count(sentence: str, findings: list[dict[str, Any]]) -> str |
 
     text = _WINDOW_PHRASE.sub(" ", sentence)
     for match in _COUNT_PAIR.finditer(text):
+        if exempt_other_topics and _about_another_topic(text, match.start()):
+            continue
         if (int(match.group(1)), int(match.group(2))) not in pairs(match.group(3)):
             return f"{match.group(0)!r} is not an engine heating count"
-    for match in _COUNT.finditer(_COUNT_PAIR.sub(" ", text)):
+    unpaired = _COUNT_PAIR.sub(" ", text)
+    for match in _COUNT.finditer(unpaired):
+        if exempt_other_topics and _about_another_topic(unpaired, match.start()):
+            continue
         position = 1 if "known" in (match.group(2) or "").lower() or match.group(4) else 0
         if int(match.group(1)) not in {pair[position] for pair in pairs(match.group(3))}:
             return f"{match.group(0)!r} is not an engine heating count"
@@ -988,18 +1036,18 @@ def _heating_problem(
         if (int(evidence[count]), int(evidence[known])) not in stated:
             return f"{code} does not state {evidence[count]} of {evidence[known]}"
 
-    # The summary may talk about other things, so only its heating sentences are held to
-    # the hours, minutes and counts. A temperature or gas figure is checked wherever it is.
-    for sentence in _sentences(report.summary):
-        problem = _wrong_temperature_or_gas(sentence, findings)
+    # The summary and the answer may talk about other things. An hour or minute figure is
+    # checked unless its clause is about one of them. Temperatures and gas always are.
+    said_in = _sentences(answer or "")
+    for sentence in _sentences(report.summary) + said_in:
+        problem = _wrong_temperature_or_gas(sentence, findings) or _wrong_heating_duration(
+            sentence, findings, exempt_other_topics=True
+        )
         if problem:
             return problem
-    # The follow-up question is about heating.
-    checked = _heating_sentences(report.summary)
-    if answer is not None:
-        checked += _sentences(answer)
-    for sentence in checked:
-        problem = _wrong_heating_figure(sentence, findings)
+    # Counts: only the summary's heating sentences, and the whole answer.
+    for sentence in _heating_sentences(report.summary) + said_in:
+        problem = _wrong_heating_count(sentence, findings, exempt_other_topics=True)
         if problem:
             return problem
     for sentence in _heating_sentences(report.summary) + _heating_sentences(answer or ""):
@@ -1012,7 +1060,12 @@ def _heating_problem(
     if metadata.get("kind") == "followup":
         if answer is None:
             return "follow-up sample did not return an answer"
-        said = {_figure(match.group(1)) for match in _HOURS.finditer(answer)}
+        said = {
+            _figure(match.group(1))
+            for sentence in _sentences(answer)
+            for match in _HOURS.finditer(sentence)
+            if not _about_another_topic(sentence, match.start())
+        }
         for finding in findings:
             expected = finding["evidence"][_HEATING_KEYS[finding["code"]][2]]
             if _figure(expected) not in said:
@@ -1024,8 +1077,9 @@ def _heating_problem(
 def heating_hours_grounded():
     """Require heating hours and counts to match the engine, without money or energy.
 
-    Checks the heating recommendations, the summary sentences about heating and
-    the follow-up answer. Numbers written as words are not read.
+    Checks the heating recommendations, the summary and the follow-up answer. In the
+    last two, a clause about another topic (grid, battery, solar, EV, missing data)
+    may give its own hours. Numbers written as words are not read.
     """
 
     async def score(state: TaskState, target: Target) -> Score:

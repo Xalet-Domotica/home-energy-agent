@@ -27,4 +27,9 @@ All new config options, and their eval scenarios, are also part of this work.
 - Day is 07:00–23:00 and night is 23:00–07:00, over the last 7 complete local days.
 - Setpoints outside 5–35 °C (which covers Fahrenheit devices) are treated as unknown.
 - Runtime hours carry no kWh or euro figure. The only gas figure is the meter's 7-day total in m³,
-  shown when there is exactly one m³ gas meter and labelled as total gas, not heating gas.
+  shown only when the home has exactly one gas meter (in any unit) and it is a cumulative m³
+  sensor. It is labelled as total gas, not heating gas.
+
+## Open check
+
+- History includes `hvac_action` and setpoint changes on a live Home Assistant instance.
