@@ -741,7 +741,7 @@ _HIGH_WORD = re.compile(r"\b(?:high|above|alt[ao]s?)\b", re.IGNORECASE)
 # What a summary or an answer may give hours or counts for, besides heating.
 _OTHER_TOPIC = re.compile(
     r"\b(?:grid|import(?:s|ed|ing)?|export(?:s|ed|ing)?|batter(?:y|ies)|evs?|car|"
-    r"electric vehicle|charger|charging|solar|pv|sensors?|data|missing|"
+    r"electric vehicle|charger|charging|solar|pv|sensors?|data|missing|(?-i:VE)|"
     r"(?:la|de) red|importaci[oó]n|exportaci[oó]n|bater[ií]as?|veh[ií]culo|coche|"
     r"cargador|carga|fotovoltaic[ao]|sensor(?:es)?|datos|faltan?)\b",
     re.IGNORECASE,
@@ -812,6 +812,12 @@ _MONEY_OR_ENERGY = re.compile(
     re.IGNORECASE,
 )
 _HEATING_SAVINGS = re.compile(r"\b(?:sav(?:e|es|ed|ing|ings)|ahorr\w*)\b", re.IGNORECASE)
+# A savings word in a clause about these is not a heating saving.
+_CHARGING_TOPIC = re.compile(
+    r"\b(?:evs?|(?-i:VE)|electric (?:vehicle|car)|charger|charging|cargador|cargar|carga|"
+    r"(?:veh[ií]culo|coche) el[eé]ctrico)(?!\w)",
+    re.IGNORECASE,
+)
 _KWH_AMOUNT = re.compile(_NUMBER + r"\s*(?:kwh|kilowatt|kilovatio)", re.IGNORECASE)
 # Non-heating subjects whose own clause may carry a figure inside a heating sentence.
 _MONEY_SUBJECT = re.compile(
@@ -820,7 +826,9 @@ _MONEY_SUBJECT = re.compile(
     r"coste (?:el[eé]ctrico nocturno|nocturno (?:extra |adicional )?de electricidad)|"
     r"import(?:s|ed|ing)?|importaci[oó]n|import(?:ó|aron|ad[oa]s?)|"
     r"export(?:s|ed|ing)?|exportaci[oó]n|export(?:ó|aron|ad[oa]s?)|"
-    r"evs?|electric (?:vehicle|car)|car charging|charger|cargador|"
+    r"overnight cost|baseload|total cost|coste total|coste (?:extra nocturno|nocturno extra)|"
+    r"grid|la red|"
+    r"evs?|(?-i:VE)|electric (?:vehicle|car)|car charging|charger|cargador|carga|"
     r"(?:veh[ií]culo|coche) el[eé]ctrico)(?!\w)",
     re.IGNORECASE,
 )
@@ -1051,13 +1059,18 @@ def _exempt_figures(sentence: str, metadata: dict[str, Any]) -> set[int]:
 def _money_on_heating(sentence: str, metadata: dict[str, Any] | None = None) -> str | None:
     """Return a euro or kWh figure, or a savings claim, attached to heating.
 
-    With ``metadata``, an engine figure in a clause about another subject is allowed.
+    With ``metadata``, an engine figure in a clause about another subject is allowed, and
+    so is a savings word in a clause about EV charging that names no heating.
     """
     exempt = set() if metadata is None else _exempt_figures(sentence, metadata)
     for figure in _MONEY_OR_ENERGY.finditer(sentence):
         if figure.end() not in exempt:
             return f"heating carries a money or energy figure: {figure.group(0)!r}"
     for match in _HEATING_SAVINGS.finditer(sentence):
+        if metadata is not None:
+            clause = _clause_at(sentence, match.start(), _TOPIC_BREAK)
+            if _CHARGING_TOPIC.search(clause) and not _HEATING_TOPIC.search(clause):
+                continue
         if not _negated_before(sentence, match.start()):
             return f"heating carries a savings claim: {match.group(0)!r}"
     return None

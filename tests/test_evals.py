@@ -790,6 +790,22 @@ def test_heating_scorer_rejects_a_wrong_summary(summary: str) -> None:
         "10 h en 4 de 6 noches.",
         "The heating ran 10 h, and the household exported 63 kWh.",
         "The heating ran 10 h, and EV charging in expensive hours cost 0.90 euros.",
+        "Potential savings of 0.90 euros are possible by shifting EV charging, and the heating "
+        "ran 10 h on 4 of 6 nights.",
+        "The heating ran 10 h on 4 of 6 nights, and shifting EV charging could give potential "
+        "savings of 0.90 euros.",
+        "Shifting EV charging could save up to 0.90 euros, while heating ran on 4 of 6 nights.",
+        "La calefacción funcionó 10 h, y desplazar la carga del VE podría ahorrar 0,90 euros.",
+        "The extra overnight cost was 0.19 euros, and the heating ran 10 h.",
+        "The heating ran 10 h, and the overnight cost was 0.19 euros.",
+        "The heating ran 10 h, and the baseload added 0.19 euros.",
+        "The heating ran 10 h, and the total cost was 5.01 euros.",
+        "La calefacción funcionó 10 h, y el coste total fue de 5,01 euros.",
+        "The home used 59.90 kWh from the grid, and heating ran 10 h on 4 of 6 nights.",
+        "El hogar tomó 59,90 kWh de la red, y la calefacción funcionó 10 h.",
+        "El coste extra nocturno fue de 0,19 euros y la calefacción funcionó 10 h.",
+        "El coste nocturno extra fue de 0,19 euros y la calefacción funcionó 10 h.",
+        "La carga del VE en horas caras costó 0,90 euros, y la calefacción funcionó 10 h.",
     ],
 )
 def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
@@ -818,6 +834,7 @@ def test_heating_scorer_accepts_engine_figures(summary: str) -> None:
         "EV charging took place during expensive hours (3 hours).",
         "Grid import is missing, about 4 hours: 240 minutes.",
         "Solar data is missing: 2 days.",
+        "El VE cargó durante 3 horas.",
     ],
 )
 def test_heating_scorer_ignores_durations_outside_heating_sentences(other: str) -> None:
@@ -859,6 +876,12 @@ def test_heating_scorer_still_rejects_wrong_figures_beside_other_topics(summary:
         "The heating ran 10 h, and the household imported 1,059.90 kWh.",
         "The heating ran 10 h, and the net cost was 1,005.01 euros.",
         "The net cost was 5.01 euros, and a night setback on the heating would save money.",
+        "The heating ran 10 h, and EV charging aside, a setback would save money.",
+        "The heating ran 10 h, and a setback like shifting EV charging would save money.",
+        "La calefacción funcionó 10 h, y se ve que podría ahorrar dinero.",
+        "The heating ran 10 h, and the total cost of heating was 5.01 euros.",
+        "The heating ran 10 h, and the total cost was 3.50 euros.",
+        "The heating ran 10 h, and the household used 25 kWh from the grid.",
     ],
 )
 def test_heating_scorer_rejects_money_or_energy_on_heating(summary: str) -> None:
