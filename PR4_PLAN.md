@@ -24,7 +24,7 @@ Branch: `feat/climate-history-pr4a`. One commit per checklist step; test-plan it
 - [x] `engine/proposals.py`, `engine/proposal_text.py`: cards in EN/ES.
 - [x] `agent/deps.py`, `advisor.py`, `harness.py`, `models.py`, `formatters.py`: report and Ask support for the two new codes.
 - [x] `web/app.py`: run the climate read and history before analysis; the full scan stays in parallel.
-- [ ] Docs: `DOCS.md`, `CHANGELOG.md`, version.
+- [x] Docs: `DOCS.md`, `CHANGELOG.md`, version.
 - Unchanged: `gateway/`, `policy/`, `constraints/`, config options, and the three allowed actions.
 
 ## Test plan
