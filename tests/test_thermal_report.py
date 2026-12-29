@@ -366,6 +366,8 @@ def _two_thermostats() -> list[FindingView]:
         "Lower the thermostat 1.5 degrees.",
         "Start the thermostat 1 hour earlier.",
         "The sensor.z1 reading and the Z9 label are unknown.",
+        "Check climate.z1, sensor.Z1, sensor.room_Z1, room_Z1 and Z1_offset.",
+        "The éZ1, Z1b and _Z9_ tokens stay.",
     ],
 )
 def test_a_quantity_is_never_read_as_a_thermostat_label(text: str) -> None:
@@ -381,6 +383,9 @@ def test_a_quantity_is_never_read_as_a_thermostat_label(text: str) -> None:
         ("Los termostatos Z1 y Z2.", "Los climate.attic y climate.living_room."),
         ("Thermostat #Z1 and #Z2.", "climate.attic and climate.living_room."),
         ("Lower thermostat Z2 1 °C.", "Lower climate.living_room 1 °C."),
+        ("_Z1_ ran.", "_climate.attic_ ran."),
+        ("_thermostat Z1_ ran.", "_climate.attic_ ran."),
+        ("__Z1__ and _#Z2_.", "__climate.attic__ and _climate.living_room_."),
     ],
 )
 def test_every_form_of_a_label_gets_its_entity_id_back(reply: str, expected: str) -> None:

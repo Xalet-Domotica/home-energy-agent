@@ -54,8 +54,12 @@ _CLIMATE_ID = re.compile(r"(?<![^\W_])climate\.[a-z0-9_]+", re.IGNORECASE)
 # A label is ``thermostat Z1``: a bare number would read as a quantity ("thermostat 1 °C").
 # ``Z`` rather than ``T``, since ``t0`` and ``t1`` are real thermostat names. A reply may
 # also write ``Z1`` alone or ``#Z1``, as in "thermostats Z1 and Z2".
+# The boundaries let a label sit in markdown italics, ``_Z1_``, but not after a dot, next
+# to a letter or digit, or joined to a word by an underscore, as in ``room_Z1``.
 _THERMOSTAT_LABEL = re.compile(
-    r"(?<![\w.])(?:(?i:(?:thermostats?|termostatos?)\s*#?\s*z)|#?Z)(\d+)(?!\w)"
+    r"(?<![^\W_])(?<![^\W_]_)(?<!\.)"
+    r"(?:(?i:(?:thermostats?|termostatos?)\s*#?\s*z)|#?Z)(\d+)"
+    r"(?![^\W_])(?!_[^\W_])"
 )
 
 # Informational findings stay in the engine and Ask snapshot. They are not
