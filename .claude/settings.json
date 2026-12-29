@@ -9,7 +9,7 @@
       "Bash(git diff*)",
       "Bash(git log*)",
       "Bash(git branch*)",
-      "Bash(curl -fsS *11434/api/tags*)"
+      "Bash(curl -fsS *api/tags*)"
     ],
     "deny": [
       "Bash(git push --force*)",
