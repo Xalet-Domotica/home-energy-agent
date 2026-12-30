@@ -1,6 +1,6 @@
 # Xalet Energy
 
-Energy analyst for Home Assistant. It reads your Energy Dashboard meters (and, in the web panel, your thermostat history), computes kilowatt-hours and euros with a deterministic engine, and can optionally explain that summary with a local Ollama model or a cloud LLM.
+**Do yourself a favor: stop staring at graphs and start saving.** Xalet Energy reads your last 7 days of Home Assistant data, finds where your money leaks (night baseload, EV charging at peak, heating left on overnight) and proposes fixes for you to approve. Night baseload and some EV findings show their estimated € impact over those 7 days.
 
 The numbers always come from the engine. A language model never calculates them. The report only reads from Home Assistant. Automations are created, disabled or removed only when you press the button for it; see [What the add-on writes](home_energy_agent/DOCS.md#what-the-add-on-writes).
 
