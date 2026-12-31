@@ -15,6 +15,12 @@ Any LLM can chat about your home. Xalet Energy is an advisor that runs inside Ho
 - **Local and private by default:** works with local Ollama or no LLM at all. The home scan keeps only allowlisted domains (`automation`, `binary_sensor`, `climate`, `number`, `sensor`, `switch`, `water_heater`) for proposals; `person`, `device_tracker`, `camera` and `calendar` domains are never sent. The inventory itself is never sent to a language model. Heating findings are part of the report, so their counts, hours and setpoints are sent to a configured model, which sees `thermostat Z1` and not the entity id. See [Home inventory](home_energy_agent/DOCS.md#home-inventory) for what the filter drops and what can still get through.
 - **Closes the loop safely:** proposes automations you approve with one click after you turn on `allow_automation_apply`, checked by policy and constraints, with rollback.
 
+## Vision
+
+Xalet Energy should take every problem all the way to a fix: **problem → diagnosis → recommended fix → your approval → safe apply with rollback.** It finds a problem, explains its cause with evidence, and shows you the exact change it proposes. Only after you approve it does the add-on back up the current state, apply the change and verify it, leaving you a one-click rollback.
+
+Today, 0.7.0 creates automations after you approve them and lets you disable or remove them, while data-quality findings stop at the symptom and give manual steps; root-cause diagnosis and approvable configuration changes are planned in [issue #13](https://github.com/Xalet-Domotica/home-energy-agent/issues/13).
+
 ## Install the Home Assistant add-on
 
 The add-on is the fastest way to use the advisor. It opens as an Ingress panel, discovers Energy Dashboard meters, and starts in deterministic mode so you can run a report before any LLM is configured.
