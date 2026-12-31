@@ -17,9 +17,11 @@ Any LLM can chat about your home. Xalet Energy is an advisor that runs inside Ho
 
 ## Vision
 
-Xalet Energy should take every problem all the way to a fix: **problem → diagnosis → recommended fix → your approval → safe apply with rollback.** It finds a problem, explains its cause with evidence, and shows you the exact change it proposes. Only after you approve it does the add-on back up the current state, apply the change and verify it, leaving you a one-click rollback.
+Xalet Energy should take every problem all the way to a fix: **problem → diagnosis → recommended fix → your approval → safe apply with rollback.** It would find a problem, explain its cause with evidence, and show you the exact change it proposes. Only after you approve it would the add-on back up the current state, apply the change and verify it, leaving you a one-click rollback.
 
-Today, 0.7.0 creates automations after you approve them and lets you disable or remove them, while data-quality findings stop at the symptom and give manual steps; root-cause diagnosis and approvable configuration changes are planned in [issue #13](https://github.com/Xalet-Domotica/home-energy-agent/issues/13).
+For example, if a fixed-price helper has no price for 53 hours because Home Assistant no longer keeps its earlier history, the recommended fix could be to switch the Energy Dashboard to static prices.
+
+Today, 0.7.0 creates automations after you approve them, if you turn on `allow_automation_apply`, and lets you disable or remove them. Data-quality findings stop at the symptom and give manual steps. Root-cause diagnosis and approvable configuration changes are planned in [issue #13](https://github.com/Xalet-Domotica/home-energy-agent/issues/13).
 
 ## Install the Home Assistant add-on
 
